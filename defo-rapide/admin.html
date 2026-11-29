@@ -15,6 +15,7 @@ select,input[type=text],input[type=password]{padding:7px;border:1px solid #d9dee
 .hint{font-size:13px;color:#5b6770}
 progress{width:100%;height:10px}
 .tb{width:100%;border-collapse:collapse;font-size:13px}.tb th,.tb td{text-align:left;padding:6px 7px;border-bottom:1px solid #e3e8e4;vertical-align:top}.tb th{font-size:11.5px;text-transform:uppercase;color:#5b6770}
+.grille{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:8px 12px}.grille label{font-size:12.5px;color:#5b6770;display:flex;flex-direction:column;gap:3px}.grille input,.tb input{padding:6px;border:1px solid #d9dee2;border-radius:6px;font-size:13.5px;width:100%;box-sizing:border-box}
 .btn2{background:#fff;color:#1d2a30;border:1px solid #c5ccd1;border-radius:8px;padding:5px 10px;font-size:13px;cursor:pointer}.st-i{color:#a85a00;font-weight:600}.st-c{color:#1b6e36;font-weight:600}.st-e{color:#9b1c13}
 .ligne{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:8px 0}
 </style>
@@ -44,6 +45,24 @@ progress{width:100%;height:10px}
   <div id="pa-liste"></div>
   <h2 style="margin-top:18px">Demandes de correction</h2>
   <div id="dm-liste"></div>
+</div>
+
+<div class="carte" id="c-param" style="display:none">
+  <h2>Paramètres de paiement</h2>
+  <div class="hint">Prix saisis <b>hors taxes</b> ; la TVA est ajoutée au paiement et figure sur le reçu. Les numéros Mobile Money sont ceux affichés au client pour régler quand le paiement en ligne n'est pas actif. Réservé au rôle « admin ».</div>
+  <h3 style="font-size:14px;margin:12px 0 6px">Entreprise</h3>
+  <div class="grille" id="ent-form"></div>
+  <div class="ligne"><button class="btn2" id="ent-save">Enregistrer l'entreprise</button><span class="hint" id="ent-etat"></span></div>
+  <h3 style="font-size:14px;margin:14px 0 6px">Grille tarifaire (analyse complète + rapport, HT)</h3>
+  <table class="tb" id="tarifs-tbl"></table>
+  <div class="ligne"><button class="btn2" id="tarif-add">Ajouter un palier</button><button class="btn2" id="tarif-save">Enregistrer la grille</button><span class="hint" id="tarif-etat"></span></div>
+  <h3 style="font-size:14px;margin:14px 0 6px">Règles</h3>
+  <div class="grille" id="regles-form"></div>
+  <div class="ligne"><button class="btn2" id="regles-save">Enregistrer les règles</button><span class="hint" id="regles-etat"></span></div>
+  <h3 style="font-size:14px;margin:14px 0 6px">Moyens de paiement</h3>
+  <table class="tb" id="moyens-tbl"></table>
+  <div class="ligne"><button class="btn2" id="moyens-save">Enregistrer les moyens</button><span class="hint" id="moyens-etat"></span></div>
+  <div class="hint" style="margin-top:8px">Paiement en ligne automatique : secrets <code>CINETPAY_APIKEY</code> et <code>CINETPAY_SITE_ID</code> dans Supabase (Edge Functions → Secrets). Tant qu'ils manquent, le client paie au numéro Mobile Money affiché, déclare sa référence, et tu confirmes dans « Paiements » ci-dessus.</div>
 </div>
 
 <div class="carte">
@@ -94,7 +113,7 @@ async function maj(){
   const { data } = await SB.auth.getSession(); const u = data.session && data.session.user;
   $('cx-etat').textContent = u ? 'Connecté : '+u.email : 'Non connecté.';
   $('btn-charger').disabled = !u; $('c-btn').disabled = !u; window.CONNECTE = !!u; if (window.majMulti) majMulti();
-  if (u) chargerPaiements(); else $('c-paiements').style.display = 'none';
+  if (u){ chargerPaiements(); chargerParametres(); } else { $('c-paiements').style.display = 'none'; $('c-param').style.display = 'none'; }
   if (u){ const ct = await SB.rpc('couches_taille'); if (!ct.error){ const L = {protegees:'zones protégées',cours_eau:'cours d\'eau',plans_eau:'plans d\'eau',habitat:'zones habitées',cacao:'lignes de la grille cacao'}; $('c-taille').textContent = 'Couches chargées : '+(Object.keys(ct.data).map(k=>(L[k]||k)+' '+Number(ct.data[k]).toLocaleString('fr-FR')).join(' · ')||'aucune')+'.'; }
     const t = await SB.rpc('base_externe_taille'); $('taille').textContent = t.error ? '' : 'Base actuelle : '+t.data.toLocaleString('fr-FR')+' polygones.'; }
 }
@@ -272,6 +291,44 @@ $('m-btn').onclick = async ()=>{
   $('m-etat').innerHTML = '<b>Terminé.</b><br>'+bilan.map(l=>l.replace(/&/g,'&amp;').replace(/</g,'&lt;')).join('<br>');
   maj();
 };
+// ===== Paramètres de paiement (entreprise, grille, règles, moyens) — partie facturation =====
+let TARIFS = [], MOYENS = [], REGLES = {};
+const ENT_CHAMPS = [['raison_sociale','Raison sociale'],['forme_juridique','Forme juridique'],['ncc','NCC'],['rccm','RCCM'],['regime_imposition','Régime d\'imposition'],['centre_impots','Centre des impôts'],['adresse','Adresse'],['telephone','Téléphone'],['telephone2','Téléphone 2'],['email','E-mail'],['gerant','Gérant'],['banque','Banque'],['iban','IBAN'],['swift','SWIFT'],['titulaire_compte','Titulaire du compte'],['orange_money','N° Orange Money (dépôts clients)'],['mtn_momo','N° MTN MoMo (dépôts clients)'],['wave','N° Wave (dépôts clients)'],['tva_taux','TVA (%)']];
+const REG_CHAMPS = [['analyse_au_dela','depuis','Au-delà de (polygones)'],['analyse_au_dela','pas','… par tranche de (polygones)'],['analyse_au_dela','increment','… supplément HT (FCFA)'],['essai_gratuit','max_polygones','Essai gratuit : polygones max'],['essai_gratuit','actif','Essai gratuit actif (true/false)'],['reanalyses_gratuites','nombre','Ré-analyses gratuites : nombre'],['reanalyses_gratuites','validite_jours','Ré-analyses : validité (jours)'],['correction_devis','min','Corrections : devis min HT'],['correction_devis','max','Corrections : devis max HT']];
+async function chargerParametres(){
+  const a = await SB.rpc('est_admin'); if (a.error || !a.data){ $('c-param').style.display = 'none'; return; }
+  $('c-param').style.display = '';
+  const e = await SB.from('entreprise').select('*').eq('id',1).single();
+  if (!e.error) $('ent-form').innerHTML = ENT_CHAMPS.map(([k,l])=>'<label>'+l+'<input id="ent-'+k+'" value="'+esc(e.data[k]==null?'':e.data[k])+'"></label>').join('');
+  const t = await SB.from('tarifs').select('*').eq('service','analyse').order('ordre'); TARIFS = t.data||[]; dessinerTarifs();
+  const r = await SB.from('parametres').select('*'); REGLES = {}; (r.data||[]).forEach(x=>REGLES[x.cle]=x.valeur);
+  $('regles-form').innerHTML = REG_CHAMPS.map(([c,k,l])=>'<label>'+l+'<input id="reg-'+c+'-'+k+'" value="'+esc((REGLES[c]||{})[k])+'"></label>').join('');
+  const m = await SB.from('moyens_paiement').select('*').order('ordre'); MOYENS = m.data||[];
+  $('moyens-tbl').innerHTML = '<tr><th>Moyen</th><th>Type</th><th>Actif</th><th>Frais estimés (%)</th></tr>'+MOYENS.map((x,i)=>'<tr><td>'+esc(x.libelle)+'</td><td>'+x.type+'</td><td><input type="checkbox" style="width:auto" '+(x.actif?'checked':'')+' onchange="MOYENS['+i+'].actif=this.checked"></td><td><input type="number" step="0.1" value="'+x.frais_pct+'" oninput="MOYENS['+i+'].frais_pct=+this.value"></td></tr>').join('');
+}
+function dessinerTarifs(){
+  $('tarifs-tbl').innerHTML = '<tr><th>Libellé</th><th>De (polygones)</th><th>À</th><th>Forfait HT (FCFA)</th><th>Actif</th><th></th></tr>'+TARIFS.map((t,i)=>'<tr><td><input value="'+esc(t.libelle)+'" oninput="TARIFS['+i+'].libelle=this.value"></td><td><input type="number" value="'+t.borne_min+'" oninput="TARIFS['+i+'].borne_min=+this.value"></td><td><input type="number" value="'+(t.borne_max==null?'':t.borne_max)+'" oninput="TARIFS['+i+'].borne_max=this.value===\'\'?null:+this.value"></td><td><input type="number" value="'+(t.forfait==null?'':t.forfait)+'" oninput="TARIFS['+i+'].forfait=+this.value"></td><td><input type="checkbox" style="width:auto" '+(t.actif?'checked':'')+' onchange="TARIFS['+i+'].actif=this.checked"></td><td><button class="btn2" onclick="TARIFS.splice('+i+',1);dessinerTarifs()">Retirer</button></td></tr>').join('');
+}
+$('ent-save').onclick = async ()=>{
+  const o = {}; ENT_CHAMPS.forEach(([k])=>{ const v = $('ent-'+k).value.trim(); o[k] = k==='tva_taux' ? Number(v||18) : (v||null); }); o.maj_le = new Date().toISOString();
+  const r = await SB.from('entreprise').update(o).eq('id',1); $('ent-etat').textContent = r.error ? 'Échec : '+r.error.message : 'Enregistré.';
+};
+$('tarif-add').onclick = ()=>{ const d = TARIFS[TARIFS.length-1]; TARIFS.push({ service:'analyse', libelle:'Nouveau palier', borne_min:d?(d.borne_max||0)+1:1, borne_max:null, forfait:0, actif:true, ordre:TARIFS.length+1 }); dessinerTarifs(); };
+$('tarif-save').onclick = async ()=>{
+  TARIFS.sort((a,b)=>a.borne_min-b.borne_min).forEach((t,i)=>{ t.ordre = i+1; t.service='analyse'; });
+  for (let i=1;i<TARIFS.length;i++){ if (TARIFS[i-1].borne_max==null || TARIFS[i].borne_min !== TARIFS[i-1].borne_max+1){ $('tarif-etat').textContent = 'Les paliers doivent se suivre sans trou ni chevauchement (ex. 1–400, 401–1000…).'; return; } }
+  const ids = TARIFS.filter(t=>t.id).map(t=>t.id);
+  let r = await SB.from('tarifs').delete().eq('service','analyse').not('id','in','('+(ids.length?ids.join(','):'0')+')'); if (r.error){ $('tarif-etat').textContent = r.error.message; return; }
+  r = await SB.from('tarifs').upsert(TARIFS.map(t=>({ id:t.id, service:'analyse', libelle:t.libelle, borne_min:t.borne_min, borne_max:t.borne_max, forfait:t.forfait, actif:t.actif, ordre:t.ordre })));
+  $('tarif-etat').textContent = r.error ? 'Échec : '+r.error.message : 'Grille enregistrée.'; chargerParametres();
+};
+$('regles-save').onclick = async ()=>{
+  REG_CHAMPS.forEach(([c,k])=>{ const v = $('reg-'+c+'-'+k).value.trim(); REGLES[c] = REGLES[c]||{}; REGLES[c][k] = v==='true'?true:v==='false'?false:(isNaN(+v)||v===''?v:+v); });
+  for (const c of Object.keys(REGLES)){ if (!REG_CHAMPS.some(x=>x[0]===c)) continue; const r = await SB.from('parametres').update({ valeur:REGLES[c], maj_le:new Date().toISOString() }).eq('cle',c); if (r.error){ $('regles-etat').textContent = r.error.message; return; } }
+  $('regles-etat').textContent = 'Règles enregistrées.';
+};
+$('moyens-save').onclick = async ()=>{ for (const m of MOYENS){ const r = await SB.from('moyens_paiement').update({ actif:m.actif, frais_pct:m.frais_pct }).eq('code',m.code); if (r.error){ $('moyens-etat').textContent = r.error.message; return; } } $('moyens-etat').textContent = 'Enregistré.'; };
+
 maj();
 </script>
 </body>
