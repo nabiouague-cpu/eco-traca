@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ORIGEN ↔ RACP (contrôle des déclarations MultiTrace)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.2.0
+// @version      0.2.1
 // @description  Lit les transactions affichées dans MultiTrace (RACP), ouvre leur détail et les compare avec ORIGEN selon le guide de déclaration (poids net payé, prime, code RA, camion/remorque, dates, pièces jointes, doublons) et dit quelles lignes valider. Lecture seule : ne clique jamais sur Confirmer/Rejeter.
 // @author       ECORIGINE — ORIGEN
 // @match        https://portal.ra.org/*
@@ -16,7 +16,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.2.0';
+  const VERSION = '0.2.1';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/multitrace-controle';
   const PRIME_USD_TONNE = 121.06, PRIME_FCFA_KG = 70;  // prime = 121,06 USD/tonne (= 70 F/kg au cours du 01/10/2026) — vérifié sur RACP : 42 073 kg → 5 093,36 USD
   const TOLERANCE_KG = 1;                              // écart d'arrondi accepté (le poids net payé est exact, RACP arrondit parfois d'1 kg)
@@ -67,8 +67,8 @@
       if (Math.abs(ecart) > TOLERANCE_KG) {
         const k = o.net > 0 ? g.net / o.net : 0;
         if (g.ventes.length > 1 && Math.abs(k - Math.round(k)) < 0.01 && Math.round(k) >= 2) erreurs.push('Doublon : ' + g.ventes.length + ' ventes actives (' + fmt(g.net) + ' kg déclarés = ' + Math.round(k) + ' × ORIGEN)');
-        else erreurs.push('Volume : RACP ' + fmt(g.net) + ' kg ≠ ORIGEN ' + fmt(o.net) + ' kg net payé (écart ' + (ecart > 0 ? '+' : '') + fmt(ecart) + ' kg)');
-      } else if (Math.abs(ecart) > 0) { arrondi = true; examiner.push('Écart de ' + (ecart > 0 ? '+' : '') + ecart + ' kg (RACP ' + fmt(g.net) + ' / ORIGEN ' + fmt(o.net) + ') : le guide demande le poids net du bordereau, à faire corriger'); }
+        else erreurs.push('Volume : RACP ' + fmt(g.net) + ' kg ≠ ORIGEN ' + fmt(o.net) + ' kg net payé (écart ' + (ecart > 0 ? '+' : '') + fmt(ecart) + ' kg)' + conseilTicket(o));
+      } else if (Math.abs(ecart) > 0) { arrondi = true; examiner.push('Écart de ' + (ecart > 0 ? '+' : '') + ecart + ' kg (RACP ' + fmt(g.net) + ' / ORIGEN ' + fmt(o.net) + ')' + conseilTicket(o)); }
       else if (g.ventes.length > 1) examiner.push(g.ventes.length + ' ventes pour ce connaissement mais annulation(s) passée(s) : net conforme (' + fmt(g.net) + ' kg)');
       // 2. coopérative
       const acheteurRef = N(l.refAcheteur), nom = N(o.coop), complet = N(o.coop_complet);
@@ -102,6 +102,11 @@
   // d = détail lu dans RACP (parseDetail) ; l = ligne de la liste ; o = camion ORIGEN. Retourne { E: erreurs, X: à examiner, OK: points conformes }
   const sansEsp = (x) => String(x || '').replace(/\s+/g, '').toUpperCase();
   const ACHETEUR_RA = 'RA_00041492109';
+  // Le ticket de pesée fait foi (le Conseil peut se tromper ; ORIGEN peut aussi avoir un poids non corrigé)
+  function conseilTicket(o) {
+    if (o.ticket_net === null || o.ticket_net === undefined) return ' — le ticket de pesée fait foi : à vérifier sur le ticket joint';
+    return o.ticket_net === o.net ? ' — ORIGEN = ticket de pesée (' + fmt(o.ticket_net) + ' kg) : le ticket fait foi, donc la coopérative/le Conseil doit corriger sur RACP' : ' — ORIGEN (' + fmt(o.net) + ' kg) ≠ ticket de pesée (' + fmt(o.ticket_net) + ' kg) : vérifier le ticket joint et corriger ORIGEN si besoin';
+  }
   function controleDetail(d, l, o) {
     const E = [], X = [], OK = [];
     const ctrl = (cond, ok, err, mineur) => { if (cond) OK.push(ok); else (mineur ? X : E).push(err); };
@@ -111,16 +116,16 @@
     if (o.pesee_le) ctrl(d.dateResp === o.pesee_le || d.dateResp === o.pesee_p1, 'Date de responsabilité = date de pesée (' + d.dateResp + ')', 'Date de responsabilité ' + d.dateResp + ' ≠ date de pesée ORIGEN ' + o.pesee_le);
     else X.push('Date de pesée absente d’ORIGEN : date de responsabilité non vérifiable');
     // Vendeur
-    if (o.code_ra) ctrl(d.vendeurCode === o.code_ra, 'Code RA vendeur ' + d.vendeurCode, 'Code RA vendeur ' + d.vendeurCode + ' ≠ ORIGEN ' + o.code_ra);
-    else X.push('Code RA de la coopérative absent d’ORIGEN : non vérifiable');
+    // Le code RA n'est pas contrôlé (certificats non saisis dans ORIGEN) : on vérifie le NOM de la coopérative
     const noms = [o.fournisseur, o.coop, o.coop_complet].map(N).filter(Boolean);
-    ctrl(!d.vendeurNom || noms.indexOf(N(d.vendeurNom)) >= 0, 'Nom du vendeur : ' + d.vendeurNom, 'Nom du vendeur « ' + d.vendeurNom + ' » différent d’ORIGEN (« ' + (o.fournisseur || o.coop) + ' »)', true);
+    const memeNom = (a) => { a = N(a); return !!a && noms.some((n) => n === a || (a.length > 4 && (n.indexOf(a) >= 0 || a.indexOf(n) >= 0))); };
+    ctrl(memeNom(d.vendeurNom), 'Nom du vendeur = coopérative (' + d.vendeurNom + ')', 'Nom du vendeur « ' + d.vendeurNom + ' » ≠ coopérative ORIGEN « ' + (o.fournisseur || o.coop) + ' »');
     ctrl(d.vendeurRef === conn, 'Référence vendeur = connaissement', 'Référence vendeur « ' + d.vendeurRef + ' » ≠ connaissement ' + conn);
     ctrl(d.vendeurContrat === conn, 'N° de contrat vendeur = connaissement', 'N° de contrat vendeur « ' + d.vendeurContrat + ' » ≠ connaissement ' + conn);
     // Acheteur
     ctrl(d.acheteurCode === ACHETEUR_RA, 'Code RA acheteur ' + ACHETEUR_RA, 'Code RA acheteur « ' + d.acheteurCode + ' » ≠ ' + ACHETEUR_RA);
     ctrl(N(d.acheteurNom).indexOf('ECORIGINE') >= 0, 'Acheteur : ECORIGINE S.A', 'Acheteur « ' + d.acheteurNom + ' »');
-    ctrl(noms.indexOf(N(d.acheteurRef)) >= 0, 'Référence acheteur = nom de la coopérative', 'Référence acheteur « ' + d.acheteurRef + ' » ≠ nom de la coopérative « ' + o.coop + ' »');
+    ctrl(memeNom(d.acheteurRef), 'Référence acheteur = nom de la coopérative', 'Référence acheteur « ' + d.acheteurRef + ' » ≠ nom de la coopérative « ' + o.coop + ' »');
     ctrl(d.acheteurContrat === conn, 'N° de contrat acheteur = connaissement', 'N° de contrat acheteur « ' + d.acheteurContrat + ' » ≠ connaissement ' + conn);
     // Transport
     ctrl(/^CAMION$/i.test(d.transport), 'Transport : CAMION', 'Type de transport « ' + d.transport + ' » au lieu de CAMION');
@@ -131,21 +136,24 @@
     // Produit
     ctrl(/^cacao$/i.test(d.produit), 'Produit : Cacao', 'Produit « ' + d.produit + ' » au lieu de Cacao');
     ctrl(/non applicable/i.test(d.variete) && /non applicable/i.test(d.classification), 'Variété et classification : Non applicable', 'Variété « ' + d.variete + ' » / classification « ' + d.classification + ' » : attendu « Non applicable »');
-    ctrl(Math.round(d.volume) === o.net, 'Volume commercé = poids net payé (' + fmt(o.net) + ' kg)', 'Volume commercé ' + fmt(d.volume) + ' kg ≠ poids net payé ORIGEN ' + fmt(o.net) + ' kg');
+    ctrl(Math.round(d.volume) === o.net, 'Volume commercé = poids net payé (' + fmt(o.net) + ' kg)', 'Volume commercé ' + fmt(d.volume) + ' kg ≠ poids net payé ORIGEN ' + fmt(o.net) + ' kg' + conseilTicket(o));
+    if (o.ticket_net !== null && o.ticket_net !== undefined && o.ticket_net !== o.net) E.push('Dans ORIGEN, le poids net payé (' + fmt(o.net) + ' kg) ≠ poids du ticket de pesée (' + fmt(o.ticket_net) + ' kg) : corriger ORIGEN d’abord');
     ctrl(/volume certif/i.test(d.produitLigne) && /s[eé]ch/i.test(d.produitLigne) && /identity preserved/i.test(d.produitLigne), 'Ligne produit : volume certifié, fèves séchées, Identity Preserved', 'Ligne produit « ' + d.produitLigne + ' » ≠ volume certifié / fèves de cacao séchées / Identity Preserved');
     ctrl(/identity preserved|segregated|identit/i.test(d.niveau), 'Niveau de traçabilité : ' + d.niveau, 'Niveau de traçabilité « ' + d.niveau + ' » : attendu Segregated ou Identité Préservée');
     // Empreinte : prime = 121,06 USD/tonne sur le poids net payé
-    const attendu = usd(o.net);
-    ctrl(d.premium !== null && Math.abs(d.premium - attendu) <= 0.011, 'Prime ' + d.premium + ' USD = ' + PRIME_USD_TONNE + ' USD/t × ' + fmt(o.net) + ' kg', 'Prime ' + d.premium + ' USD ≠ attendu ' + attendu.toFixed(2) + ' USD (' + PRIME_USD_TONNE + ' USD/t × ' + fmt(o.net) + ' kg net payé)');
+    const attendu = usd(d.volume);
+    ctrl(d.premium !== null && Math.abs(d.premium - attendu) <= 0.011, 'Prime ' + d.premium + ' USD = ' + PRIME_USD_TONNE + ' USD/t × ' + fmt(d.volume) + ' kg', 'Prime ' + d.premium + ' USD ≠ attendu ' + attendu.toFixed(2) + ' USD (' + PRIME_USD_TONNE + ' USD/t × ' + fmt(d.volume) + ' kg déclarés)');
     ctrl(d.totalID === 0, 'Total ID (USD) = 0', 'Total ID (USD) = ' + d.totalID + ' au lieu de 0');
-    if (o.code_ra) ctrl(!d.empreinteCode || d.empreinteCode === o.code_ra, 'Empreinte au nom de la coopérative', 'Empreinte au nom de ' + d.empreinteCode + ' ≠ ' + o.code_ra);
     // Pièces jointes : liasse = connaissement + ticket de pesée
     const pj = d.pieces || [];
-    if (!pj.length) E.push('Aucune pièce jointe (liasse : connaissement + ticket de pesée)');
-    else { const aPes = pj.some((n) => /pes|ticket|bulletin/i.test(n)), aCon = pj.some((n) => /connaiss/i.test(n)); ctrl(aPes && aCon, 'Pièces jointes : ' + pj.join(' + '), 'Pièces jointes : ' + (aPes ? '' : 'ticket de pesée ') + (aCon ? '' : 'connaissement ') + 'non reconnu(s) dans « ' + pj.join(' ; ') + ' »', true); }
+    // Le ticket de pesée est la pièce sur laquelle on déclare : indispensable. Le connaissement l'accompagne normalement.
+    if (!pj.length) E.push('Aucune pièce jointe : il faut au moins le ticket de pesée (idéalement + le connaissement)');
+    else {
+      const aPes = pj.some((n) => /pes|ticket|bulletin|reception/i.test(n)), aCon = pj.some((n) => /connaiss/i.test(n));
+      if (!aPes) E.push('Ticket de pesée non reconnu dans les pièces jointes « ' + pj.join(' ; ') + ' » : à vérifier');
+      else OK.push('Ticket de pesée joint' + (aCon ? ' + connaissement' : ' (sans connaissement)') + ' : ' + pj.join(' + '));
+    }
     if (d.redevance !== null) OK.push('Redevance de participation : ' + d.redevance + ' USD (calculée par RACP)');
-    // Potentiel validé
-    if (o.potentiel > 0) ctrl(o.livre_ra <= o.potentiel, 'Potentiel : ' + fmt(o.livre_ra) + ' kg livrés RA ≤ ' + fmt(o.potentiel) + ' kg validés', 'Dépasse le potentiel validé : ' + fmt(o.livre_ra) + ' kg livrés RA > ' + fmt(o.potentiel) + ' kg');
     return { E, X, OK };
   }
 
@@ -256,7 +264,7 @@
       try {
         const res = controleDetail(await chargerDetail(l.href), l, parConn[l.refVendeur]);
         v.ok = res.OK;
-        if (res.E.length) { v.niveau = 'erreur'; v.raisons = res.E.concat(v.niveau === 'erreur' ? [] : [], v.raisons.filter((x) => !/^Conforme/.test(x))); }
+        if (res.E.length) { v.niveau = 'erreur'; const volDetail = res.E.some((e) => /^Volume commercé/.test(e)); v.raisons = res.E.concat(v.raisons.filter((x) => !/^Conforme/.test(x) && !(volDetail && /^(Écart de|Volume :)/.test(x)))); }
         else if (res.X.length || v.niveau !== 'ok') { v.niveau = v.niveau === 'erreur' ? 'erreur' : 'examiner'; v.raisons = v.raisons.filter((x) => !/^Conforme/.test(x)).concat(res.X); }
         else v.raisons = ['Conforme au guide et à ORIGEN (' + res.OK.length + ' points) : ' + fmt(parConn[l.refVendeur].net) + ' kg net payé, prime ' + usd(parConn[l.refVendeur].net).toFixed(2) + ' USD'];
       } catch (e) { pannes++; v.raisons.push('Détail non lu : ' + e.message); if (v.niveau === 'ok') v.niveau = 'examiner'; }
