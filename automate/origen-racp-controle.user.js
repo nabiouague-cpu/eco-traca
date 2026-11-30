@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Elijah — contrôle des déclarations RACP (ORIGEN)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.4.4
+// @version      0.4.5
 // @description  Fait des tours réguliers sur MultiTrace (RACP), envoie ses verdicts à ORIGEN (onglet Déclaration) et confirme sur RACP uniquement les lignes que Nabi a demandées. Lit les transactions affichées dans MultiTrace (RACP), ouvre leur détail et les compare avec ORIGEN selon le guide de déclaration (poids net payé, prime, code RA, camion/remorque, dates, pièces jointes, doublons) et dit quelles lignes valider. Lecture seule : ne clique jamais sur Confirmer/Rejeter.
 // @author       ECORIGINE — ORIGEN
 // @match        https://portal.ra.org/*
@@ -35,7 +35,9 @@
   // camions : camions d'ORIGEN (action « camions »)
   // Retourne { verdicts: { id: {niveau, raisons[], usd} }, groupes: { connaissement: {...} } }
   // niveau : 'ok' (valider) · 'arrondi' (valider, écart d'1 kg) · 'examiner' · 'erreur' · 'hors' (pas un camion) · 'clos' (annulé / rejeté / retiré)
-  function evaluer(lignes, camions) {
+  function evaluer(lignes, camions, coopsCampagne) {
+    // coopsCampagne : noms (normalisés) des coopératives qui ont déchargé cette campagne selon ORIGEN ; null = liste indisponible, pas de filtre
+    const dansCampagne = (nom) => { const a = N(nom); return !coopsCampagne || !a || coopsCampagne.some((n) => n === a || (a.length > 4 && n.length > 4 && (n.indexOf(a) >= 0 || a.indexOf(n) >= 0))); };
     const parConn = {}; (camions || []).forEach((c) => { (parConn[c.connaissement] = parConn[c.connaissement] || []).push(c); });
     const actifs = ['A confirmer', 'Confirmé'];
     const groupes = {};
@@ -64,6 +66,7 @@
       if (!ori.length) {
         const an = /^SC\d+-(\d{4})-/i.exec(l.refVendeur || '');
         if (an && Number(an[1]) < 2026) { v.niveau = 'hors'; v.raisons.push('Campagne précédente (' + an[1] + ') : ORIGEN ne suit que la campagne 2026-2027, hors contrôle'); return; }
+        if (!dansCampagne(l.de)) { v.niveau = 'hors'; v.raisons.push('Coopérative « ' + l.de + ' » : aucune livraison cette campagne dans ORIGEN, hors contrôle'); return; }
         v.niveau = 'erreur'; v.raisons.push('Connaissement inconnu d’ORIGEN (ou sans poids net payé)'); return;
       }
       const o = ori[0];
@@ -320,7 +323,9 @@
     if (!lignes.length) { dire('<b style="color:#b3261e">Aucune transaction trouvée sur cette page.</b> Ouvre MultiTrace › onglet Transaction, puis lance une recherche.'); return; }
     dire('Lecture de ' + lignes.length + ' ligne(s) et comparaison avec ORIGEN…');
     let r; try { r = await appeler('camions', { connaissements: [...new Set(lignes.map((l) => l.refVendeur).filter((x) => EST_CONNAISSEMENT.test(x)))] }); } catch (e) { dire('<b style="color:#b3261e">' + esc(e.message) + '</b>'); panneau().querySelector('#or-token').style.display = ''; return; }
-    const ev = evaluer(lignes, r.camions);
+    // coopératives qui ont déchargé cette campagne selon ORIGEN : seules leurs déclarations sont contrôlées
+    let coopsCamp = null; try { const rc = await appeler('coops_campagne', { depuis: '2026-09-01' }); if (rc && rc.noms && rc.noms.length) coopsCamp = rc.noms.map((x) => N(x)).filter(Boolean); } catch (e) { /* liste indisponible : pas de filtre */ }
+    const ev = evaluer(lignes, r.camions, coopsCamp);
     const parConn = {}; (r.camions || []).forEach((c) => { if (!parConn[c.connaissement]) parConn[c.connaissement] = c; });
     // 2e niveau : détail de chaque ligne « A confirmer » (lecture seule), comparé au guide de déclaration et à ORIGEN
     const aVerifier = lignes.filter((l) => l.statut === 'A confirmer' && ['hors', 'clos'].indexOf(ev.verdicts[l.id].niveau) < 0 && parConn[l.refVendeur]);
