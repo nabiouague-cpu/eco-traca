@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ORIGEN ↔ RACP (contrôle des déclarations MultiTrace)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.1.0
+// @version      0.1.1
 // @description  Lit les transactions affichées dans MultiTrace (RACP), les compare avec ORIGEN (poids net payé, coopérative, date, doublons, annulations) et dit quelles lignes valider. Lecture seule : ne clique jamais sur Confirmer/Rejeter.
 // @author       ECORIGINE — ORIGEN
 // @match        https://portal.ra.org/*
@@ -16,15 +16,15 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.1.0';
+  const VERSION = '0.1.1';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/multitrace-controle';
-  const PRIME_FCFA_KG = 70, FCFA_PAR_USD = 578.248;   // valeur en vigueur pour toute déclaration (17/11/2026)
+  const PRIME_USD_TONNE = 121.06, PRIME_FCFA_KG = 70;  // prime = 121,06 USD/tonne (= 70 F/kg au cours du 01/10/2026) — vérifié sur RACP : 42 073 kg → 5 093,36 USD
   const TOLERANCE_KG = 1;                              // écart d'arrondi accepté (le poids net payé est exact, RACP arrondit parfois d'1 kg)
 
   const N = (s) => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toUpperCase().replace(/[^A-Z0-9]+/g, ' ').trim();
   const num = (s) => { const v = parseFloat(String(s || '').replace(/[\s ]/g, '').replace(/,/g, '')); return isNaN(v) ? 0 : v; };
   const fmt = (n) => Math.round(n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
-  const usd = (kg) => Math.round(kg * PRIME_FCFA_KG / FCFA_PAR_USD * 100) / 100;
+  const usd = (kg) => Math.round(kg * PRIME_USD_TONNE / 1000 * 100) / 100;
   const EST_CONNAISSEMENT = /^SC\d{5,7}-\d{4}-\d+-\d+$/i;
 
   // ---------- LOGIQUE (pure, testable) ----------
@@ -181,7 +181,7 @@
     const okLignes = lignes.filter((l) => ['ok', 'arrondi'].indexOf(ev.verdicts[l.id].niveau) >= 0 && l.statut === 'A confirmer');
     dire('<div style="font-weight:bold;margin-bottom:4px">'
       + '<span style="color:#2E7D46">✅ ' + (cpt.ok + cpt.arrondi) + ' à valider</span> · <span style="color:#B8720A">⚠ ' + cpt.examiner + ' à examiner</span> · <span style="color:#B3261E">❌ ' + cpt.erreur + ' erreur(s)</span></div>'
-      + '<div style="color:#5B6B68;margin-bottom:6px">Sur les lignes « A confirmer » sûres : ' + fmt(volOK) + ' kg, prime attendue ≈ ' + usd(volOK).toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, '\u00a0') + ' USD (' + fmt(volOK * PRIME_FCFA_KG) + ' FCFA à ' + PRIME_FCFA_KG + ' F/kg, ' + FCFA_PAR_USD + ' F/USD). La liste ne contient pas le montant en USD : il est recalculé ici.</div>'
+      + '<div style="color:#5B6B68;margin-bottom:6px">Sur les lignes « A confirmer » sûres : ' + fmt(volOK) + ' kg, prime attendue ≈ ' + usd(volOK).toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, '\u00a0') + ' USD (' + fmt(volOK * PRIME_FCFA_KG) + ' FCFA à ' + PRIME_FCFA_KG + ' F/kg, soit ' + PRIME_USD_TONNE + ' USD/tonne). La liste ne contient pas le montant en USD : il est recalculé ici.</div>'
       + bloc('erreur') + bloc('examiner') + bloc('arrondi')
       + (okLignes.length ? '<details style="margin-top:4px"><summary style="cursor:pointer;color:#2E7D46">✅ ' + okLignes.length + ' ligne(s) conformes à valider</summary>' + okLignes.map((l) => '<div style="padding:2px 6px">' + esc(l.refVendeur) + ' · ' + esc(l.refAcheteur) + ' · ' + fmt(l.volume) + ' kg · n° ' + l.id + '</div>').join('') + '</details>' : '')
       + '<div style="margin-top:6px;color:#777;font-size:11px">' + cpt.clos + ' ligne(s) annulée(s)/rejetée(s)/retirée(s), ' + cpt.hors + ' hors contrôle (ventes de lots aux clients, remboursements). Les lignes sont colorées dans le tableau ; survole une ligne pour voir la raison.</div>');
