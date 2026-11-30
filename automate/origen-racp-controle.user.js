@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Elijah — contrôle des déclarations RACP (ORIGEN)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.4.6
+// @version      0.4.7
 // @description  Fait des tours réguliers sur MultiTrace (RACP), envoie ses verdicts à ORIGEN (onglet Déclaration) et confirme sur RACP uniquement les lignes que Nabi a demandées. Lit les transactions affichées dans MultiTrace (RACP), ouvre leur détail et les compare avec ORIGEN selon le guide de déclaration (poids net payé, prime, code RA, camion/remorque, dates, pièces jointes, doublons) et dit quelles lignes valider. Lecture seule : ne clique jamais sur Confirmer/Rejeter.
 // @author       ECORIGINE — ORIGEN
 // @match        https://portal.ra.org/*
@@ -21,6 +21,7 @@
   const VERSION = '0.4.4';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/multitrace-controle';
   const API2 = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/racp-declarations';   // tours, ordres de validation
+  const PHRASE_PRIME = 'Prime utilisée pour la déclaration : 121,06 USD/t (= 70 FCFA/kg), au taux du 1er octobre 2026 : 1 USD = 578,248 FCFA.';  // doit figurer dans le commentaire de la déclaration (demande de Nabi, 30/11)
   const PRIME_USD_TONNE = 121.06, PRIME_FCFA_KG = 70;  // prime = 121,06 USD/tonne (= 70 F/kg au cours du 01/10/2026) — vérifié sur RACP : 42 073 kg → 5 093,36 USD
   const TOLERANCE_KG = 1;                              // écart d'arrondi accepté (le poids net payé est exact, RACP arrondit parfois d'1 kg)
 
@@ -153,6 +154,8 @@
     const attendu = usd(d.volume);
     ctrl(d.premium !== null && Math.abs(d.premium - attendu) <= 0.011, 'Prime ' + d.premium + ' USD = ' + PRIME_USD_TONNE + ' USD/t × ' + fmt(d.volume) + ' kg', 'Prime ' + d.premium + ' USD ≠ attendu ' + attendu.toFixed(2) + ' USD (' + PRIME_USD_TONNE + ' USD/t × ' + fmt(d.volume) + ' kg déclarés)');
     ctrl(d.totalID === 0, 'Total ID (USD) = 0', 'Total ID (USD) = ' + d.totalID + ' au lieu de 0');
+    // Commentaire de la déclaration : la phrase sur la prime utilisée doit y figurer (espaces, accents et ponctuation ne comptent pas)
+    ctrl(N(d.commentaire).indexOf(N(PHRASE_PRIME)) >= 0, 'Commentaire : phrase sur la prime utilisée présente', d.commentaire ? 'Commentaire « ' + d.commentaire + ' » : la phrase sur la prime utilisée est absente' : 'Commentaire vide : la phrase sur la prime utilisée est absente (« ' + PHRASE_PRIME + ' »)');
     // Pièces jointes : liasse = connaissement + ticket de pesée
     const pj = d.pieces || [];
     // Le ticket de pesée est la pièce sur laquelle on déclare : indispensable. Le connaissement l'accompagne normalement.
@@ -213,6 +216,7 @@
       acheteurCode: get(/^MEMBERCODE/, 1), acheteurNom: get(/^NOM$/, 1), acheteurRef: get(/^REFERENCE/, 1), acheteurContrat: get(/CONTRAT/, 1),
       transport: get(/TYPE DE TRANSPORT/), gscn: get(/GSCN/), connaissementC: get(/^CONNAISSEMENT/), dateEnvoi: get(/DATE D ENVOI/),
       produit: get(/^PRODUIT$/, 0), produitLigne: get(/^PRODUIT$/, 1), variete: get(/VARIETE/), classification: get(/CLASSIFICATION/), volume: num(get(/VOLUME COMMERCE/)), niveau: get(/NIVEAU DE TRACABILITE/),
+      commentaire: get(/400 CARACTERES/),
       premium: null, totalID: null, empreinteCode: '', redevance: null, pieces: [],
     };
     [...doc.querySelectorAll('table')].forEach((t) => { if (/PREMIUM/i.test(N(t.rows[0] ? t.rows[0].textContent : '')) && t.rows[1]) { const c = [...t.rows[1].cells].map((x) => x.textContent.trim()); d.empreinteCode = c[0] || ''; d.premium = num(c[2]); d.totalID = num(c[3]); } });
@@ -370,6 +374,7 @@
     if (/^Volume commercé|^Volume :|^Écart de|Doublon|^Dans ORIGEN/.test(x)) return 'Produit — volume (ticket de pesée)';
     if (/^Produit|^Variété|^Ligne produit|^Niveau de traçabilité/.test(x)) return 'Produit';
     if (/^Prime|^Total ID|^Empreinte/.test(x)) return 'Empreinte (prime)';
+    if (/^Commentaire/.test(x)) return 'Commentaire';
     if (/pièce|Ticket de pesée/i.test(x)) return 'Pièces jointes';
     if (/Connaissement inconnu|refoulé|Type de cacao|Coopérative :/.test(x)) return 'Contrôle ORIGEN';
     return 'Autre';
