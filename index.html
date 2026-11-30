@@ -9115,7 +9115,7 @@ function renderLiassesTabCorps(){
   // --- En-tête : titre, actions
   html += '<div class="ls-head"><div><h3>Liasses documentaires</h3><p>Un PDF par connaissement, rangé dans LIASSE DOCUMENTAIRE 26-27 (port › traitant › coopérative). Le client de chaque camion est déduit des lots d\'usinage, et l\'inventaire est comparé aux camions déchargés dans nos usines.'+(E.inventaire?' <span class="ls-maj">Inventaire du '+dateFr(E.inventaire)+' à '+String(E.inventaire).slice(11,16)+'</span>':'')+'</p></div>'
     + '<div class="ls-actions">'
-    + '<div class="ls-grp"><button class="btn btn-primary" onclick="liasseExportOuvrir(\'manquantes\')">⬇ Liasses manquantes</button><button class="btn" onclick="liasseExportOuvrir(\'tout\')">⬇ Tout l\'état</button><button class="btn btn-primary" onclick="lcOuvrir()" title="Assemble les liasses cochées (par coopérative, par traitant…) en un seul PDF : page blanche avec le nom de la coopérative et ses connaissements, puis ses liasses avec leur bordereau">📚 Liasses en un seul PDF</button><button class="btn" onclick="state.liasseCharge=false;render()" title="Relit l\'inventaire des liasses">↻ Actualiser</button></div>'
+    + '<div class="ls-grp"><button class="btn btn-primary" onclick="liasseExportOuvrir(\'manquantes\')">⬇ Liasses manquantes</button><button class="btn" onclick="liasseExportOuvrir(\'tout\')">⬇ Tout l\'état</button><button class="btn btn-primary" onclick="lcOuvrir()" title="Assemble les liasses cochées (par coopérative, par traitant…) en un seul PDF : page blanche avec le nom de la coopérative et ses connaissements, puis ses liasses avec leur bordereau">📚 Liasses en un seul PDF</button><button class="btn" onclick="ltriOuvrir()" title="Ne garde dans chaque liasse que le bordereau, le connaissement, le ticket de pesée et le(s) bulletin(s) d\'analyse : les autres pages sont retirées dans OneDrive (original copié avant)">✂ Trier les pages</button><button class="btn" onclick="state.liasseCharge=false;render()" title="Relit l\'inventaire des liasses">↻ Actualiser</button></div>'
     + '<div class="ls-grp">'+liasseOneDriveBoutons()+'<button class="btn" onclick="liasseBordereauxChoisir()" title="Dépose des PDF de liasse : ORIGEN ajoute le bordereau de réception en première page et le cachet RA (selon le niveau de traçabilité) sur chaque page">📎 Déposer des PDF à compléter</button><input type="file" id="liasseBordFichiers" accept="application/pdf,.pdf" multiple style="display:none" onchange="liasseBordereauxLancer(this.files);this.value=\'\'"></div>'
     + '</div></div><div class="hint" id="liasseBordStatut" style="margin:-4px 0 10px"></div>';
   // --- Indicateurs
@@ -9664,6 +9664,136 @@ async function lcTelecharger(){
     if (btn){ btn.disabled = false; btn.textContent = txt; }
   }
   state.lcEnCours = false;
+}
+// ====================== TRI DES PAGES DES LIASSES (ne garder que les pièces utiles) ======================
+// Pièces gardées : bordereau de réception, connaissement, ticket de pesée de l'usine (bulletin SAIGIC), bulletin(s) d'analyse. Tout le reste (pesées sur pont, tableaux, etc.) est retiré.
+// Méthode : chaque page est un scan (pas de texte) → OCR du HAUT de la page (là où est le titre du document) → type reconnu par mots-clés.
+// La 1re page est le bordereau d'ORIGEN quand le PDF porte le repère ORIGEN-BORDEREAU (aucun OCR). Une page non reconnue est considérée comme inutile.
+// Sécurité : une liasse où moins de 2 pièces utiles (hors bordereau) sont reconnues n'est PAS touchée (« à vérifier ») ; avant chaque modification, le PDF d'origine est copié dans OneDrive › ORIGEN_avant_tri_pages.
+const LTRI_CLE = 'origen_tri_pages_v1', LTRI_UTILES = ['bordereau','connaissement','ticket','analyse'], LTRI_DOSSIER = 'ORIGEN_avant_tri_pages';
+const LTRI_LIB = { bordereau:'bordereau', connaissement:'connaissement', ticket:'ticket de pesée', analyse:'bulletin d\'analyse', '':'non reconnue' };
+function ltriCache(){ try{ return JSON.parse(localStorage.getItem(LTRI_CLE)||'{}'); }catch(e){ return {}; } }
+function ltriCacheEcrire(c){ try{ localStorage.setItem(LTRI_CLE, JSON.stringify(c)); }catch(e){} }
+function ltriClasser(texte){
+  const s = String(texte||'').toUpperCase().normalize('NFD').replace(/[̀-ͯ]/g,'').replace(/\s+/g,' ');
+  if (/BORDEREAU DE RECEPTION/.test(s)) return 'bordereau';
+  if (/BULLETIN D.? ?ANALYSE|ANALYSE CACAO|CONTROLE A L.? ?ENTREE DES USINES/.test(s)) return 'analyse';
+  if (/CONNAISSEMENT ENTREE|ENTREE USINE TRAC/.test(s)) return 'connaissement';
+  if (/BULLETIN SAIGIC|INDICATION CONNAISSEMENT|TICKET DE PES/.test(s)) return 'ticket';
+  return '';
+}
+function ltriCleCache(it){ return it.f.id+'|'+(Number(it.f.taille)||0)+'|'+(it.f.modifie_le||''); }
+function ltriOuvrir(){
+  if (!GRAPH_CLIENT_ID){ showToast('La connexion OneDrive n\'est pas encore en place.'); return; }
+  if (!state.ltri) state.ltri = { phase:'accueil', items:[], fait:0, total:0, q:'' };
+  state.modal = { type:'liasseTri', payload:{} }; render();
+}
+function ltriStatut(x){
+  const utiles = x.types.filter(t=>t && t!=='bordereau').length, retirer = x.types.filter(t=>LTRI_UTILES.indexOf(t)<0).length;
+  if (!retirer) return { k:'propre', txt:'Rien à retirer', n:0 };
+  if (utiles<2) return { k:'verifier', txt:'À vérifier : trop peu de pièces reconnues (non touchée)', n:retirer };
+  return { k:'pret', txt:retirer+' page'+(retirer>1?'s':'')+' à retirer', n:retirer };
+}
+function ltriMajProg(){ const e = document.getElementById('ltri-prog'); if (e && state.ltri) e.textContent = state.ltri.msg || ''; }
+async function ltriAnalyserTout(){
+  const T = state.ltri; if (!T || T.phase==='scan' || T.phase==='appli') return;
+  let L, lib, Tess; try{ lib = await chargerPdfJs(); Tess = await chargerTesseractJs(); try{ await graphJeton(true); }catch(e){ throw new Error('connecte d\'abord OneDrive ('+e.message+')'); } }catch(e){ showToast('Analyse impossible : '+e.message, 'error'); return; }
+  const items = lcItems().sort(lcTri); T.items = items.map(it=>({ cle:it.cle, cn:it.cn, coop:it.coop, traitant:it.traitant, id:it.f.id, nom:it.f.nom, ck:ltriCleCache(it), types:null, erreur:'', coche:true }));
+  T.phase = 'scan'; T.fait = 0; T.total = T.items.length; T.stop = false; T.msg = 'Analyse : 0 / '+T.total; render();
+  const cache = ltriCache(); let suivant = 0;
+  const bossu = async ()=>{
+    const worker = await Tess.createWorker('fra');
+    try{
+      while (!T.stop){
+        const i = suivant++; if (i>=T.items.length) break; const x = T.items[i];
+        if (cache[x.ck]){ x.types = cache[x.ck]; T.fait++; T.msg = 'Analyse : '+T.fait+' / '+T.total; ltriMajProg(); continue; }
+        try{
+          const r = await graphFetchAvecReprise('/me/drive/items/'+x.id+'/content', undefined, 3);
+          const doc = await lib.getDocument({ data:new Uint8Array(await r.arrayBuffer()) }).promise;
+          let kw = ''; try{ kw = String((((await doc.getMetadata()).info)||{}).Keywords||''); }catch(e){}
+          const types = [];
+          for (let p=1; p<=doc.numPages && !T.stop; p++){
+            if (p===1 && kw.indexOf(LIASSE_MARQUE_BORDEREAU)>=0){ types.push('bordereau'); continue; }
+            const pg = await doc.getPage(p), vp = pg.getViewport({ scale:1.5 });
+            const c = document.createElement('canvas'); c.width = Math.round(vp.width); c.height = Math.round(vp.height);
+            await pg.render({ canvasContext:c.getContext('2d'), viewport:vp }).promise;
+            const h = Math.round(c.height*0.5), c2 = document.createElement('canvas'); c2.width = c.width; c2.height = h;
+            c2.getContext('2d').drawImage(c, 0,0,c.width,h, 0,0,c.width,h);
+            const { data } = await worker.recognize(c2); types.push(ltriClasser(data.text));
+          }
+          if (T.stop) break;
+          x.types = types; cache[x.ck] = types; ltriCacheEcrire(cache);
+        }catch(e){ x.erreur = (e && e.message) || String(e); }
+        T.fait++; T.msg = 'Analyse : '+T.fait+' / '+T.total+' liasses'; ltriMajProg();
+      }
+    } finally { try{ await worker.terminate(); }catch(e){} }
+  };
+  try{ await Promise.all([bossu(), bossu(), bossu()]); }catch(e){ showToast('Analyse interrompue : '+(e && e.message || e), 'error'); }
+  T.phase = T.stop ? 'accueil' : 'pret'; T.msg = T.stop ? 'Analyse arrêtée (les liasses déjà lues sont gardées en mémoire).' : 'Analyse terminée : '+T.items.filter(x=>x.types).length+' liasse(s) lue(s)'+(T.items.some(x=>x.erreur) ? ', '+T.items.filter(x=>x.erreur).length+' en erreur' : '')+'.'; render();
+}
+function ltriArreter(){ if (state.ltri) state.ltri.stop = true; }
+function ltriCocher(i, v){ if (state.ltri && state.ltri.items[i]) state.ltri.items[i].coche = !!v; ltriMajCompte(); }
+function ltriAPrendre(){ return (state.ltri ? state.ltri.items : []).filter(x=>x.types && x.coche && ltriStatut(x).k==='pret'); }
+function ltriMajCompte(){ const e = document.getElementById('ltri-compte'); if (!e) return; const a = ltriAPrendre(); e.textContent = a.length+' liasse(s) à trier · '+a.reduce((s,x)=>s+ltriStatut(x).n,0)+' pages à retirer'; }
+function ltriRecherche(v){ const q = String(v||'').trim().toLowerCase(); if (state.ltri) state.ltri.q = v; document.querySelectorAll('#ltri-liste tr[data-t]').forEach(tr=>{ tr.style.display = (!q || tr.getAttribute('data-t').indexOf(q)>=0) ? '' : 'none'; }); }
+async function ltriDossierSauvegarde(){
+  if (state.ltriDossierId) return state.ltriDossierId;
+  try{ const j = await (await graphFetch('/me/drive/root:/'+LTRI_DOSSIER)).json(); if (j && j.id){ state.ltriDossierId = j.id; return j.id; } }
+  catch(e){ if (!/\s404\b/.test((e && e.message)||'')) throw e; }
+  const j = await (await graphFetch('/me/drive/root/children', { method:'POST', headers:{ 'Content-Type':'application/json' }, body:JSON.stringify({ name:LTRI_DOSSIER, folder:{}, '@microsoft.graph.conflictBehavior':'fail' }) })).json();
+  state.ltriDossierId = j.id; return j.id;
+}
+async function ltriSauvegarder(octets, nom){
+  const d = await ltriDossierSauvegarde(), chemin = '/me/drive/items/'+d+':/'+encodeURIComponent(nom)+':';
+  if (octets.length < 3500000){ await graphFetchAvecReprise(chemin+'/content?@microsoft.graph.conflictBehavior=rename', { method:'PUT', headers:{ 'Content-Type':'application/pdf' }, body:octets }, 3); return; }
+  const sess = await (await graphFetch(chemin+'/createUploadSession', { method:'POST', headers:{ 'Content-Type':'application/json' }, body:JSON.stringify({ item:{ '@microsoft.graph.conflictBehavior':'rename' } }) })).json();
+  const r = await fetch(sess.uploadUrl, { method:'PUT', headers:{ 'Content-Range':'bytes 0-'+(octets.length-1)+'/'+octets.length }, body:octets });
+  if (!r.ok) throw new Error('copie de sauvegarde refusée ('+r.status+')');
+}
+async function ltriAppliquer(){
+  const T = state.ltri; if (!T || T.phase==='appli' || T.phase==='scan') return;
+  const A = ltriAPrendre(); if (!A.length){ showToast('Aucune liasse à trier.'); return; }
+  let L; try{ L = await chargerPdfLib(); await graphJeton(true); }catch(e){ showToast('Impossible : '+e.message, 'error'); return; }
+  T.phase = 'appli'; T.stop = false; let ok = 0, pages = 0; const echecs = []; T.msg = 'Tri : 0 / '+A.length; render();
+  for (let k=0; k<A.length && !T.stop; k++){
+    const x = A[k];
+    try{
+      const buf = await (await graphFetchAvecReprise('/me/drive/items/'+x.id+'/content', undefined, 4)).arrayBuffer();
+      const octets = new Uint8Array(buf);
+      const src = await L.PDFDocument.load(octets, { ignoreEncryption:true, updateMetadata:false });
+      if (src.getPageCount()!==x.types.length) throw new Error('le fichier a changé depuis l\'analyse (relance l\'analyse)');
+      const garder = []; x.types.forEach((t,i)=>{ if (LTRI_UTILES.indexOf(t)>=0) garder.push(i); });
+      if (garder.length<2 || garder.length===x.types.length) continue;
+      await ltriSauvegarder(octets, x.nom || (x.cn+'.pdf'));
+      const out = await L.PDFDocument.create(), mots = src.getKeywords() || '';
+      const cp = await out.copyPages(src, garder); cp.forEach(p=>out.addPage(p));
+      if (mots) out.setKeywords([mots]);
+      await liasseRemplacerAvecReprise(x.id, await out.save());
+      x.types = garder.map(i=>x.types[i]); x.tri = true; ok++; pages += src.getPageCount()-garder.length;
+      const cache = ltriCache(); delete cache[x.ck]; ltriCacheEcrire(cache);
+    }catch(e){ echecs.push(x.cn+' : '+((e && e.message)||e)); }
+    T.msg = 'Tri : '+(k+1)+' / '+A.length+' liasses'; ltriMajProg();
+  }
+  T.phase = 'fini'; T.msg = ok+' liasse(s) triée(s), '+pages+' page(s) retirée(s). Les originaux sont dans OneDrive › '+LTRI_DOSSIER+'.'+(echecs.length ? ' '+echecs.length+' en échec : '+echecs.join(' · ') : '');
+  showToast(T.msg, echecs.length ? 'error' : 'success'); render();
+}
+function renderLiasseTriModal(m){
+  const T = state.ltri || { phase:'accueil', items:[], q:'' }, occ = T.phase==='scan' || T.phase==='appli';
+  const lignes = T.items.filter(x=>x.types||x.erreur).map((x,i)=>{
+    const st = x.types ? ltriStatut(x) : { k:'err', txt:'Erreur : '+x.erreur, n:0 }, idx = T.items.indexOf(x);
+    const det = x.types ? x.types.map((t,j)=>(j+1)+'·'+(LTRI_LIB[t]||'?')).join('  ') : '';
+    return '<tr data-t="'+esc((x.coop+' '+x.traitant+' '+x.cn).toLowerCase())+'"><td style="width:26px">'+(st.k==='pret' && !x.tri ? '<input type="checkbox" '+(x.coche?'checked':'')+' onchange="ltriCocher('+idx+',this.checked)">' : '')+'</td><td>'+esc(x.coop)+'<div class="hint" style="margin:0">'+esc(x.traitant)+'</div></td><td>'+esc(x.cn)+'</td><td style="font-size:11px">'+esc(det)+'</td><td style="font-size:12px;color:'+(st.k==='pret'?'#8a4b00':st.k==='verifier'||st.k==='err'?'#a00':'#2e6b3a')+'">'+esc(x.tri ? 'Trié ✔' : st.txt)+'</td></tr>';
+  }).join('');
+  return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal" style="max-width:920px"><h3>✂ Trier les pages des liasses</h3><div id="modal-fields">'
+    + '<div class="hint" style="margin-bottom:8px">ORIGEN garde dans chaque liasse : <b>bordereau de réception, connaissement, ticket de pesée de l\'usine, bulletin(s) d\'analyse</b>. Tout le reste est retiré (pesées sur pont, tableaux…). Chaque page est lue par OCR (titre en haut de page). <b>Une page non reconnue est retirée</b>. Une liasse où moins de 2 pièces utiles sont reconnues n\'est pas touchée. Avant chaque modification, le PDF d\'origine est copié dans OneDrive › <b>'+LTRI_DOSSIER+'</b>.</div>'
+    + '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0"><button class="btn btn-primary" '+(occ?'disabled':'')+' onclick="ltriAnalyserTout()">1. Analyser les liasses</button>'
+    + '<button class="btn btn-primary" '+(occ||T.phase!=='pret'?'disabled':'')+' onclick="if(confirm(\'Retirer les pages inutiles dans OneDrive pour les liasses cochées ? Les originaux sont copiés dans '+LTRI_DOSSIER+'.\'))ltriAppliquer()">2. Appliquer le tri</button>'
+    + (occ ? '<button class="btn" onclick="ltriArreter()">Arrêter</button>' : '')
+    + '<span id="ltri-compte" style="font-weight:700">'+(T.phase==='pret' ? ltriAPrendre().length+' liasse(s) à trier · '+ltriAPrendre().reduce((s,x)=>s+ltriStatut(x).n,0)+' pages à retirer' : '')+'</span></div>'
+    + '<div id="ltri-prog" class="hint" style="margin:4px 0 8px">'+esc(T.msg||'')+'</div>'
+    + (lignes ? '<input class="bd-q" type="search" placeholder="Rechercher une coopérative, un traitant ou un n° de connaissement…" value="'+esc(T.q||'')+'" oninput="ltriRecherche(this.value)" autocomplete="off">'
+      + '<div id="ltri-liste" style="max-height:48vh;overflow:auto;border:1px solid #d7ded9;border-radius:8px;margin-top:8px"><table class="ls-tb"><thead><tr><th></th><th>Coopérative</th><th>Connaissement</th><th>Pages (dans l\'ordre)</th><th>Résultat</th></tr></thead><tbody>'+lignes+'</tbody></table></div>' : '')
+    + '</div><div class="actions"><button class="btn" onclick="closeModal()">Fermer</button></div></div></div>';
 }
 // ---- Dossier de conformité (RDUE) à transmettre au client : retire la page de bordereau de réception
 // qu'ORIGEN a lui-même insérée en première page de la liasse (cf. liasseTraiterPdf, marqueur interne
@@ -15879,6 +16009,7 @@ function lotsModalsHtml(){
   if (m.type==='potentielCoops') return renderPotentielCoopsModal(m);
   if (m.type==='bordereauParticulier') return renderBordereauParticulierModal(m);
   if (m.type==='liasseCompil') return renderLiasseCompilModal(m);
+  if (m.type==='liasseTri') return renderLiasseTriModal(m);
   if (m.type==='bicCorrection') return renderBicModal(m);
   if (m.type==='correction') return renderCorrectionModal(m);
   if (m.type==='finLtdLots') return renderFinLtdLotsModal(m);
