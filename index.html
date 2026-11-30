@@ -9670,18 +9670,22 @@ async function lcTelecharger(){
 // Méthode : chaque page est un scan (pas de texte) → OCR du HAUT de la page (là où est le titre du document) → type reconnu par mots-clés.
 // La 1re page est le bordereau d'ORIGEN quand le PDF porte le repère ORIGEN-BORDEREAU (aucun OCR). Une page non reconnue est considérée comme inutile.
 // Sécurité : une liasse où moins de 2 pièces utiles (hors bordereau) sont reconnues n'est PAS touchée (« à vérifier ») ; avant chaque modification, le PDF d'origine est copié dans OneDrive › ORIGEN_avant_tri_pages.
-const LTRI_CLE = 'origen_tri_pages_v2', LTRI_UTILES = ['bordereau','connaissement','ticket','analyse'], LTRI_DOSSIER = 'ORIGEN_avant_tri_pages';
-const LTRI_LIB = { bordereau:'bordereau', connaissement:'connaissement', ticket:'ticket de pesée (usine)', analyse:'bulletin d\'analyse', doublon:'ancien bordereau (doublon)', '':'non reconnue' };
+const LTRI_CLE = 'origen_tri_pages_v3', LTRI_UTILES = ['bordereau','connaissement','ticket','analyse'], LTRI_DOSSIER = 'ORIGEN_avant_tri_pages';
+const LTRI_LIB = { bordereau:'bordereau', connaissement:'connaissement', ticket:'ticket de pesée (usine)', analyse:'bulletin d\'analyse', doublon:'ancien bordereau (doublon)', inconnu:'lisible non reconnue (gardée)', '':'illisible (retirée)' };
 function ltriCache(){ try{ return JSON.parse(localStorage.getItem(LTRI_CLE)||'{}'); }catch(e){ return {}; } }
 function ltriCacheEcrire(c){ try{ localStorage.setItem(LTRI_CLE, JSON.stringify(c)); }catch(e){} }
 function ltriClasser(texte){
   const s = String(texte||'').toUpperCase().normalize('NFD').replace(/[̀-ͯ]/g,'').replace(/\s+/g,' ');
-  if (/RECEPTION DE CACAO|BULLETIN SAIGIC|INDICATION CONNAISSEMENT|TICKET DE PES/.test(s)) return 'ticket';   // bordereau de réception de l'USINE (Touton…) ou bulletin SAIGIC (Sitapa…)
+  if (/RECEPTION DE CACAO|BULLETIN DE RECEPTION|BULLETIN RECEPTION|BULLETIN SAIGIC|INDICATION CONNAISSEMENT|TICKET DE PES/.test(s)) return 'ticket';   // bordereau de réception de l'USINE (Touton…), bulletin de réception SICOCOA ou bulletin SAIGIC (Sitapa…)
   if (/BULLETIN D.? ?ANALYSE|ANALYSE CACAO|CONTROLE A L.? ?ENTREE DES USINES/.test(s)) return 'analyse';
   if (/CONNAISSEMENT ENTREE|ENTREE USINE TRAC/.test(s)) return 'connaissement';
   if (/BORDEREAU DE RECEPTION/.test(s)) return 'bordereau';   // bordereau ECORIGINE (celui d'ORIGEN ou un ancien)
+  if (/\bKMS\b|CONSEIL DU CAFE|CAFE.?CACAO|ANALYSE/.test(s)) return 'analyse';   // bulletin d'analyse manuscrit (KMS…) dont le titre n'est pas lisible
+  // Page imprimée dont on lit du texte sans reconnaître le titre : GARDÉE (à vérifier). Les tableaux scannés de travers ne donnent que du bruit.
+  if ((s.match(/[A-Z]{4,}/g)||[]).length>=6) return 'inconnu';
   return '';
 }
+function ltriTypesDepuis(txts){ return ltriSansDoublon(txts.map(t=>t===null ? 'bordereau' : ltriClasser(t))); }
 // Un seul bordereau ECORIGINE par liasse : le premier (page 1 = celui d'ORIGEN) ; les suivants sont d'anciens doublons.
 function ltriSansDoublon(types){ let vu = false; return types.map(t=>{ if (t!=='bordereau') return t; if (!vu){ vu = true; return t; } return 'doublon'; }); }
 function ltriCleCache(it){ return it.f.id+'|'+(Number(it.f.taille)||0)+'|'+(it.f.modifie_le||''); }
@@ -9691,10 +9695,10 @@ function ltriOuvrir(){
   state.modal = { type:'liasseTri', payload:{} }; render();
 }
 function ltriStatut(x){
-  const utiles = x.types.filter(t=>t && t!=='bordereau').length, retirer = x.types.filter(t=>LTRI_UTILES.indexOf(t)<0).length;
-  if (!retirer) return { k:'propre', txt:'Rien à retirer', n:0 };
+  const utiles = x.types.filter(t=>t==='connaissement'||t==='ticket'||t==='analyse').length, inc = x.types.filter(t=>t==='inconnu').length, retirer = x.types.filter(t=>LTRI_UTILES.indexOf(t)<0 && t!=='inconnu').length;
+  if (!retirer) return { k:'propre', txt:'Rien à retirer'+(inc ? ' · '+inc+' page(s) lisible(s) non reconnue(s) gardée(s)' : ''), n:0 };
   if (utiles<2) return { k:'verifier', txt:'À vérifier : trop peu de pièces reconnues (non touchée)', n:retirer };
-  return { k:'pret', txt:retirer+' page'+(retirer>1?'s':'')+' à retirer', n:retirer };
+  return { k:'pret', txt:retirer+' page'+(retirer>1?'s':'')+' à retirer'+(inc ? ' · '+inc+' non reconnue(s) gardée(s)' : ''), n:retirer };
 }
 function ltriMajProg(){ const e = document.getElementById('ltri-prog'); if (e && state.ltri) e.textContent = state.ltri.msg || ''; }
 async function ltriAnalyserTout(){
@@ -9708,23 +9712,23 @@ async function ltriAnalyserTout(){
     try{
       while (!T.stop){
         const i = suivant++; if (i>=T.items.length) break; const x = T.items[i];
-        if (cache[x.ck]){ x.types = cache[x.ck]; T.fait++; T.msg = 'Analyse : '+T.fait+' / '+T.total; ltriMajProg(); continue; }
+        if (cache[x.ck]){ x.txts = cache[x.ck]; x.types = ltriTypesDepuis(x.txts); T.fait++; T.msg = 'Analyse : '+T.fait+' / '+T.total; ltriMajProg(); continue; }
         try{
           const r = await graphFetchAvecReprise('/me/drive/items/'+x.id+'/content', undefined, 3);
           const doc = await lib.getDocument({ data:new Uint8Array(await r.arrayBuffer()) }).promise;
           let kw = ''; try{ kw = String((((await doc.getMetadata()).info)||{}).Keywords||''); }catch(e){}
-          const types = [];
+          const txts = [];
           for (let p=1; p<=doc.numPages && !T.stop; p++){
-            if (p===1 && kw.indexOf(LIASSE_MARQUE_BORDEREAU)>=0){ types.push('bordereau'); continue; }
+            if (p===1 && kw.indexOf(LIASSE_MARQUE_BORDEREAU)>=0){ txts.push(null); continue; }
             const pg = await doc.getPage(p), vp = pg.getViewport({ scale:1.5 });
             const c = document.createElement('canvas'); c.width = Math.round(vp.width); c.height = Math.round(vp.height);
             await pg.render({ canvasContext:c.getContext('2d'), viewport:vp }).promise;
             const h = Math.round(c.height*0.5), c2 = document.createElement('canvas'); c2.width = c.width; c2.height = h;
             c2.getContext('2d').drawImage(c, 0,0,c.width,h, 0,0,c.width,h);
-            const { data } = await worker.recognize(c2); types.push(ltriClasser(data.text));
+            const { data } = await worker.recognize(c2); txts.push(String(data.text||'').replace(/\s+/g,' ').slice(0,400));
           }
           if (T.stop) break;
-          x.types = ltriSansDoublon(types); cache[x.ck] = x.types; ltriCacheEcrire(cache);
+          x.txts = txts; x.types = ltriTypesDepuis(txts); cache[x.ck] = txts; ltriCacheEcrire(cache);
         }catch(e){ x.erreur = (e && e.message) || String(e); }
         T.fait++; T.msg = 'Analyse : '+T.fait+' / '+T.total+' liasses'; ltriMajProg();
       }
@@ -9764,7 +9768,7 @@ async function ltriAppliquer(){
       const octets = new Uint8Array(buf);
       const src = await L.PDFDocument.load(octets, { ignoreEncryption:true, updateMetadata:false });
       if (src.getPageCount()!==x.types.length) throw new Error('le fichier a changé depuis l\'analyse (relance l\'analyse)');
-      const garder = []; x.types.forEach((t,i)=>{ if (LTRI_UTILES.indexOf(t)>=0) garder.push(i); });
+      const garder = []; x.types.forEach((t,i)=>{ if (LTRI_UTILES.indexOf(t)>=0 || t==='inconnu') garder.push(i); });
       if (garder.length<2 || garder.length===x.types.length) continue;
       await ltriSauvegarder(octets, x.nom || (x.cn+'.pdf'));
       const out = await L.PDFDocument.create(), mots = src.getKeywords() || '';
