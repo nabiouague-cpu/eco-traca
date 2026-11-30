@@ -16285,6 +16285,123 @@ async function ocTracageRattacher(){
   tr.connaissement = { numero:a.connaissement, achatId:a.id, poidsNet:Number(a.quantite_kg)||null, nombreSacs:Number(a.nombre_sacs)||null, date:a.date, source:'coop' };
   ocTracageSauver(tr); await ocFicheStockeeConnaissement(tr, a.connaissement); showToast('Connaissement '+a.connaissement+' rattaché.', 'success'); render();
 }
+// ===== Connaissement + ticket de pesée de B générés AUTOMATIQUEMENT à partir de ceux de A (règle de Nabi, 30/11/2026) =====
+// Seul le numéro de connaissement de B est saisi. Tout le reste vient de A (SAIGIC : transporteur, plaques, chauffeur, poids,
+// sacs, date ; achat de A : pesée à l'usine) et de B (code CCC, trajet, TKM, adresse, département, sous-préfecture : mémoire
+// de la coopérative finale). Le format de la fiche (normal / Cargill) se propose ENSUITE, avec le n° de B : c'est ce n° qui
+// rattache les producteurs tracés, donc sans lui le format Cargill ne pouvait pas se construire.
+let _ocAutoEnCours = false;
+async function ocTracageDonneesA(tr){
+  const o = (tr && tr.origine) || {};
+  let vu = null;
+  if (o.vuId){ try{ const r = await supabaseClient.from('saigic_connaissements_vus').select('*').eq('id', o.vuId).maybeSingle(); if (r && r.data) vu = r.data; }catch(e){} }
+  const code = o.code || (vu && vu.code_connaissement) || '';
+  const coopA = o.coopId ? coopById(o.coopId) : null;
+  const achatA = (o.coopId && code) ? ((state.achats||[]).find(x=>x.cooperative_id===o.coopId && String(x.connaissement)===String(code) && !x.producteur_id) || null) : null;
+  const d = (vu && vu.donnees) || {};
+  const pick = (...c)=>{ for (const x of c){ if (x!=null && String(x).trim()!=='') return String(x).trim(); } return ''; };
+  const iso = (vu && saigicDateIso(vu.date_connaissement)) || (achatA && String(achatA.date||'').slice(0,10)) || new Date().toISOString().slice(0,10);
+  return { vu, code, coopA, achatA, iso,
+    transporteur: pick(d.Nom_Transp, achatA && achatA.nom_transporteur), immatVehicule: pick(d.Mat_transp, achatA && achatA.immat_vehicule),
+    immatRemorque: pick(d.immat_remorq, achatA && achatA.immat_remorque), chauffeur: pick(d.Nom_chauf_transp, achatA && achatA.nom_chauffeur),
+    poidsBrut: pick(d.poids_brut_charg, achatA && achatA.poids_brut) };
+}
+function ocTracageAutoDernierNumero(coopId, prefixe){
+  let max = 0; (state.achats||[]).forEach(a=>{ if (a.cooperative_id===coopId && prefixe && String(a.connaissement||'').indexOf(prefixe)===0){ const n = parseInt(String(a.connaissement).slice(prefixe.length), 10); if (n>max) max = n; } });
+  return max;
+}
+async function ocTracageAutoOuvrir(){
+  const tr = ocTracageCourant(); if (!tr){ showToast('Aucun traçage en cours.'); return; }
+  if (!tr.origine){ showToast("Ce traçage n'a pas de connaissement d'origine (A) : utilise « Importer et générer »."); return; }
+  const A = await ocTracageDonneesA(tr);
+  state.modal = { type:'ocTracageAuto', payload:{ A, coopId:tr.coopId } }; render();
+}
+async function ocTracageAutoLancer(){
+  if (_ocAutoEnCours) return;
+  const tr = ocTracageCourant(); const pl = state.modal && state.modal.type==='ocTracageAuto' ? state.modal.payload : null;
+  if (!tr || !pl) return;
+  const saisi = String((document.getElementById('tauNumero')||{}).value||'').trim();
+  if (!saisi){ showToast('Saisis le numéro de connaissement de B.'); return; }
+  const coopB = coopById(tr.coopId), prefixe = prefixeConnaissementPourCoop(coopB);
+  if (!prefixe){ showToast("La coopérative B n'a pas de numéro CCC : impossible de composer le n° de connaissement."); return; }
+  const numero = prefixe+saisi;
+  if ((state.achats||[]).some(a=>a.cooperative_id===tr.coopId && String(a.connaissement)===numero && !a.producteur_id)){ showToast('Le connaissement '+numero+' existe déjà pour cette coopérative.'); return; }
+  _ocAutoEnCours = true;
+  try{
+    const A = pl.A;
+    let mem = null; try{ const r = await supabaseClient.from('connaissement_memoire_finale').select('*').eq('cooperative_id', tr.coopId).maybeSingle(); mem = r && r.data; }catch(e){}
+    mem = mem || {};
+    const ov = { numeroComplet:numero, connCoopA:(A.coopA && A.coopA.id)||'', connCoopANom:(A.coopA && A.coopA.nom)||'', connDateSaisie:A.iso, connNumeroCampagne:(prefixe.split('-')[2]||''), connCampagneId:tr.campagneId,
+      connTraite: (function(){ const m = Number(String(A.iso).slice(5,7)); return (m>=9||m<=2) ? 'Principale' : 'Intermédiaire'; })(),
+      connTransporteur:A.transporteur, connImmatVehicule:A.immatVehicule, connImmatRemorque:A.immatRemorque, connChauffeur:A.chauffeur, connPoidsBrut:A.poidsBrut,
+      connDepartement:mem.departement||'', connSousPrefecture:mem.sous_prefecture||'', connAdresseExpediteur:mem.adresse_expediteur||'', connMagasinExpediteur:mem.magasin_expediteur||'',
+      connLieuDepart:mem.lieu_depart||'', connDistance:mem.distance!=null?mem.distance:'', connCoutTkm:mem.cout_tkm!=null?mem.cout_tkm:'' };
+    state.modal = null; render();
+    const r = await genererConnaissement(tr.coopId, tr.volumeKg, tr.nbSacs, true, ov);
+    if (!r) return;
+    const tr2 = ocTracageCourant() || tr;
+    // La fiche rangée avait été construite avec le n° de A : on la refait avec celui de B (même chemin, même dossier).
+    if (tr2.fichePath){ try{ await ocFicheRegenerer(tr.coopId, numero, tr2.fichePath); state.fichesTracabilite = null; }catch(e){ console.warn('Fiche non refaite avec le n° de B :', e && e.message); } }
+    const rt = await ocTracageTicketAuto(tr2, A);
+    render();
+    showToast('Connaissement '+numero+' généré'+(rt.ok ? ' et ticket de pesée établi.' : '. Ticket : '+rt.raison+'.'), rt.ok ? 'success' : '');
+    ocFormatFicheProposer([{ coopId:tr.coopId, code:numero }], null);   // normal / Cargill, avec le n° de B
+  }catch(e){ showToast('Génération automatique impossible : '+(e && e.message ? e.message : e), 'error'); }
+  finally{ _ocAutoEnCours = false; }
+}
+// Ticket de B = ticket de A (pesée à l'usine de l'achat de A) rendu sous le nom de B, avec le n° de connaissement de B.
+async function ocTracageTicketAuto(tr, A){
+  try{
+    const conn = tr && tr.connaissement; if (!conn) return { ok:false, raison:"connaissement de B introuvable" };
+    const aA = A && A.achatA;
+    if (!aA || !(Number(aA.poids_net_produit)>0)) return { ok:false, raison:"la pesée à l'usine de A n'est pas encore connue (étape 3 à lancer plus tard)" };
+    const achatB = (state.achats||[]).find(x=>x.cooperative_id===tr.coopId && x.connaissement===conn.numero && !x.producteur_id) || {};
+    const a = { id:genId('tps'), cooperative_id:tr.coopId, connaissement:conn.numero, campagne_id:tr.campagneId||null, lieu_origine:conn.lieuDepart||'', date:conn.date||'',
+      nombre_sacs:conn.nombreSacs, poids_brut:conn.poidsBrut, quantite_kg:conn.poidsNet, immat_vehicule:conn.immatVehicule||'', immat_remorque:conn.immatRemorque||'',
+      nom_transporteur:conn.transporteur||'', nom_chauffeur:conn.chauffeur||'', type_cacao:achatB.type_cacao||aA.type_cacao||'',
+      nombre_sacs_accepte: Number(aA.nombre_sacs_accepte)>0 ? Number(aA.nombre_sacs_accepte) : null, poids_brut_accepte: Number(aA.poids_brut_accepte)>0 ? Number(aA.poids_brut_accepte) : null,
+      poids_net_produit: Number(aA.poids_net_produit) };
+    let d = {}; try{ const r = await supabaseClient.from('tickets_pesee').select('donnees').eq('achat_id', aA.id).maybeSingle(); if (r && r.data && r.data.donnees) d = r.data.donnees; }catch(e){}
+    const { blob, nomFichier } = await ocConstruireTicketPeseeDocx(a, d);
+    telechargerBlob(blob, nomFichier);
+    if (achatB.id){
+      const maj = { poids_net_produit:a.poids_net_produit }; if (a.nombre_sacs_accepte>0) maj.nombre_sacs_accepte = a.nombre_sacs_accepte; if (a.poids_brut_accepte>0) maj.poids_brut_accepte = a.poids_brut_accepte;
+      const { error } = await supabaseClient.from('achats').update(maj).eq('id', achatB.id);
+      if (!error){ Object.assign(achatB, maj); try{ signalerVolumeADeclarer(achatB); }catch(e){} setTimeout(()=>{ imputerRevolvingAuto(false).catch(()=>{}); }, 800); }
+      else return { ok:true, raison:'', avert:"réception non reportée sur l'achat : "+error.message };
+    }
+    tr.ticketFait = true; ocTracageSauver(tr);
+    return { ok:true };
+  }catch(e){ return { ok:false, raison:'échec ('+(e && e.message ? e.message : e)+')' }; }
+}
+async function ocTracageTicketAutoBouton(){
+  const tr = ocTracageCourant(); if (!tr || !tr.connaissement){ showToast("Génère d'abord le connaissement."); return; }
+  const A = await ocTracageDonneesA(tr);
+  const rt = await ocTracageTicketAuto(tr, A); render();
+  showToast(rt.ok ? 'Ticket de pesée établi à partir de celui de A.' : 'Ticket : '+rt.raison+'.', rt.ok ? 'success' : '');
+}
+function ocTracageAutoModalHtml(){
+  const m = state.modal; if (!m || m.type!=='ocTracageAuto') return '';
+  const A = m.payload.A, coopB = coopById(m.payload.coopId), prefixe = prefixeConnaissementPourCoop(coopB), tr = ocTracageCourant() || {};
+  const dernier = ocTracageAutoDernierNumero(m.payload.coopId, prefixe);
+  const l = (k,v)=>'<div class="lig"><span>'+k+'</span><b style="font-family:var(--sans);font-weight:500;">'+(v ? esc(String(v)) : '<span class="vide">— à compléter</span>')+'</b></div>';
+  const pesee = A.achatA && Number(A.achatA.poids_net_produit)>0;
+  return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal">'
+    + '<h3>Connaissement et ticket de pesée de '+esc(coopB ? coopB.nom : '')+'</h3>'
+    + '<p class="hint" style="margin:0 0 12px;">Tout est repris automatiquement du connaissement <b>'+esc(A.code||'de A')+'</b> ('+esc(A.coopA ? A.coopA.nom : 'coopérative A')+') et des informations de la coopérative B. Il ne reste qu\'à saisir le numéro.</p>'
+    + '<div class="faits" style="margin:0 0 12px;">'
+    +   l('Origine (A)', A.coopA && A.coopA.nom) + l('Date', dateFr(A.iso)||A.iso) + l('Poids net / sacs', fmtKg(tr.volumeKg)+' · '+fmtNum(tr.nbSacs)+' sacs')
+    +   l('Transporteur', A.transporteur) + l('Véhicule / remorque', [A.immatVehicule, A.immatRemorque].filter(Boolean).join(' / ')) + l('Chauffeur', A.chauffeur)
+    +   l('Ticket de pesée', pesee ? 'pesée de A : '+fmtKg(A.achatA.poids_net_produit)+' net payé' : "pesée de A pas encore connue : le ticket se fera plus tard")
+    + '</div>'
+    + '<label class="field">N° de connaissement de B *<div style="display:flex;align-items:stretch;gap:0;">'
+    +   '<span style="box-sizing:border-box;display:flex;align-items:center;padding:7px 0 7px 10px;font-size:13px;font-family:var(--sans);background:var(--surface-2);border:1px solid var(--border);border-right:none;border-radius:8px 0 0 8px;color:var(--ink-soft);white-space:nowrap;">'+esc(prefixe||'—')+'</span>'
+    +   '<input type="text" id="tauNumero" inputmode="numeric" placeholder="'+(dernier ? String(dernier+1) : '1')+'" style="box-sizing:border-box;border-radius:0 8px 8px 0;border-left:none;width:90px;flex:none;margin:0;" onkeydown="if(event.key===\'Enter\')ocTracageAutoLancer()">'
+    + '</div></label>'
+    + (dernier ? '<p class="hint" style="margin:4px 0 0;">Dernier numéro enregistré pour cette coopérative : '+dernier+'</p>' : '')
+    + '<div class="actions"><button type="button" class="btn" onclick="closeModal()">Plus tard</button><button type="button" class="btn btn-primary" onclick="ocTracageAutoLancer()">⚡ Générer connaissement + ticket</button></div>'
+    + '</div></div>';
+}
 function renderTracageDirect(tr){
   const coop = coopById(tr.coopId), camp = (state.campagnes||[]).find(c=>c.id===tr.campagneId), conn = tr.connaissement;
   const producteurs = ocTracageAchatsProducteurs(tr);
@@ -17693,7 +17810,8 @@ function renderTracageEtapes(){
     + '<div class="pied">'+pill(2)
     + (conn
         ? ' <button type="button" class="btn-danger-text btn-compact" onclick="(function(){ const a = state.achats.find(x=>x.cooperative_id===\''+esc(tr.coopId)+'\' && x.connaissement===\''+esc(conn.numero)+'\' && !x.producteur_id); if (a) supprimerConnaissement(a.id); else showToast(\'Achat du connaissement introuvable.\'); })()">Supprimer le connaissement</button>'
-        : ' <button class="btn btn-primary btn-compact" onclick="ouvrirGenerationConnaissement({ coopBId:\''+esc(tr.coopId)+'\', campagneId:\''+esc(tr.campagneId)+'\', poidsNet:'+Number(tr.volumeKg||0)+', nombreSacs:'+Number(tr.nbSacs||0)+' })">📄 Importer et générer</button>')
+        : (tr.origine ? ' <button class="btn btn-primary btn-compact" onclick="ocTracageAutoOuvrir()" title="Connaissement et ticket de B générés tout seuls à partir de ceux de A : seul le numéro est à saisir">⚡ Générer automatiquement</button> ' : '')
+          + ' <button class="btn'+(tr.origine?'':' btn-primary')+' btn-compact" onclick="ouvrirGenerationConnaissement({ coopBId:\''+esc(tr.coopId)+'\', campagneId:\''+esc(tr.campagneId)+'\', poidsNet:'+Number(tr.volumeKg||0)+', nombreSacs:'+Number(tr.nbSacs||0)+' })">📄 Importer et générer</button>')
     + '</div></div>';
 
   // 3
@@ -17707,7 +17825,8 @@ function renderTracageEtapes(){
         + '<div class="lig"><span>Montant à payer</span><b>'+(montant && montant.montant!=null ? fmtNum(montant.montant)+' FCFA' : '—')+'</b></div>'
         + '</div>' : '')
     + '<div class="pied">'+pill(3)
-    + (conn ? ' <button class="btn btn-primary btn-compact" onclick="ocOuvrirTicketPeseeStandalone('+prefill3+')">'+(tr.ticketFait?'Regénérer le ticket':'Établir le ticket')+'</button>' : '')
+    + (conn && tr.origine && !tr.ticketFait ? ' <button class="btn btn-primary btn-compact" onclick="ocTracageTicketAutoBouton()" title="Ticket de B établi à partir de la pesée de A">⚡ Ticket automatique</button>' : '')
+    + (conn ? ' <button class="btn'+(tr.origine && !tr.ticketFait ? '' : ' btn-primary')+' btn-compact" onclick="ocOuvrirTicketPeseeStandalone('+prefill3+')">'+(tr.ticketFait?'Regénérer le ticket':'Établir le ticket')+'</button>' : '')
     + '</div></div>';
 
   html += '</div></div>';
@@ -21044,11 +21163,16 @@ async function submitTracerVolumeDirecte(){
     // 4) telechargement de la fiche : c'est Nabi qui choisit le format (normal / Cargill / les deux) avant tout
     //    téléchargement, dès qu'un numéro de connaissement est connu — plus de téléchargement automatique,
     //    quel que soit le mode (direct ou transfert).
-    const proposerFormat = !!(entete.numero && itSrc);
-    if (!proposerFormat) ocTelechargerBlob(fiche.blob, fiche.nomFichier);
+    //    TRANSFERT A → B avec un connaissement d'origine : le n° d'origine (A) ne peut pas servir de clé pour B (ses achats n'ont pas
+    //    encore de connaissement), d'où l'échec du format Cargill. On génère d'abord le connaissement + ticket de B (seul le n° est
+    //    saisi), PUIS le format se propose avec le n° de B (voir ocTracageAutoLancer).
+    const transfertAuto = pl.mode!=='direct' && !!itSrc;
+    const proposerFormat = !!(entete.numero && itSrc) && !transfertAuto;
+    if (!proposerFormat && !transfertAuto) ocTelechargerBlob(fiche.blob, fiche.nomFichier);
     if (retour){ _dossCache = null; ocRetourApresTracage(retour); } else closeModal();
     if (proposerFormat) ocFormatFicheProposer([{ coopId, code:entete.numero }], fiche);   // le format (normal / Cargill) se choisit avant tout téléchargement
-    showToast(resultat.nbUtilises+' producteur(s) · '+fmtKg(volumeKg)+' · '+nbSacs+' sacs : achats enregistrés'+(rangee && rangee.path ? ', fiche rangée dans le dossier Fiches de traçabilité' : ' (fiche non rangée dans le dossier : '+(rangee && rangee.erreur ? rangee.erreur : 'erreur')+')')+(proposerFormat ? ' — choisis le format de téléchargement.' : ', fiche téléchargée.')
+    if (transfertAuto) await ocTracageAutoOuvrir();
+    showToast(resultat.nbUtilises+' producteur(s) · '+fmtKg(volumeKg)+' · '+nbSacs+' sacs : achats enregistrés'+(rangee && rangee.path ? ', fiche rangée dans le dossier Fiches de traçabilité' : ' (fiche non rangée dans le dossier : '+(rangee && rangee.erreur ? rangee.erreur : 'erreur')+')')+(transfertAuto ? ' — saisis le n° de connaissement de B.' : (proposerFormat ? ' — choisis le format de téléchargement.' : ', fiche téléchargée.'))
       + (resultat.nbUtilises!==nbProd ? ' (nombre de producteurs ajusté de '+nbProd+' à '+resultat.nbUtilises+' pour respecter les plafonds)' : ''), 'success');
   } finally {
     _ocTracerVolumeEnCours = false;
@@ -23171,8 +23295,10 @@ function connFmtKg(n){
 // silencieux : n'affiche pas son propre toast et ne ferme pas la modale (l'appelant s'en charge).
 // Retourne { numeroConnaissement, coopB } en cas de succes, null si la generation a echoue
 // (deja signale a l'utilisateur via showToast).
-async function genererConnaissement(coopBIdOverride, poidsNetOverride, nombreSacsOverride, silencieux){
-  const v = id => (document.getElementById(id)||{}).value || '';
+async function genererConnaissement(coopBIdOverride, poidsNetOverride, nombreSacsOverride, silencieux, ov){
+  // ov (optionnel) : valeurs fournies par le code (génération automatique A → B, voir ocTracageAutoLancer) ; elles
+  // remplacent la lecture du formulaire, champ par champ. ov.numeroComplet = n° de connaissement de B déjà assemblé.
+  const v = id => (ov && ov[id]!=null) ? String(ov[id]) : ((document.getElementById(id)||{}).value || '');
   const coopAId = v('connCoopA'); // peut etre vide (cooperative initiale hors base)
   const coopANom = v('connCoopANom').trim();
   const coopBId = coopBIdOverride || v('connCoopB');
@@ -23181,7 +23307,7 @@ async function genererConnaissement(coopBIdOverride, poidsNetOverride, nombreSac
   // seul numero final saisi par l'utilisateur, comme pour les fiches de tracabilite.
   const prefixeAffiche = (document.getElementById('connPrefixeAffiche')||{}).textContent || '';
   const numeroSaisi = v('connNumero').trim();
-  const numeroConnaissement = (prefixeAffiche && prefixeAffiche!=='—' && numeroSaisi) ? (prefixeAffiche+numeroSaisi) : '';
+  const numeroConnaissement = (ov && ov.numeroComplet) ? String(ov.numeroComplet) : ((prefixeAffiche && prefixeAffiche!=='—' && numeroSaisi) ? (prefixeAffiche+numeroSaisi) : '');
   // Une seule case jour/mois/annee -- source unique pour la date affichee sur
   // le document (haut de page + Date Edition) ET pour mois/annee dans le QR code.
   const dateSaisie = v('connDateSaisie');
@@ -37464,6 +37590,8 @@ function _renderBrut(){
       + '<div class="actions"><button type="button" class="btn" onclick="fermerGenerationConnaissement()">Annuler</button><button type="button" class="btn btn-primary" onclick="genererConnaissement()">Générer</button></div>'
       + '</div></div>';
   }
+
+  html += ocTracageAutoModalHtml();
 
   if (state.modal && state.modal.type==='tracerVolumeDirecte'){
     const plTv = state.modal.payload || {};
