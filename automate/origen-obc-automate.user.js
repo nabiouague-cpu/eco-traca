@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ORIGEN → OBC (automate de saisie des achats)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.4.62
+// @version      0.4.63
 // @description  Renseigne l'ERP OBC (onpointsunrise.com) à partir d'un lot copié depuis ORIGEN : compte tiers, coopérative, transporteur, producteur, connaissement brousse, données livraison, pesée, bordereau. Cherche avant de créer, remplit chaque écran et s'arrête avant « Enregistrer » pour validation.
 // @author       ECORIGINE — ORIGEN
 // @match        https://onpointsunrise.com/*
@@ -14,7 +14,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.4.62';
+  const VERSION = '0.4.63';
   const CLE = 'origen_obc_etat';
   const ORIGEN_URL = 'https://nabiouague-cpu.github.io/eco-traca/index.html';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/obc-file';   // file d'attente ORIGEN (lecture des lots, retour des résultats)
@@ -1579,4 +1579,21 @@
     } catch (er) { /* ignoré */ } finally { releveEnCours = false; }
   }
   setInterval(releveQuotidienne, 60000);
+
+  // 30/11/2026 : après l'enregistrement du bordereau, OBC ouvre la fenêtre « Comptabilisation de l'opération » (journal ACH, débit/crédit).
+  // Quand Noah enregistre automatiquement un lot, il la ferme tout seul (bouton « Fermer ») : sinon elle reste ouverte et il faut cliquer à la main.
+  // Rien d'autre n'est touché ; seule cette fenêtre-là est fermée, et seulement si « Enregistrer automatiquement » est coché et qu'un lot de Noah est en cours ou terminé.
+  let comptaFermeeLe = 0;
+  setInterval(() => {
+    try {
+      const auto = document.getElementById('oo-auto'); if (!auto || !auto.checked) return;
+      const e = lireEtat(); if (!e || !e.lot) return;
+      if (Date.now() - comptaFermeeLe < 2500) return;
+      const m = [...document.querySelectorAll('.modal')].find((x) => getComputedStyle(x).display !== 'none' && x.offsetParent !== null && /Comptabilisation de l.op[ée]ration/i.test(String(x.textContent || '').slice(0, 400)));
+      if (!m) return;
+      const b = [...m.querySelectorAll('button, a, input[type=button]')].find((x) => /fermer|close/i.test(String(x.textContent || x.value || '')));
+      if (!b) return;
+      comptaFermeeLe = Date.now(); b.click(); journal(e, 'Fenêtre « Comptabilisation de l\'opération » fermée automatiquement');
+    } catch (er) { /* ignoré */ }
+  }, 800);
 })();
