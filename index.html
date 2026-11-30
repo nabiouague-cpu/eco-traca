@@ -19778,8 +19778,33 @@ async function ocConstruireFicheCargill(coopId, code){
   const c = coopById(coopId), slug = x=>stripAccents(x||'').replace(/[^a-z0-9]+/gi,'_').replace(/^_+|_+$/g,'');
   return { blob, nomFichier:'Cargill_EUDR_Delivery_'+(slug(c ? c.nom : coopId)||'cooperative')+'_'+String(code).replace(/[^A-Za-z0-9-]+/g,'_')+'.xlsx', nLignes:lignes.length, kg:lignes.reduce((t,l)=>t+l.kg,0) };
 }
+// Règle de Nabi (30/11/2026) : un connaissement dont la fiche est téléchargée au format Cargill est FORCÉMENT un camion du client Cargill.
+// On marque donc le camion (achat sans producteur) avec le client Cargill, sous le nom déjà utilisé pour les camions Cargill (« ACT-CARGILL », regroupé sous ACT à l'affichage).
+// Déjà Cargill : rien ne change. Un autre client (ex. TOUTON) est remplacé et le projet (programme) du client précédent est retiré. Sans camion trouvé : rien.
+const CARGILL_CLIENT_NOM = 'ACT-CARGILL';
+async function ocMarquerClientCargill(items){
+  const faits = [], ko = [];
+  for (const it of (items||[])){
+    try{
+      const cam = ocCargillCamion(it.coopId, it.code); if (!cam || /cargill/i.test(String(cam.client||''))) continue;
+      const avant = { client: cam.client || null, programme: cam.programme || null };
+      cam.client = CARGILL_CLIENT_NOM; cam.programme = null;
+      const { error } = await supabaseClient.from('achats').update({ client: cam.client, programme: null }).eq('id', cam.id);
+      if (error){ Object.assign(cam, avant); ko.push(it.code); continue; }
+      faits.push({ code: it.code, avant: avant.client });
+    }catch(e){ ko.push(it.code); }
+  }
+  if (faits.length){ try{ _dossCache = null; }catch(e){} }
+  return { faits, ko };
+}
+function ocTexteClientCargill(r){
+  if (!r) return '';
+  const rem = r.faits.filter(f=>f.avant);
+  return (r.faits.length ? ' Client « Cargill » enregistré pour '+r.faits.length+' camion(s)'+(rem.length ? ' (remplace : '+[...new Set(rem.map(f=>f.avant))].join(', ')+')' : '')+'.' : '')
+    + (r.ko.length ? ' Client Cargill non enregistré pour : '+r.ko.join(', ')+'.' : '');
+}
 async function ocCargillTelecharger(coopId, code){
-  try{ const f = await ocConstruireFicheCargill(coopId, code); ocTelechargerBlob(f.blob, f.nomFichier); showToast('Format Cargill prêt : '+f.nLignes+' lignes producteurs, '+fmtKg(f.kg)+'.', 'success'); }
+  try{ const f = await ocConstruireFicheCargill(coopId, code); ocTelechargerBlob(f.blob, f.nomFichier); const r = await ocMarquerClientCargill([{ coopId, code }]); showToast('Format Cargill prêt : '+f.nLignes+' lignes producteurs, '+fmtKg(f.kg)+'.'+ocTexteClientCargill(r), 'success'); if (r.faits.length) render(); }
   catch(e){ showToast('Format Cargill impossible : '+(e && e.message ? e.message : e), 'error'); }
 }
 // ---- Fiche de traçabilité au format normal (modèle officiel) refaite depuis le traçage réel, et choix du format avant tout téléchargement ----
@@ -19839,9 +19864,8 @@ function ocFormatFicheProposer(items, fiche){
 }
 function ocFormatFicheFermer(){ const pl = state.modal && state.modal.payload, r = pl && pl.retour; if (r){ state.modal = r; render(); } else closeModal(); }
 async function ocFormatFicheChoisir(choix){
-  // L'attribution client (quel connaissement/lot part au format Cargill, ACT, Touton, etc.) reste TOUJOURS
-  // une décision de Nabi, jamais devinée par ORIGEN à partir d'un champ « client » du camion : le format
-  // choisi ici (normal / cargill / deux) s'applique donc sans filtrage à tous les éléments de la sélection.
+  // Le format choisi ici (normal / cargill / deux) s'applique sans filtrage à tous les éléments de la sélection (décision de Nabi, pas devinée
+  // à partir du champ « client »). En sens inverse : télécharger au format Cargill FAIT du client de ces camions « Cargill » (ocMarquerClientCargill).
   const pl = state.modal && state.modal.type==='ocFormatFiche' ? state.modal.payload : null; if (!pl || !pl.items.length) return;
   const faits = [], ko = [];
   try{
@@ -19855,7 +19879,9 @@ async function ocFormatFicheChoisir(choix){
     if (z){ if (faits.length) ocTelechargerBlob(await z.generateAsync({ type:'blob' }), 'Fiches_tracabilite_'+new Date().toISOString().slice(0,10)+'.zip'); }
     else if (un) ocTelechargerBlob(un.blob, un.nomFichier);
   }catch(e){ ko.push(e && e.message ? e.message : String(e)); }
-  showToast((faits.length ? faits.length+' camion(s) : fiche(s) prête(s)' : 'Aucune fiche')+(ko.length ? ' · '+ko.join(' ; ') : '')+'.', ko.length ? 'error' : 'success');
+  // Format Cargill (seul ou avec le normal) = client Cargill, d'office (règle de Nabi, 30/11/2026).
+  let rc = null; if (choix!=='normal' && faits.length){ try{ rc = await ocMarquerClientCargill(pl.items.filter(it=>faits.indexOf(it.code)>=0)); }catch(e){} }
+  showToast((faits.length ? faits.length+' camion(s) : fiche(s) prête(s)' : 'Aucune fiche')+(ko.length ? ' · '+ko.join(' ; ') : '')+'.'+ocTexteClientCargill(rc), ko.length ? 'error' : 'success');
   ocFormatFicheFermer();
 }
 // Bouton « ⬇ Tout télécharger » du dossier de traçabilité (une série d'une coopérative) : propose le choix de
@@ -19876,7 +19902,8 @@ async function ocCargillTousDossier(coopId, cle){
     for (const code of codes){ const f = await ocConstruireFicheCargill(coopId, code); z.file(f.nomFichier, f.blob); n++; kg += f.kg; }
     const c = coopById(coopId);
     ocTelechargerBlob(await z.generateAsync({ type:'blob' }), 'Cargill_EUDR_'+stripAccents(c ? c.nom : coopId).replace(/[^a-z0-9]+/gi,'_')+'.zip');
-    showToast(n+' fichier(s) Cargill (un par connaissement), '+fmtKg(kg)+'.', 'success');
+    const rc = await ocMarquerClientCargill(codes.map(code=>({ coopId, code })));
+    showToast(n+' fichier(s) Cargill (un par connaissement), '+fmtKg(kg)+'.'+ocTexteClientCargill(rc), 'success'); if (rc.faits.length) render();
   }catch(e){ showToast('Format Cargill impossible : '+(e && e.message ? e.message : e), 'error'); }
 }
 // ---- Fiche generee rangee dans le dossier « Fiches de tracabilite » de la cooperative (stockage documents-coop + demande_fichiers sans demande) ----
