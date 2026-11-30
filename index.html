@@ -9670,18 +9670,20 @@ async function lcTelecharger(){
 // Méthode : chaque page est un scan (pas de texte) → OCR du HAUT de la page (là où est le titre du document) → type reconnu par mots-clés.
 // La 1re page est le bordereau d'ORIGEN quand le PDF porte le repère ORIGEN-BORDEREAU (aucun OCR). Une page non reconnue est considérée comme inutile.
 // Sécurité : une liasse où moins de 2 pièces utiles (hors bordereau) sont reconnues n'est PAS touchée (« à vérifier ») ; avant chaque modification, le PDF d'origine est copié dans OneDrive › ORIGEN_avant_tri_pages.
-const LTRI_CLE = 'origen_tri_pages_v1', LTRI_UTILES = ['bordereau','connaissement','ticket','analyse'], LTRI_DOSSIER = 'ORIGEN_avant_tri_pages';
-const LTRI_LIB = { bordereau:'bordereau', connaissement:'connaissement', ticket:'ticket de pesée', analyse:'bulletin d\'analyse', '':'non reconnue' };
+const LTRI_CLE = 'origen_tri_pages_v2', LTRI_UTILES = ['bordereau','connaissement','ticket','analyse'], LTRI_DOSSIER = 'ORIGEN_avant_tri_pages';
+const LTRI_LIB = { bordereau:'bordereau', connaissement:'connaissement', ticket:'ticket de pesée (usine)', analyse:'bulletin d\'analyse', doublon:'ancien bordereau (doublon)', '':'non reconnue' };
 function ltriCache(){ try{ return JSON.parse(localStorage.getItem(LTRI_CLE)||'{}'); }catch(e){ return {}; } }
 function ltriCacheEcrire(c){ try{ localStorage.setItem(LTRI_CLE, JSON.stringify(c)); }catch(e){} }
 function ltriClasser(texte){
   const s = String(texte||'').toUpperCase().normalize('NFD').replace(/[̀-ͯ]/g,'').replace(/\s+/g,' ');
-  if (/BORDEREAU DE RECEPTION/.test(s)) return 'bordereau';
+  if (/RECEPTION DE CACAO|BULLETIN SAIGIC|INDICATION CONNAISSEMENT|TICKET DE PES/.test(s)) return 'ticket';   // bordereau de réception de l'USINE (Touton…) ou bulletin SAIGIC (Sitapa…)
   if (/BULLETIN D.? ?ANALYSE|ANALYSE CACAO|CONTROLE A L.? ?ENTREE DES USINES/.test(s)) return 'analyse';
   if (/CONNAISSEMENT ENTREE|ENTREE USINE TRAC/.test(s)) return 'connaissement';
-  if (/BULLETIN SAIGIC|INDICATION CONNAISSEMENT|TICKET DE PES/.test(s)) return 'ticket';
+  if (/BORDEREAU DE RECEPTION/.test(s)) return 'bordereau';   // bordereau ECORIGINE (celui d'ORIGEN ou un ancien)
   return '';
 }
+// Un seul bordereau ECORIGINE par liasse : le premier (page 1 = celui d'ORIGEN) ; les suivants sont d'anciens doublons.
+function ltriSansDoublon(types){ let vu = false; return types.map(t=>{ if (t!=='bordereau') return t; if (!vu){ vu = true; return t; } return 'doublon'; }); }
 function ltriCleCache(it){ return it.f.id+'|'+(Number(it.f.taille)||0)+'|'+(it.f.modifie_le||''); }
 function ltriOuvrir(){
   if (!GRAPH_CLIENT_ID){ showToast('La connexion OneDrive n\'est pas encore en place.'); return; }
@@ -9722,7 +9724,7 @@ async function ltriAnalyserTout(){
             const { data } = await worker.recognize(c2); types.push(ltriClasser(data.text));
           }
           if (T.stop) break;
-          x.types = types; cache[x.ck] = types; ltriCacheEcrire(cache);
+          x.types = ltriSansDoublon(types); cache[x.ck] = x.types; ltriCacheEcrire(cache);
         }catch(e){ x.erreur = (e && e.message) || String(e); }
         T.fait++; T.msg = 'Analyse : '+T.fait+' / '+T.total+' liasses'; ltriMajProg();
       }
