@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ORIGEN ↔ RACP (contrôle des déclarations MultiTrace)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.2.2
+// @version      0.3.0
 // @description  Lit les transactions affichées dans MultiTrace (RACP), ouvre leur détail et les compare avec ORIGEN selon le guide de déclaration (poids net payé, prime, code RA, camion/remorque, dates, pièces jointes, doublons) et dit quelles lignes valider. Lecture seule : ne clique jamais sur Confirmer/Rejeter.
 // @author       ECORIGINE — ORIGEN
 // @match        https://portal.ra.org/*
@@ -16,7 +16,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.2.2';
+  const VERSION = '0.3.0';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/multitrace-controle';
   const PRIME_USD_TONNE = 121.06, PRIME_FCFA_KG = 70;  // prime = 121,06 USD/tonne (= 70 F/kg au cours du 01/10/2026) — vérifié sur RACP : 42 073 kg → 5 093,36 USD
   const TOLERANCE_KG = 1;                              // écart d'arrondi accepté (le poids net payé est exact, RACP arrondit parfois d'1 kg)
@@ -224,6 +224,7 @@
   const COUL = { ok: '#d9f2e0', arrondi: '#e8f5d0', examiner: '#fdebc8', erreur: '#f8d3cf', clos: '#eeeeee', hors: '' };
   const LIB = { ok: '✅ Valider', arrondi: '✅ Valider (arrondi)', examiner: '⚠ À examiner', erreur: '❌ Erreur', clos: '— clos', hors: '· hors contrôle' };
   let dernierRapport = '';
+  let dernierControle = null;   // { lignes, ev, parConn } pour le rapport d'anomalies
 
   function panneau() {
     if (document.getElementById('origen-racp')) return document.getElementById('origen-racp');
@@ -234,12 +235,13 @@
       + '<input id="or-token" placeholder="Code de liaison (ORIGEN › Saisie OBC › 🔑) — une seule fois" style="width:100%;box-sizing:border-box;border:1px solid #cfd8d4;border-radius:6px;padding:5px;margin-bottom:6px;font:12px monospace;display:none">'
       + '<div style="display:flex;gap:6px;flex-wrap:wrap"><button id="or-go" style="flex:1;background:#1F6E5C;color:#fff;border:0;border-radius:6px;padding:7px;cursor:pointer;font-weight:bold">Contrôler les lignes affichées (avec détail)</button>'
       + '<button id="or-man" style="background:#fff;border:1px solid #1F6E5C;color:#1F6E5C;border-radius:6px;padding:7px;cursor:pointer">Camions RA manquants</button>'
+      + '<button id="or-rap" style="background:#B8720A;color:#fff;border:0;border-radius:6px;padding:7px;cursor:pointer;font-weight:bold">Rapport d\u2019anomalies (Excel)</button>'
       + '<button id="or-copy" style="background:#fff;border:1px solid #999;border-radius:6px;padding:7px;cursor:pointer">Copier</button></div>'
       + '<div style="margin-top:6px;color:#5B6B68;font-size:11px">Lecture seule : ne clique jamais sur Confirmer ni Rejeter. Astuce : filtre le statut « À confirmer » et affiche 100 lignes.</div>'
       + '<div id="or-res" style="margin-top:8px"></div></div>';
     document.body.appendChild(p);
     p.querySelector('#or-min').onclick = () => { const c = p.querySelector('#or-corps'); c.style.display = c.style.display === 'none' ? '' : 'none'; };
-    p.querySelector('#or-go').onclick = controler; p.querySelector('#or-man').onclick = chercherManquants;
+    p.querySelector('#or-go').onclick = controler; p.querySelector('#or-rap').onclick = rapportAnomalies; p.querySelector('#or-man').onclick = chercherManquants;
     p.querySelector('#or-copy').onclick = () => { try { navigator.clipboard.writeText(dernierRapport); p.querySelector('#or-res').insertAdjacentHTML('afterbegin', '<div style="color:#1F6E5C">Rapport copié.</div>'); } catch (e) { /* ignoré */ } };
     const tok = p.querySelector('#or-token'); if (!GM_getValue('token', '')) tok.style.display = '';
     tok.onchange = () => { GM_setValue('token', tok.value.trim()); tok.style.display = 'none'; };
@@ -282,6 +284,7 @@
     });
     lignes.filter((l) => l.statut !== 'A confirmer' && ['erreur', 'examiner'].indexOf(ev.verdicts[l.id].niveau) >= 0).forEach((l) => lig.push('(déjà ' + l.statut + ') ' + LIB[ev.verdicts[l.id].niveau] + ' | ' + l.id + ' | ' + l.refVendeur + ' | ' + ev.verdicts[l.id].raisons.join(' ; ')));
     dernierRapport = lig.join('\n');
+    dernierControle = { lignes, ev, parConn };
     const carte = (l, n) => '<div style="border-left:4px solid ' + ({ ok: '#2E7D46', examiner: '#B8720A', erreur: '#B3261E' }[n]) + ';background:' + COUL[n] + ';margin:3px 0;padding:4px 6px"><b>' + esc(l.refVendeur) + '</b> · ' + esc(l.refAcheteur) + ' · ' + fmt(l.volume) + ' kg · n° ' + l.id + (l.statut !== 'A confirmer' ? ' <i>(' + esc(l.statut) + ')</i>' : '') + '<br><span style="color:#444">' + esc(ev.verdicts[l.id].raisons.join(' ; ')) + '</span>' + (ev.verdicts[l.id].ok ? '<details><summary style="cursor:pointer;color:#2E7D46">✔ ' + ev.verdicts[l.id].ok.length + ' point(s) conforme(s)</summary><div style="color:#2E5E3E">' + ev.verdicts[l.id].ok.map((x) => '✔ ' + esc(x)).join('<br>') + '</div></details>' : '') + '</div>';
     const bloc = (n) => lignes.filter((l) => ev.verdicts[l.id].niveau === n && (l.statut === 'A confirmer' || n === 'erreur' || n === 'examiner')).map((l) => carte(l, n)).join('');
     const okLignes = lignes.filter((l) => ev.verdicts[l.id].niveau === 'ok' && l.statut === 'A confirmer');
@@ -291,6 +294,40 @@
       + bloc('erreur') + bloc('examiner')
       + (okLignes.length ? '<details open style="margin-top:4px"><summary style="cursor:pointer;color:#2E7D46">✅ ' + okLignes.length + ' ligne(s) conformes à valider</summary>' + okLignes.map((l) => carte(l, 'ok')).join('') + '</details>' : '')
       + '<div style="margin-top:6px;color:#777;font-size:11px">' + cpt.clos + ' ligne(s) annulée(s)/rejetée(s)/retirée(s), ' + cpt.hors + ' hors contrôle (ventes de lots aux clients, remboursements). Les lignes sont colorées dans le tableau ; survole une ligne pour voir la raison. Le robot ne confirme et ne rejette rien : c’est toi qui valides.</div>');
+  }
+
+
+  // ---------- RAPPORT D'ANOMALIES (CSV ouvrable dans Excel), rubrique par rubrique du guide ----------
+  function rubrique(t) {
+    const x = String(t);
+    if (/^Date de responsabilité|^Activité/.test(x)) return 'Détails de la transaction';
+    if (/vendeur/i.test(x) && !/acheteur/i.test(x)) return 'Vendeur';
+    if (/acheteur|ECORIGINE/i.test(x)) return 'Acheteur';
+    if (/^Type de transport|GSCN|^Connaissement \(C\)|^Date d’envoi/.test(x)) return 'Transport';
+    if (/^Volume commercé|^Volume :|^Écart de|Doublon|^Dans ORIGEN/.test(x)) return 'Produit — volume (ticket de pesée)';
+    if (/^Produit|^Variété|^Ligne produit|^Niveau de traçabilité/.test(x)) return 'Produit';
+    if (/^Prime|^Total ID|^Empreinte/.test(x)) return 'Empreinte (prime)';
+    if (/pièce|Ticket de pesée/i.test(x)) return 'Pièces jointes';
+    if (/Connaissement inconnu|refoulé|Type de cacao|Coopérative :/.test(x)) return 'Contrôle ORIGEN';
+    return 'Autre';
+  }
+  function rapportAnomalies() {
+    if (!dernierControle) { dire('<b style="color:#b3261e">Lance d’abord « Contrôler les lignes affichées ».</b>'); return; }
+    const { lignes, ev, parConn } = dernierControle;
+    const q = (x) => '"' + String(x == null ? '' : x).replace(/"/g, '""') + '"';
+    const rows = [['N° transaction', 'Connaissement', 'Coopérative (RACP)', 'Statut RACP', 'Volume RACP (kg)', 'Poids net payé ORIGEN (kg)', 'Poids ticket ORIGEN (kg)', 'Niveau', 'Rubrique du guide', 'Anomalie', 'Que faire']];
+    const faire = { erreur: 'Ne pas valider : la coopérative doit corriger sa déclaration (ou ORIGEN si ORIGEN ≠ ticket)', examiner: 'À examiner avant de valider' };
+    let n = 0;
+    lignes.forEach((l) => {
+      const v = ev.verdicts[l.id]; if (['erreur', 'examiner'].indexOf(v.niveau) < 0) return;
+      const o = parConn[l.refVendeur] || {};
+      (v.raisons || []).forEach((t) => { n++; rows.push([l.id, l.refVendeur, l.refAcheteur, l.statut, l.volume, o.net == null ? '' : o.net, o.ticket_net == null ? '' : o.ticket_net, v.niveau === 'erreur' ? 'ERREUR' : 'À EXAMINER', rubrique(t), t, faire[v.niveau]]); });
+    });
+    if (!n) { dire('<b style="color:#2E7D46">Aucune anomalie à rapporter</b> sur les lignes contrôlées.'); return; }
+    const csv = '\ufeff' + rows.map((r) => r.map(q).join(';')).join('\r\n');
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+    a.download = 'Anomalies_declarations_RACP_' + new Date().toISOString().slice(0, 10) + '.csv'; document.body.appendChild(a); a.click(); a.remove();
+    panneau().querySelector('#or-res').insertAdjacentHTML('afterbegin', '<div style="color:#B8720A;font-weight:bold">Rapport téléchargé : ' + n + ' anomalie(s) sur ' + lignes.filter((l) => ['erreur', 'examiner'].indexOf(ev.verdicts[l.id].niveau) >= 0).length + ' transaction(s).</div>');
   }
 
   async function chercherManquants() {
