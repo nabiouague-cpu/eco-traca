@@ -35016,6 +35016,13 @@ async function ouvrirBordereauReception(achatId){
 // On choisit un déchargement, on valide, le bordereau (même modèle OBC) se télécharge en PDF.
 function bdCoopNom(a){ const c = coopById(a.cooperative_id); return String((c && c.nom) || a.fournisseur_saigic || '—').replace(/\s*\/\s*/g,' '); }
 function bdNorm(s){ return String(s||'').normalize('NFD').replace(/[̀-ͯ]/g,'').toLowerCase(); }
+// Traitant (ou usine) d'un déchargement : sert au filtre « par traitant » de la fenêtre d'impression des bordereaux.
+function bdTraitant(a){
+  const u = String(a.usine_dechargement||'').trim().toUpperCase(); if (!u) return 'Usine non précisée';
+  const S = state.sitesUsinage||[], site = S.find(x=>x.code && u.indexOf(String(x.code).toUpperCase())===0);
+  return site ? String(site.traitant || site.nom || site.code).trim() : u;
+}
+function bdFiltrerTraitant(v){ const pl = state.modal && state.modal.payload; if (!pl) return; pl.trait = v || ''; bdMajListe(); }
 function bdLivraisons(){
   return (state.achats||[]).filter(a=>!a.producteur_id && a.connaissement && !a.refoulee && Number(a.poids_net_produit)>0);
 }
@@ -35028,12 +35035,13 @@ function bdListeHtml(){
   const q = bdNorm(pl.q).trim(), sel = new Set(bdSelListe());
   let liste = bdLivraisons();
   if (q) liste = liste.filter(a=> bdNorm(bdCoopNom(a)).includes(q) || bdNorm(a.connaissement).includes(q));
+  if (pl.trait) liste = liste.filter(a=>bdTraitant(a)===pl.trait);
   bdAffiches = []; bdNomsAffiches = [];
   if (!liste.length) return '<div class="hint" style="padding:14px;text-align:center">'+(q ? 'Aucun déchargement pour « '+esc(pl.q)+' ».' : 'Aucun déchargement pesé.')+'</div>';
   const groupes = new Map();
   liste.forEach(a=>{ const k = bdCoopNom(a); if (!groupes.has(k)) groupes.set(k, []); groupes.get(k).push(a); });
   const noms = Array.from(groupes.keys()).sort((x,y)=>x.localeCompare(y,'fr'));
-  const lim = q ? 400 : 60; let n = 0, coupe = false, h = '';
+  const lim = pl.trait ? 5000 : (q ? 400 : 60); let n = 0, coupe = false, h = '';
   for (const nom of noms){
     const ls = groupes.get(nom).sort((x,y)=>String(y.date||'').localeCompare(String(x.date||'')) || String(y.connaissement).localeCompare(String(x.connaissement),'fr',{numeric:true}));
     const ni = bdNomsAffiches.length; bdNomsAffiches.push([]);
@@ -35073,12 +35081,15 @@ function bdToutCocher(){ const l = bdSelListe(); bdAffiches.forEach(id=>{ if (l.
 function bdToutDecocher(){ const pl = state.modal && state.modal.payload; if (!pl) return; pl.sel = []; bdMajListe(); }
 function renderBordereauParticulierModal(m){
   const n = bdSelListe().length;
+  const comptes = new Map(); bdLivraisons().forEach(a=>{ const k = bdTraitant(a); comptes.set(k, (comptes.get(k)||0)+1); });
+  const optsTrait = '<option value="">Tous les traitants / usines</option>'+Array.from(comptes.keys()).sort((x,y)=>x.localeCompare(y,'fr')).map(k=>'<option value="'+esc(k)+'"'+(m.payload.trait===k?' selected':'')+'>'+esc(k)+' ('+comptes.get(k)+')</option>').join('');
   return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal"><h3>🖨 Imprimer un bordereau</h3><div id="modal-fields">'
     + '<input id="bd-q" class="bd-q" type="search" placeholder="Rechercher une coopérative ou un n° de connaissement…" value="'+esc(m.payload.q)+'" oninput="bdRecherche(this.value)" autocomplete="off">'
+    + '<label class="field" style="margin:8px 0 0">Par traitant / usine<select id="bd-trait" onchange="bdFiltrerTraitant(this.value)">'+optsTrait+'</select></label>'
     + '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0"><span id="bd-compte" style="font-weight:700;flex:1;min-width:150px">'+(n ? n+' bordereau'+(n>1?'x':'')+' sélectionné'+(n>1?'s':'') : 'Aucun bordereau sélectionné')+'</span>'
     + '<button type="button" class="btn btn-compact" onclick="bdToutCocher()">Tout cocher (liste affichée)</button><button type="button" class="btn btn-compact" onclick="bdToutDecocher()">Tout décocher</button></div>'
     + '<div id="bd-liste" style="max-height:48vh;overflow:auto;border:1px solid #d7ded9;border-radius:8px">'+bdListeHtml()+'</div>'
-    + '<div class="hint" style="margin-top:8px">Coche un ou plusieurs déchargements (même de coopératives différentes) : ils sont réunis dans un seul PDF, un bordereau par page. Ce téléchargement ne change rien au statut « téléchargé en groupe ».</div>'
+    + '<div class="hint" style="margin-top:8px">Coche un ou plusieurs déchargements (même de coopératives différentes) : ils sont réunis dans un seul PDF, un bordereau par page. <b>Par coopérative</b> : bouton « Cocher la coopérative » sur sa ligne. <b>Par traitant</b> : choisis-le dans la liste puis « Tout cocher (liste affichée) ». Ce téléchargement ne change rien au statut « téléchargé en groupe ».</div>'
     + '</div><div class="actions"><button class="btn" onclick="closeModal()">Annuler</button><button id="bd-ok" class="btn btn-primary" onclick="bdTelecharger()" '+(n?'':'disabled')+'>'+(n>1 ? '⬇ Télécharger les '+n+' bordereaux (un seul PDF)' : '⬇ Valider et télécharger')+'</button></div></div></div>';
 }
 // Le bordereau (mise en page OBC, positions en points) est dessiné hors écran, photographié, puis mis dans un PDF Lettre (une page par bordereau).
