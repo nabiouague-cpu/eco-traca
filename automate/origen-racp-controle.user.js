@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         ORIGEN ↔ RACP (contrôle des déclarations MultiTrace)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.1.1
-// @description  Lit les transactions affichées dans MultiTrace (RACP), les compare avec ORIGEN (poids net payé, coopérative, date, doublons, annulations) et dit quelles lignes valider. Lecture seule : ne clique jamais sur Confirmer/Rejeter.
+// @version      0.2.0
+// @description  Lit les transactions affichées dans MultiTrace (RACP), ouvre leur détail et les compare avec ORIGEN selon le guide de déclaration (poids net payé, prime, code RA, camion/remorque, dates, pièces jointes, doublons) et dit quelles lignes valider. Lecture seule : ne clique jamais sur Confirmer/Rejeter.
 // @author       ECORIGINE — ORIGEN
 // @match        https://portal.ra.org/*
 // @updateURL    https://nabiouague-cpu.github.io/eco-traca/automate/origen-racp-controle.user.js
@@ -16,7 +16,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.1.1';
+  const VERSION = '0.2.0';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/multitrace-controle';
   const PRIME_USD_TONNE = 121.06, PRIME_FCFA_KG = 70;  // prime = 121,06 USD/tonne (= 70 F/kg au cours du 01/10/2026) — vérifié sur RACP : 42 073 kg → 5 093,36 USD
   const TOLERANCE_KG = 1;                              // écart d'arrondi accepté (le poids net payé est exact, RACP arrondit parfois d'1 kg)
@@ -68,7 +68,7 @@
         const k = o.net > 0 ? g.net / o.net : 0;
         if (g.ventes.length > 1 && Math.abs(k - Math.round(k)) < 0.01 && Math.round(k) >= 2) erreurs.push('Doublon : ' + g.ventes.length + ' ventes actives (' + fmt(g.net) + ' kg déclarés = ' + Math.round(k) + ' × ORIGEN)');
         else erreurs.push('Volume : RACP ' + fmt(g.net) + ' kg ≠ ORIGEN ' + fmt(o.net) + ' kg net payé (écart ' + (ecart > 0 ? '+' : '') + fmt(ecart) + ' kg)');
-      } else if (Math.abs(ecart) > 0) { arrondi = true; examiner.push('Écart d’arrondi de ' + (ecart > 0 ? '+' : '') + ecart + ' kg (RACP ' + fmt(g.net) + ' / ORIGEN ' + fmt(o.net) + ')'); }
+      } else if (Math.abs(ecart) > 0) { arrondi = true; examiner.push('Écart de ' + (ecart > 0 ? '+' : '') + ecart + ' kg (RACP ' + fmt(g.net) + ' / ORIGEN ' + fmt(o.net) + ') : le guide demande le poids net du bordereau, à faire corriger'); }
       else if (g.ventes.length > 1) examiner.push(g.ventes.length + ' ventes pour ce connaissement mais annulation(s) passée(s) : net conforme (' + fmt(g.net) + ' kg)');
       // 2. coopérative
       const acheteurRef = N(l.refAcheteur), nom = N(o.coop), complet = N(o.coop_complet);
@@ -86,7 +86,7 @@
       if (o.declaration_ra_le && l.date && o.declaration_ra_le !== l.date) examiner.push('ORIGEN note une déclaration RA le ' + o.declaration_ra_le + ', RACP indique le ' + l.date);
       // résultat
       if (erreurs.length) { v.niveau = 'erreur'; v.raisons = erreurs.concat(examiner); }
-      else if (examiner.length) { v.niveau = arrondi && examiner.length === 1 ? 'arrondi' : 'examiner'; v.raisons = examiner; }
+      else if (examiner.length) { v.niveau = 'examiner'; v.raisons = examiner; }
       else { v.niveau = 'ok'; v.raisons = ['Conforme à ORIGEN : ' + fmt(o.net) + ' kg net payé, ' + o.coop + ', livraison du ' + o.date]; }
       v.usd = usd(o.net);
     });
@@ -98,7 +98,58 @@
     return (camionsRA || []).filter((c) => !presents[c.connaissement]);
   }
 
-  if (typeof module !== 'undefined' && module.exports) { module.exports = { evaluer, manquants }; }
+  // ---------- CONTRÔLE DU DÉTAIL, rubrique par rubrique du GUIDE DE DÉCLARATION ----------
+  // d = détail lu dans RACP (parseDetail) ; l = ligne de la liste ; o = camion ORIGEN. Retourne { E: erreurs, X: à examiner, OK: points conformes }
+  const sansEsp = (x) => String(x || '').replace(/\s+/g, '').toUpperCase();
+  const ACHETEUR_RA = 'RA_00041492109';
+  function controleDetail(d, l, o) {
+    const E = [], X = [], OK = [];
+    const ctrl = (cond, ok, err, mineur) => { if (cond) OK.push(ok); else (mineur ? X : E).push(err); };
+    const conn = l.refVendeur;
+    ctrl(/^Vendre$/i.test(d.activite), 'Activité : Vendre', 'Activité « ' + d.activite + ' » au lieu de « Vendre »');
+    // Détails de la transaction : date de responsabilité = date de pesée (ticket de pesée)
+    if (o.pesee_le) ctrl(d.dateResp === o.pesee_le || d.dateResp === o.pesee_p1, 'Date de responsabilité = date de pesée (' + d.dateResp + ')', 'Date de responsabilité ' + d.dateResp + ' ≠ date de pesée ORIGEN ' + o.pesee_le);
+    else X.push('Date de pesée absente d’ORIGEN : date de responsabilité non vérifiable');
+    // Vendeur
+    if (o.code_ra) ctrl(d.vendeurCode === o.code_ra, 'Code RA vendeur ' + d.vendeurCode, 'Code RA vendeur ' + d.vendeurCode + ' ≠ ORIGEN ' + o.code_ra);
+    else X.push('Code RA de la coopérative absent d’ORIGEN : non vérifiable');
+    const noms = [o.fournisseur, o.coop, o.coop_complet].map(N).filter(Boolean);
+    ctrl(!d.vendeurNom || noms.indexOf(N(d.vendeurNom)) >= 0, 'Nom du vendeur : ' + d.vendeurNom, 'Nom du vendeur « ' + d.vendeurNom + ' » différent d’ORIGEN (« ' + (o.fournisseur || o.coop) + ' »)', true);
+    ctrl(d.vendeurRef === conn, 'Référence vendeur = connaissement', 'Référence vendeur « ' + d.vendeurRef + ' » ≠ connaissement ' + conn);
+    ctrl(d.vendeurContrat === conn, 'N° de contrat vendeur = connaissement', 'N° de contrat vendeur « ' + d.vendeurContrat + ' » ≠ connaissement ' + conn);
+    // Acheteur
+    ctrl(d.acheteurCode === ACHETEUR_RA, 'Code RA acheteur ' + ACHETEUR_RA, 'Code RA acheteur « ' + d.acheteurCode + ' » ≠ ' + ACHETEUR_RA);
+    ctrl(N(d.acheteurNom).indexOf('ECORIGINE') >= 0, 'Acheteur : ECORIGINE S.A', 'Acheteur « ' + d.acheteurNom + ' »');
+    ctrl(noms.indexOf(N(d.acheteurRef)) >= 0, 'Référence acheteur = nom de la coopérative', 'Référence acheteur « ' + d.acheteurRef + ' » ≠ nom de la coopérative « ' + o.coop + ' »');
+    ctrl(d.acheteurContrat === conn, 'N° de contrat acheteur = connaissement', 'N° de contrat acheteur « ' + d.acheteurContrat + ' » ≠ connaissement ' + conn);
+    // Transport
+    ctrl(/^CAMION$/i.test(d.transport), 'Transport : CAMION', 'Type de transport « ' + d.transport + ' » au lieu de CAMION');
+    if (o.immat_vehicule || o.immat_remorque) { const att = sansEsp(o.immat_vehicule) + '/' + sansEsp(o.immat_remorque); ctrl(sansEsp(d.gscn) === att, 'GSCN = n° camion / n° remorque (' + d.gscn + ')', 'GSCN « ' + d.gscn + ' » ≠ camion/remorque d’ORIGEN « ' + o.immat_vehicule + ' / ' + o.immat_remorque + ' »'); }
+    else X.push('Camion/remorque absents d’ORIGEN : GSCN non vérifiable');
+    ctrl(d.connaissementC === conn, 'Connaissement (C) = ' + conn, 'Connaissement (C) « ' + d.connaissementC + ' » ≠ ' + conn);
+    ctrl(d.dateEnvoi === o.date, 'Date d’envoi = date du connaissement (' + d.dateEnvoi + ')', 'Date d’envoi ' + d.dateEnvoi + ' ≠ date du connaissement ORIGEN ' + o.date);
+    // Produit
+    ctrl(/^cacao$/i.test(d.produit), 'Produit : Cacao', 'Produit « ' + d.produit + ' » au lieu de Cacao');
+    ctrl(/non applicable/i.test(d.variete) && /non applicable/i.test(d.classification), 'Variété et classification : Non applicable', 'Variété « ' + d.variete + ' » / classification « ' + d.classification + ' » : attendu « Non applicable »');
+    ctrl(Math.round(d.volume) === o.net, 'Volume commercé = poids net payé (' + fmt(o.net) + ' kg)', 'Volume commercé ' + fmt(d.volume) + ' kg ≠ poids net payé ORIGEN ' + fmt(o.net) + ' kg');
+    ctrl(/volume certif/i.test(d.produitLigne) && /s[eé]ch/i.test(d.produitLigne) && /identity preserved/i.test(d.produitLigne), 'Ligne produit : volume certifié, fèves séchées, Identity Preserved', 'Ligne produit « ' + d.produitLigne + ' » ≠ volume certifié / fèves de cacao séchées / Identity Preserved');
+    ctrl(/identity preserved|segregated|identit/i.test(d.niveau), 'Niveau de traçabilité : ' + d.niveau, 'Niveau de traçabilité « ' + d.niveau + ' » : attendu Segregated ou Identité Préservée');
+    // Empreinte : prime = 121,06 USD/tonne sur le poids net payé
+    const attendu = usd(o.net);
+    ctrl(d.premium !== null && Math.abs(d.premium - attendu) <= 0.011, 'Prime ' + d.premium + ' USD = ' + PRIME_USD_TONNE + ' USD/t × ' + fmt(o.net) + ' kg', 'Prime ' + d.premium + ' USD ≠ attendu ' + attendu.toFixed(2) + ' USD (' + PRIME_USD_TONNE + ' USD/t × ' + fmt(o.net) + ' kg net payé)');
+    ctrl(d.totalID === 0, 'Total ID (USD) = 0', 'Total ID (USD) = ' + d.totalID + ' au lieu de 0');
+    if (o.code_ra) ctrl(!d.empreinteCode || d.empreinteCode === o.code_ra, 'Empreinte au nom de la coopérative', 'Empreinte au nom de ' + d.empreinteCode + ' ≠ ' + o.code_ra);
+    // Pièces jointes : liasse = connaissement + ticket de pesée
+    const pj = d.pieces || [];
+    if (!pj.length) E.push('Aucune pièce jointe (liasse : connaissement + ticket de pesée)');
+    else { const aPes = pj.some((n) => /pes|ticket|bulletin/i.test(n)), aCon = pj.some((n) => /connaiss/i.test(n)); ctrl(aPes && aCon, 'Pièces jointes : ' + pj.join(' + '), 'Pièces jointes : ' + (aPes ? '' : 'ticket de pesée ') + (aCon ? '' : 'connaissement ') + 'non reconnu(s) dans « ' + pj.join(' ; ') + ' »', true); }
+    if (d.redevance !== null) OK.push('Redevance de participation : ' + d.redevance + ' USD (calculée par RACP)');
+    // Potentiel validé
+    if (o.potentiel > 0) ctrl(o.livre_ra <= o.potentiel, 'Potentiel : ' + fmt(o.livre_ra) + ' kg livrés RA ≤ ' + fmt(o.potentiel) + ' kg validés', 'Dépasse le potentiel validé : ' + fmt(o.livre_ra) + ' kg livrés RA > ' + fmt(o.potentiel) + ' kg');
+    return { E, X, OK };
+  }
+
+  if (typeof module !== 'undefined' && module.exports) { module.exports = { evaluer, manquants, controleDetail }; }
   if (typeof document === 'undefined') return;
 
   // ---------- LECTURE DE LA PAGE (OutSystems : tableau « wtTableTransactions ») ----------
@@ -112,9 +163,40 @@
       const div = (x) => { const d = x.querySelector('div'); return d ? d.textContent.trim() : ''; };
       const nomSans = (x) => { const d = div(x); return txt(x).replace(d, '').trim(); };
       const id = txt(c[1]); if (!/^\d+$/.test(id)) return;
-      out.push({ tr: r, id, activite: txt(c[2]), statut: txt(c[3]), de: nomSans(c[4]), refVendeur: div(c[4]), vers: nomSans(c[5]), refAcheteur: div(c[5]), rapportePar: txt(c[6]), sousProduit: txt(c[8]), volume: num(txt(c[10])), date: txt(c[12]) });
+      out.push({ tr: r, href: (c[1].querySelector('a') || {}).href || '', id, activite: txt(c[2]), statut: txt(c[3]), de: nomSans(c[4]), refVendeur: div(c[4]), vers: nomSans(c[5]), refAcheteur: div(c[5]), rapportePar: txt(c[6]), sousProduit: txt(c[8]), volume: num(txt(c[10])), date: txt(c[12]) });
     });
     return out;
+  }
+
+  // ---------- LECTURE D'UN DÉTAIL DE TRANSACTION (champs en lecture seule, lus dans l'ordre de la page) ----------
+  function parseDetail(doc) {
+    const champs = [];
+    doc.querySelectorAll('input,textarea').forEach((e) => {
+      if (['hidden', 'submit', 'button', 'checkbox', 'radio'].indexOf(e.type) >= 0) return;
+      const v = e.tagName === 'TEXTAREA' ? e.textContent : (e.getAttribute('value') || '');
+      let lab = '', p = e;
+      for (let i = 0; i < 5 && p && !lab; i++) { p = p.parentElement; if (!p) break; const x = [...p.querySelectorAll('label,span')].find((y) => !y.contains(e) && y.textContent.trim() && y.textContent.trim().length < 45 && !y.querySelector('input')); if (x) lab = x.textContent.trim(); }
+      champs.push({ lab: N(lab.replace(/\*/g, '')), v: String(v).trim().replace(/\s+/g, ' ') });
+    });
+    const get = (re, n) => { const f = champs.filter((c) => re.test(c.lab)); return f[n || 0] ? f[n || 0].v : ''; };
+    const d = {
+      dateResp: get(/DATE DE RESPONSABILITE/), statut: get(/^STATUS/), activite: get(/^ACTIVITE/),
+      vendeurCode: get(/^MEMBERCODE/, 0), vendeurNom: get(/^NOM$/, 0), vendeurRef: get(/^REFERENCE/, 0), vendeurContrat: get(/CONTRAT/, 0),
+      acheteurCode: get(/^MEMBERCODE/, 1), acheteurNom: get(/^NOM$/, 1), acheteurRef: get(/^REFERENCE/, 1), acheteurContrat: get(/CONTRAT/, 1),
+      transport: get(/TYPE DE TRANSPORT/), gscn: get(/GSCN/), connaissementC: get(/^CONNAISSEMENT/), dateEnvoi: get(/DATE D ENVOI/),
+      produit: get(/^PRODUIT$/, 0), produitLigne: get(/^PRODUIT$/, 1), variete: get(/VARIETE/), classification: get(/CLASSIFICATION/), volume: num(get(/VOLUME COMMERCE/)), niveau: get(/NIVEAU DE TRACABILITE/),
+      premium: null, totalID: null, empreinteCode: '', redevance: null, pieces: [],
+    };
+    [...doc.querySelectorAll('table')].forEach((t) => { if (/PREMIUM/i.test(N(t.rows[0] ? t.rows[0].textContent : '')) && t.rows[1]) { const c = [...t.rows[1].cells].map((x) => x.textContent.trim()); d.empreinteCode = c[0] || ''; d.premium = num(c[2]); d.totalID = num(c[3]); } });
+    const m = /USD:\s*([\d.,]+)/.exec(doc.body ? doc.body.textContent : ''); if (m) d.redevance = m[1];
+    d.pieces = [...doc.querySelectorAll('a')].map((a) => a.textContent.trim()).filter((x) => /\.(jpe?g|png|gif|pdf|tiff?|docx?|xlsx?)$/i.test(x));
+    return d;
+  }
+  // Lecture seule : on ne télécharge que la page « détail » (GET), jamais Confirmer / Rejeter.
+  async function chargerDetail(href) {
+    if (!/\/TransactionDetail\.aspx\?/i.test(href || '')) throw new Error('lien de détail introuvable');
+    const r = await fetch(href, { credentials: 'include' }); if (!r.ok) throw new Error('RACP HTTP ' + r.status);
+    return parseDetail(new DOMParser().parseFromString(await r.text(), 'text/html'));
   }
 
   // ---------- RÉSEAU ----------
@@ -142,7 +224,7 @@
     p.innerHTML = '<div style="background:#0E3B36;color:#fff;padding:8px 10px;font-weight:bold;display:flex;justify-content:space-between;align-items:center"><span>ORIGEN ↔ RACP — contrôle des déclarations <small style="font-weight:normal;opacity:.7">v' + VERSION + '</small></span><span id="or-min" style="cursor:pointer;padding:0 6px">–</span></div>'
       + '<div id="or-corps" style="padding:10px">'
       + '<input id="or-token" placeholder="Code de liaison (ORIGEN › Saisie OBC › 🔑) — une seule fois" style="width:100%;box-sizing:border-box;border:1px solid #cfd8d4;border-radius:6px;padding:5px;margin-bottom:6px;font:12px monospace;display:none">'
-      + '<div style="display:flex;gap:6px;flex-wrap:wrap"><button id="or-go" style="flex:1;background:#1F6E5C;color:#fff;border:0;border-radius:6px;padding:7px;cursor:pointer;font-weight:bold">Contrôler les lignes affichées</button>'
+      + '<div style="display:flex;gap:6px;flex-wrap:wrap"><button id="or-go" style="flex:1;background:#1F6E5C;color:#fff;border:0;border-radius:6px;padding:7px;cursor:pointer;font-weight:bold">Contrôler les lignes affichées (avec détail)</button>'
       + '<button id="or-man" style="background:#fff;border:1px solid #1F6E5C;color:#1F6E5C;border-radius:6px;padding:7px;cursor:pointer">Camions RA manquants</button>'
       + '<button id="or-copy" style="background:#fff;border:1px solid #999;border-radius:6px;padding:7px;cursor:pointer">Copier</button></div>'
       + '<div style="margin-top:6px;color:#5B6B68;font-size:11px">Lecture seule : ne clique jamais sur Confirmer ni Rejeter. Astuce : filtre le statut « À confirmer » et affiche 100 lignes.</div>'
@@ -164,27 +246,43 @@
     dire('Lecture de ' + lignes.length + ' ligne(s) et comparaison avec ORIGEN…');
     let r; try { r = await appeler('camions', { connaissements: [...new Set(lignes.map((l) => l.refVendeur).filter((x) => EST_CONNAISSEMENT.test(x)))] }); } catch (e) { dire('<b style="color:#b3261e">' + esc(e.message) + '</b>'); panneau().querySelector('#or-token').style.display = ''; return; }
     const ev = evaluer(lignes, r.camions);
+    const parConn = {}; (r.camions || []).forEach((c) => { if (!parConn[c.connaissement]) parConn[c.connaissement] = c; });
+    // 2e niveau : détail de chaque ligne « A confirmer » (lecture seule), comparé au guide de déclaration et à ORIGEN
+    const aVerifier = lignes.filter((l) => l.statut === 'A confirmer' && ['hors', 'clos'].indexOf(ev.verdicts[l.id].niveau) < 0 && parConn[l.refVendeur]);
+    let fait = 0, pannes = 0;
+    for (const l of aVerifier) {
+      dire('Détail des transactions : ' + (++fait) + ' / ' + aVerifier.length + '…');
+      const v = ev.verdicts[l.id];
+      try {
+        const res = controleDetail(await chargerDetail(l.href), l, parConn[l.refVendeur]);
+        v.ok = res.OK;
+        if (res.E.length) { v.niveau = 'erreur'; v.raisons = res.E.concat(v.niveau === 'erreur' ? [] : [], v.raisons.filter((x) => !/^Conforme/.test(x))); }
+        else if (res.X.length || v.niveau !== 'ok') { v.niveau = v.niveau === 'erreur' ? 'erreur' : 'examiner'; v.raisons = v.raisons.filter((x) => !/^Conforme/.test(x)).concat(res.X); }
+        else v.raisons = ['Conforme au guide et à ORIGEN (' + res.OK.length + ' points) : ' + fmt(parConn[l.refVendeur].net) + ' kg net payé, prime ' + usd(parConn[l.refVendeur].net).toFixed(2) + ' USD'];
+      } catch (e) { pannes++; v.raisons.push('Détail non lu : ' + e.message); if (v.niveau === 'ok') v.niveau = 'examiner'; }
+    }
     const cpt = { ok: 0, arrondi: 0, examiner: 0, erreur: 0, clos: 0, hors: 0 }; let volOK = 0;
     lignes.forEach((l) => {
       const v = ev.verdicts[l.id]; cpt[v.niveau]++;
       l.tr.style.background = COUL[v.niveau] || ''; l.tr.title = LIB[v.niveau] + ' — ' + v.raisons.join(' | ');
-      if ((v.niveau === 'ok' || v.niveau === 'arrondi') && l.statut === 'A confirmer') volOK += l.volume;
+      if (v.niveau === 'ok' && l.statut === 'A confirmer') volOK += l.volume;
     });
     const aConf = lignes.filter((l) => l.statut === 'A confirmer');
-    const lig = []; lig.push('Contrôle du ' + new Date().toLocaleString('fr-FR') + ' — ' + lignes.length + ' ligne(s) lues, ' + aConf.length + ' « A confirmer »');
-    ['erreur', 'examiner', 'arrondi', 'ok'].forEach((n) => {
+    const lig = []; lig.push('Contrôle du ' + new Date().toLocaleString('fr-FR') + ' — ' + lignes.length + ' ligne(s) lues, ' + aConf.length + ' « A confirmer », ' + aVerifier.length + ' détail(s) ouvert(s)');
+    ['erreur', 'examiner', 'ok'].forEach((n) => {
       lignes.filter((l) => ev.verdicts[l.id].niveau === n && l.statut === 'A confirmer').forEach((l) => lig.push(LIB[n] + ' | ' + l.id + ' | ' + l.refVendeur + ' | ' + l.refAcheteur + ' | ' + fmt(l.volume) + ' kg | ' + ev.verdicts[l.id].raisons.join(' ; ')));
     });
     lignes.filter((l) => l.statut !== 'A confirmer' && ['erreur', 'examiner'].indexOf(ev.verdicts[l.id].niveau) >= 0).forEach((l) => lig.push('(déjà ' + l.statut + ') ' + LIB[ev.verdicts[l.id].niveau] + ' | ' + l.id + ' | ' + l.refVendeur + ' | ' + ev.verdicts[l.id].raisons.join(' ; ')));
     dernierRapport = lig.join('\n');
-    const bloc = (n) => lignes.filter((l) => ev.verdicts[l.id].niveau === n && (l.statut === 'A confirmer' || n === 'erreur' || n === 'examiner')).map((l) => '<div style="border-left:4px solid ' + ({ ok: '#2E7D46', arrondi: '#7aa63c', examiner: '#B8720A', erreur: '#B3261E' }[n]) + ';background:' + COUL[n] + ';margin:3px 0;padding:4px 6px"><b>' + esc(l.refVendeur) + '</b> · ' + esc(l.refAcheteur) + ' · ' + fmt(l.volume) + ' kg · n° ' + l.id + (l.statut !== 'A confirmer' ? ' <i>(' + esc(l.statut) + ')</i>' : '') + '<br><span style="color:#444">' + esc(ev.verdicts[l.id].raisons.join(' ; ')) + '</span></div>').join('');
-    const okLignes = lignes.filter((l) => ['ok', 'arrondi'].indexOf(ev.verdicts[l.id].niveau) >= 0 && l.statut === 'A confirmer');
+    const carte = (l, n) => '<div style="border-left:4px solid ' + ({ ok: '#2E7D46', examiner: '#B8720A', erreur: '#B3261E' }[n]) + ';background:' + COUL[n] + ';margin:3px 0;padding:4px 6px"><b>' + esc(l.refVendeur) + '</b> · ' + esc(l.refAcheteur) + ' · ' + fmt(l.volume) + ' kg · n° ' + l.id + (l.statut !== 'A confirmer' ? ' <i>(' + esc(l.statut) + ')</i>' : '') + '<br><span style="color:#444">' + esc(ev.verdicts[l.id].raisons.join(' ; ')) + '</span>' + (ev.verdicts[l.id].ok ? '<details><summary style="cursor:pointer;color:#2E7D46">✔ ' + ev.verdicts[l.id].ok.length + ' point(s) conforme(s)</summary><div style="color:#2E5E3E">' + ev.verdicts[l.id].ok.map((x) => '✔ ' + esc(x)).join('<br>') + '</div></details>' : '') + '</div>';
+    const bloc = (n) => lignes.filter((l) => ev.verdicts[l.id].niveau === n && (l.statut === 'A confirmer' || n === 'erreur' || n === 'examiner')).map((l) => carte(l, n)).join('');
+    const okLignes = lignes.filter((l) => ev.verdicts[l.id].niveau === 'ok' && l.statut === 'A confirmer');
     dire('<div style="font-weight:bold;margin-bottom:4px">'
-      + '<span style="color:#2E7D46">✅ ' + (cpt.ok + cpt.arrondi) + ' à valider</span> · <span style="color:#B8720A">⚠ ' + cpt.examiner + ' à examiner</span> · <span style="color:#B3261E">❌ ' + cpt.erreur + ' erreur(s)</span></div>'
-      + '<div style="color:#5B6B68;margin-bottom:6px">Sur les lignes « A confirmer » sûres : ' + fmt(volOK) + ' kg, prime attendue ≈ ' + usd(volOK).toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, '\u00a0') + ' USD (' + fmt(volOK * PRIME_FCFA_KG) + ' FCFA à ' + PRIME_FCFA_KG + ' F/kg, soit ' + PRIME_USD_TONNE + ' USD/tonne). La liste ne contient pas le montant en USD : il est recalculé ici.</div>'
-      + bloc('erreur') + bloc('examiner') + bloc('arrondi')
-      + (okLignes.length ? '<details style="margin-top:4px"><summary style="cursor:pointer;color:#2E7D46">✅ ' + okLignes.length + ' ligne(s) conformes à valider</summary>' + okLignes.map((l) => '<div style="padding:2px 6px">' + esc(l.refVendeur) + ' · ' + esc(l.refAcheteur) + ' · ' + fmt(l.volume) + ' kg · n° ' + l.id + '</div>').join('') + '</details>' : '')
-      + '<div style="margin-top:6px;color:#777;font-size:11px">' + cpt.clos + ' ligne(s) annulée(s)/rejetée(s)/retirée(s), ' + cpt.hors + ' hors contrôle (ventes de lots aux clients, remboursements). Les lignes sont colorées dans le tableau ; survole une ligne pour voir la raison.</div>');
+      + '<span style="color:#2E7D46">✅ ' + cpt.ok + ' à valider</span> · <span style="color:#B8720A">⚠ ' + cpt.examiner + ' à examiner</span> · <span style="color:#B3261E">❌ ' + cpt.erreur + ' erreur(s)</span></div>'
+      + '<div style="color:#5B6B68;margin-bottom:6px">Lignes « A confirmer » à valider : ' + fmt(volOK) + ' kg, prime attendue ≈ ' + usd(volOK).toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, ' ') + ' USD (' + PRIME_USD_TONNE + ' USD/tonne = ' + PRIME_FCFA_KG + ' F/kg). Chaque détail a été ouvert et comparé au guide de déclaration et à ORIGEN.' + (pannes ? ' <b style="color:#b3261e">' + pannes + ' détail(s) non lu(s).</b>' : '') + '</div>'
+      + bloc('erreur') + bloc('examiner')
+      + (okLignes.length ? '<details open style="margin-top:4px"><summary style="cursor:pointer;color:#2E7D46">✅ ' + okLignes.length + ' ligne(s) conformes à valider</summary>' + okLignes.map((l) => carte(l, 'ok')).join('') + '</details>' : '')
+      + '<div style="margin-top:6px;color:#777;font-size:11px">' + cpt.clos + ' ligne(s) annulée(s)/rejetée(s)/retirée(s), ' + cpt.hors + ' hors contrôle (ventes de lots aux clients, remboursements). Les lignes sont colorées dans le tableau ; survole une ligne pour voir la raison. Le robot ne confirme et ne rejette rien : c’est toi qui valides.</div>');
   }
 
   async function chercherManquants() {
