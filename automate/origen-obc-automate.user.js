@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ORIGEN → OBC (automate de saisie des achats)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.4.63
+// @version      0.4.64
 // @description  Renseigne l'ERP OBC (onpointsunrise.com) à partir d'un lot copié depuis ORIGEN : compte tiers, coopérative, transporteur, producteur, connaissement brousse, données livraison, pesée, bordereau. Cherche avant de créer, remplit chaque écran et s'arrête avant « Enregistrer » pour validation.
 // @author       ECORIGINE — ORIGEN
 // @match        https://onpointsunrise.com/*
@@ -14,7 +14,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.4.63';
+  const VERSION = '0.4.64';
   const CLE = 'origen_obc_etat';
   const ORIGEN_URL = 'https://nabiouague-cpu.github.io/eco-traca/index.html';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/obc-file';   // file d'attente ORIGEN (lecture des lots, retour des résultats)
@@ -1583,17 +1583,29 @@
   // 30/11/2026 : après l'enregistrement du bordereau, OBC ouvre la fenêtre « Comptabilisation de l'opération » (journal ACH, débit/crédit).
   // Quand Noah enregistre automatiquement un lot, il la ferme tout seul (bouton « Fermer ») : sinon elle reste ouverte et il faut cliquer à la main.
   // Rien d'autre n'est touché ; seule cette fenêtre-là est fermée, et seulement si « Enregistrer automatiquement » est coché et qu'un lot de Noah est en cours ou terminé.
-  let comptaFermeeLe = 0;
+  let comptaFermeeLe = 0, comptaDiagLe = 0;
+  const visibleEl = (x) => { const r = x.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(x).visibility !== 'hidden' && getComputedStyle(x).display !== 'none'; };
   setInterval(() => {
     try {
       const auto = document.getElementById('oo-auto'); if (!auto || !auto.checked) return;
-      const e = lireEtat(); if (!e || !e.lot) return;
       if (Date.now() - comptaFermeeLe < 2500) return;
-      const m = [...document.querySelectorAll('.modal')].find((x) => getComputedStyle(x).display !== 'none' && x.offsetParent !== null && /Comptabilisation de l.op[ée]ration/i.test(String(x.textContent || '').slice(0, 400)));
-      if (!m) return;
-      const b = [...m.querySelectorAll('button, a, input[type=button]')].find((x) => /fermer|close/i.test(String(x.textContent || x.value || '')));
-      if (!b) return;
-      comptaFermeeLe = Date.now(); b.click(); journal(e, 'Fenêtre « Comptabilisation de l\'opération » fermée automatiquement');
+      // La fenêtre d'OBC est en position « fixed » : on ne peut pas se fier à offsetParent (toujours nul dans ce cas). On cherche son TITRE visible, puis la fenêtre qui le contient.
+      const titre = [...document.querySelectorAll('.modal-title, .modal-header, h1, h2, h3, h4, h5, h6, span, div')].filter((x) => x.children.length < 4 && /Comptabilisation de l.op[ée]ration/i.test(String(x.textContent || '').trim()) && String(x.textContent || '').trim().length < 60 && visibleEl(x)).pop();   // le plus profond (le titre lui-même)
+      if (!titre) return;
+      const e = lireEtat();
+      const fen = titre.closest('.modal, .modal-dialog, [role=dialog], .bootbox, .swal2-popup, .ui-dialog');
+      if (!fen) {
+        if (e && Date.now() - comptaDiagLe > 30000) { comptaDiagLe = Date.now(); const chaine = []; for (let n = titre, i = 0; n && i < 6; n = n.parentElement, i++) chaine.push(n.tagName.toLowerCase() + (n.className ? '.' + String(n.className).trim().split(/\s+/).slice(0, 3).join('.') : '')); journal(e, 'Fenêtre « Comptabilisation » vue mais sa fenêtre est introuvable (' + chaine.join(' < ') + ')'); }
+        return;
+      }
+      // Bouton « Fermer » DANS cette fenêtre uniquement (le formulaire derrière a aussi un bouton « Fermer » : on n'y touche pas).
+      const b = [...fen.querySelectorAll('button, a, input[type=button]')].find((x) => /fermer|close/i.test(String(x.textContent || x.value || '')) && visibleEl(x));
+      if (!b) {
+        if (e && Date.now() - comptaDiagLe > 30000) { comptaDiagLe = Date.now(); journal(e, 'Fenêtre « Comptabilisation » vue mais bouton « Fermer » introuvable dans la fenêtre'); }
+        return;
+      }
+      comptaFermeeLe = Date.now(); b.click();
+      if (e) journal(e, 'Fenêtre « Comptabilisation de l\'opération » fermée automatiquement');
     } catch (er) { /* ignoré */ }
   }, 800);
 })();
