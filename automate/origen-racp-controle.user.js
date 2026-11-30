@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Elijah — contrôle des déclarations RACP (ORIGEN)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.3.2
-// @description  Lit les transactions affichées dans MultiTrace (RACP), ouvre leur détail et les compare avec ORIGEN selon le guide de déclaration (poids net payé, prime, code RA, camion/remorque, dates, pièces jointes, doublons) et dit quelles lignes valider. Lecture seule : ne clique jamais sur Confirmer/Rejeter.
+// @version      0.4.0
+// @description  Fait des tours réguliers sur MultiTrace (RACP), envoie ses verdicts à ORIGEN (onglet Déclaration) et confirme sur RACP uniquement les lignes que Nabi a demandées. Lit les transactions affichées dans MultiTrace (RACP), ouvre leur détail et les compare avec ORIGEN selon le guide de déclaration (poids net payé, prime, code RA, camion/remorque, dates, pièces jointes, doublons) et dit quelles lignes valider. Lecture seule : ne clique jamais sur Confirmer/Rejeter.
 // @author       ECORIGINE — ORIGEN
 // @match        https://portal.ra.org/*
 // @updateURL    https://nabiouague-cpu.github.io/eco-traca/automate/origen-racp-controle.user.js
@@ -10,14 +10,17 @@
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        GM_openInTab
+// @grant        unsafeWindow
 // @connect      sfjvtwzrnzjvyhfqxswm.supabase.co
 // @run-at       document-idle
 // ==/UserScript==
 
 (function () {
   'use strict';
-  const VERSION = '0.3.2';
+  const VERSION = '0.4.0';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/multitrace-controle';
+  const API2 = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/racp-declarations';   // tours, ordres de validation
   const PRIME_USD_TONNE = 121.06, PRIME_FCFA_KG = 70;  // prime = 121,06 USD/tonne (= 70 F/kg au cours du 01/10/2026) — vérifié sur RACP : 42 073 kg → 5 093,36 USD
   const TOLERANCE_KG = 1;                              // écart d'arrondi accepté (le poids net payé est exact, RACP arrondit parfois d'1 kg)
 
@@ -157,7 +160,18 @@
     return { E, X, OK };
   }
 
-  if (typeof module !== 'undefined' && module.exports) { module.exports = { evaluer, manquants, controleDetail }; }
+  // Page « Confirmer la transaction » : on ne clique que si elle correspond exactement à la ligne ordonnée (connaissement, volume, prime, acheteur).
+  // vals : valeurs de tous les champs de la page ; job : { conn, volume (kg), prime (USD) }
+  function verifierConfirmation(vals, job, titre) {
+    const R = []; const has = (f) => (vals || []).some(f); const nombre = (v) => /^[\d\s.,]+$/.test(v);
+    if (!/CONFIRMER LA TRANSACTION/.test(N(titre))) R.push('titre de page inattendu');
+    if (!has((v) => String(v).toUpperCase() === String(job.conn).toUpperCase())) R.push('connaissement ' + job.conn + ' absent');
+    if (!has((v) => nombre(v) && num(v) === job.volume)) R.push('volume ' + job.volume + ' kg absent');
+    if (!has((v) => nombre(v) && Math.abs(num(v) - job.prime) < 0.006)) R.push('prime ' + job.prime + ' USD absente');
+    if (!has((v) => N(v).indexOf('ECORIGINE') === 0)) R.push('acheteur ECORIGINE absent');
+    return { ok: !R.length, raisons: R };
+  }
+  if (typeof module !== 'undefined' && module.exports) { module.exports = { evaluer, manquants, controleDetail, verifierConfirmation }; }
   if (typeof document === 'undefined') return;
 
   // ---------- LECTURE DE LA PAGE (OutSystems : tableau « wtTableTransactions ») ----------
@@ -208,12 +222,12 @@
   }
 
   // ---------- RÉSEAU ----------
-  function appeler(action, data) {
+  function appeler(action, data, url) {
     return new Promise((resolve, reject) => {
       const token = GM_getValue('token', '');
-      if (!token) { reject(new Error('Colle d’abord le code de liaison (ORIGEN › Saisie OBC › 🔑 Code de liaison).')); return; }
+      if (!token) { reject(new Error('Colle d’abord le code de liaison (ORIGEN › Déclaration › Saisie OBC › 🔑 Code de liaison).')); return; }
       GM_xmlhttpRequest({
-        method: 'POST', url: API, headers: { 'Content-Type': 'application/json' }, data: JSON.stringify(Object.assign({ token, action }, data || {})),
+        method: 'POST', url: url || API, headers: { 'Content-Type': 'application/json' }, data: JSON.stringify(Object.assign({ token, action }, data || {})),
         onload: (r) => { try { const j = JSON.parse(r.responseText); if (r.status >= 400 || j.erreur) reject(new Error(j.erreur || ('Erreur ' + r.status))); else resolve(j); } catch (e) { reject(new Error('Réponse illisible d’ORIGEN')); } },
         onerror: () => reject(new Error('ORIGEN injoignable (réseau)')), ontimeout: () => reject(new Error('ORIGEN ne répond pas')), timeout: 45000,
       });
@@ -252,17 +266,29 @@
     p.style.cssText = 'position:fixed;right:12px;bottom:12px;width:420px;max-height:80vh;min-width:320px;overflow:auto;resize:both;z-index:99999;background:#fff;border:2px solid #0E3B36;border-radius:10px;box-shadow:0 8px 30px rgba(0,0,0,.3);font:12px/1.4 Arial,sans-serif;color:#1E2B29;';
     p.innerHTML = '<div style="background:#0E3B36;color:#fff;padding:8px 10px;font-weight:bold;display:flex;justify-content:space-between;align-items:center"><span>Elijah · contrôle des déclarations RACP <small style="font-weight:normal;opacity:.7">v' + VERSION + '</small></span><span id="or-min" style="cursor:pointer;padding:0 6px">–</span></div>'
       + '<div id="or-corps" style="padding:10px">'
-      + '<input id="or-token" placeholder="Code de liaison (ORIGEN › Saisie OBC › 🔑) — une seule fois" style="width:100%;box-sizing:border-box;border:1px solid #cfd8d4;border-radius:6px;padding:5px;margin-bottom:6px;font:12px monospace;display:none">'
+      + '<input id="or-token" placeholder="Code de liaison (ORIGEN › Déclaration › Saisie OBC › 🔑) — une seule fois" style="width:100%;box-sizing:border-box;border:1px solid #cfd8d4;border-radius:6px;padding:5px;margin-bottom:6px;font:12px monospace;display:none">'
       + '<div style="display:flex;gap:6px;flex-wrap:wrap"><button id="or-go" style="flex:1;background:#1F6E5C;color:#fff;border:0;border-radius:6px;padding:7px;cursor:pointer;font-weight:bold">Contrôler les lignes affichées (avec détail)</button>'
       + '<button id="or-man" style="background:#fff;border:1px solid #1F6E5C;color:#1F6E5C;border-radius:6px;padding:7px;cursor:pointer">Camions RA manquants</button>'
       + '<button id="or-rap" style="background:#B8720A;color:#fff;border:0;border-radius:6px;padding:7px;cursor:pointer;font-weight:bold">Rapport d\u2019anomalies (Excel)</button>'
       + '<button id="or-copy" style="background:#fff;border:1px solid #999;border-radius:6px;padding:7px;cursor:pointer">Copier</button></div>'
-      + '<div style="margin-top:6px;color:#5B6B68;font-size:11px">Lecture seule : ne clique jamais sur Confirmer ni Rejeter. Astuce : filtre le statut « À confirmer » et affiche 100 lignes.</div>'
+      + '<div style="margin-top:6px;color:#5B6B68;font-size:11px">Contrôle en lecture seule. Elijah ne clique « Confirmer » que sur les lignes que tu as cochées et demandées dans ORIGEN (Déclaration › Déclaration de certification), après un dernier contrôle de chaque ligne. Astuce : filtre le statut « À confirmer » et affiche 100 lignes.</div>'
+      + '<div style="margin-top:6px;padding:6px;background:#f3f7f5;border-radius:6px;line-height:1.7">'
+      + '<label style="display:block"><input type="checkbox" id="or-tours"> 🔄 Tours automatiques toutes les <select id="or-int"><option value="5">5</option><option value="10">10</option><option value="20">20</option><option value="30">30</option></select> min (lecture, contrôle, envoi à ORIGEN)</label>'
+      + '<label style="display:block"><input type="checkbox" id="or-essai"> 🧪 Essai à blanc : vérifier les validations demandées <b>sans cliquer « Confirmer »</b></label>'
+      + '<div id="or-etat" style="color:#5B6B68;font-size:11px"></div></div>'
       + '<div id="or-res" style="margin-top:8px"></div></div>';
     document.body.appendChild(p);
     p.querySelector('#or-min').onclick = () => { const c = p.querySelector('#or-corps'); c.style.display = c.style.display === 'none' ? '' : 'none'; };
     p.querySelector('#or-go').onclick = controler; p.querySelector('#or-rap').onclick = rapportAnomalies; p.querySelector('#or-man').onclick = chercherManquants;
     p.querySelector('#or-copy').onclick = () => { try { navigator.clipboard.writeText(dernierRapport); p.querySelector('#or-res').insertAdjacentHTML('afterbegin', '<div style="color:#1F6E5C">Rapport copié.</div>'); } catch (e) { /* ignoré */ } };
+    const cT = p.querySelector('#or-tours'), sI = p.querySelector('#or-int'), cE = p.querySelector('#or-essai');
+    cT.checked = GM_getValue('tours', 'oui') === 'oui'; sI.value = String(GM_getValue('intervalle', 10)); cE.checked = essaiActif();
+    cT.onchange = () => { GM_setValue('tours', cT.checked ? 'oui' : 'non'); majEtat(); };
+    sI.onchange = () => { GM_setValue('intervalle', parseInt(sI.value, 10) || 10); majEtat(); };
+    cE.onchange = () => {
+      if (!cE.checked && !window.confirm('Désactiver l’essai à blanc ?\n\nElijah cliquera réellement « Confirmer » sur RACP pour les lignes que tu demandes dans ORIGEN. Une confirmation RACP est définitive.')) { cE.checked = true; return; }
+      GM_setValue('essai', cE.checked ? 'oui' : 'non'); majEtat();
+    };
     rendreDeplacable(p);
     const tok = p.querySelector('#or-token'); if (!GM_getValue('token', '')) tok.style.display = '';
     tok.onchange = () => { GM_setValue('token', tok.value.trim()); tok.style.display = 'none'; };
@@ -271,7 +297,12 @@
   const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   function dire(h) { panneau().querySelector('#or-res').innerHTML = h; }
 
+  let occupe = false;
   async function controler() {
+    if (occupe) { return; } occupe = true;
+    try { await controlerCorps(); } finally { occupe = false; }
+  }
+  async function controlerCorps() {
     const lignes = lireLignes();
     if (!lignes.length) { dire('<b style="color:#b3261e">Aucune transaction trouvée sur cette page.</b> Ouvre MultiTrace › onglet Transaction, puis lance une recherche.'); return; }
     dire('Lecture de ' + lignes.length + ' ligne(s) et comparaison avec ORIGEN…');
@@ -306,6 +337,7 @@
     lignes.filter((l) => l.statut !== 'A confirmer' && ['erreur', 'examiner'].indexOf(ev.verdicts[l.id].niveau) >= 0).forEach((l) => lig.push('(déjà ' + l.statut + ') ' + LIB[ev.verdicts[l.id].niveau] + ' | ' + l.id + ' | ' + l.refVendeur + ' | ' + ev.verdicts[l.id].raisons.join(' ; ')));
     dernierRapport = lig.join('\n');
     dernierControle = { lignes, ev, parConn };
+    try { await pousser(dernierControle); } catch (e) { panneau().querySelector('#or-res').insertAdjacentHTML('beforeend', '<div style="color:#b3261e;margin-top:4px">Envoi à ORIGEN impossible : ' + esc(e.message) + '</div>'); }
     const carte = (l, n) => '<div style="border-left:4px solid ' + ({ ok: '#2E7D46', examiner: '#B8720A', erreur: '#B3261E' }[n]) + ';background:' + COUL[n] + ';margin:3px 0;padding:4px 6px"><b>' + esc(l.refVendeur) + '</b> · ' + esc(l.refAcheteur) + ' · ' + fmt(l.volume) + ' kg · n° ' + l.id + (l.statut !== 'A confirmer' ? ' <i>(' + esc(l.statut) + ')</i>' : '') + '<br><span style="color:#444">' + esc(ev.verdicts[l.id].raisons.join(' ; ')) + '</span>' + (ev.verdicts[l.id].ok ? '<details><summary style="cursor:pointer;color:#2E7D46">✔ ' + ev.verdicts[l.id].ok.length + ' point(s) conforme(s)</summary><div style="color:#2E5E3E">' + ev.verdicts[l.id].ok.map((x) => '✔ ' + esc(x)).join('<br>') + '</div></details>' : '') + '</div>';
     const bloc = (n) => lignes.filter((l) => ev.verdicts[l.id].niveau === n && (l.statut === 'A confirmer' || n === 'erreur' || n === 'examiner')).map((l) => carte(l, n)).join('');
     const okLignes = lignes.filter((l) => ev.verdicts[l.id].niveau === 'ok' && l.statut === 'A confirmer');
@@ -361,6 +393,143 @@
         + m.map((c) => '<div style="padding:2px 6px;border-bottom:1px solid #eee">' + esc(c.connaissement) + ' · ' + esc(c.coop) + ' · ' + esc(c.date) + ' · ' + fmt(c.net) + ' kg' + (c.declaration_ra_le ? ' · <i>déclaré ' + esc(c.declaration_ra_le) + ' (ORIGEN)</i>' : '') + '</div>').join(''));
     } catch (e) { dire('<b style="color:#b3261e">' + esc(e.message) + '</b>'); }
   }
+
+  // ---------- TOURS, ENVOI À ORIGEN, ORDRES DE VALIDATION ----------
+  const attendre = (ms) => new Promise((r) => setTimeout(r, ms));
+  const essaiActif = () => GM_getValue('essai', 'oui') !== 'non';   // par défaut : essai à blanc (aucun clic Confirmer)
+  let derniereAct = Date.now(), dernierTour = 0, messageRobot = '';
+  ['keydown', 'mousedown', 'input'].forEach((e) => document.addEventListener(e, () => { derniereAct = Date.now(); }, true));
+
+  // Envoie à ORIGEN toutes les lignes « A confirmer » / « Confirmé » lues, avec leur verdict
+  async function pousser(dc) {
+    const lignes = dc.lignes.filter((l) => l.statut === 'A confirmer' || l.statut === 'Confirmé').map((l) => {
+      const v = dc.ev.verdicts[l.id];
+      return v && ['ok', 'arrondi', 'examiner', 'erreur'].indexOf(v.niveau) >= 0 ? { id: l.id, connaissement: l.refVendeur, cooperative: l.de, acheteur: l.vers, volume: l.volume, prime: usd(l.volume), statut: l.statut, niveau: v.niveau, raisons: v.raisons } : null;
+    }).filter(Boolean).slice(0, 500);
+    const n = (x) => lignes.filter((l) => l.niveau === x && l.statut === 'A confirmer').length;
+    messageRobot = 'Tour : ' + lignes.length + ' ligne(s), ' + (n('ok') + n('arrondi')) + ' à valider, ' + n('examiner') + ' à examiner, ' + n('erreur') + ' erreur(s)';
+    await appeler('scan', { lignes, version: VERSION, essai: essaiActif(), message: messageRobot }, API2);
+    return lignes.length;
+  }
+
+  // Relance la recherche de la page (comme si Nabi cliquait « Rechercher ») et attend que le tableau soit rechargé
+  async function rafraichirListe() {
+    const b = document.querySelector('input[id$="wtbtnSearch"]'); if (!b) return false;
+    const avant = tableau(); b.click();
+    for (let i = 0; i < 30; i++) { await attendre(400); const t = tableau(); if (t && t !== avant && t.rows.length > 1) { await attendre(600); return true; } }
+    return false;
+  }
+  function hrefConfirmer(l) {
+    const b = [...l.tr.cells[0].querySelectorAll('input')].find((i) => (i.value || '').trim() === 'Confirm');
+    const m = b && /href='([^']+)'/.exec(b.getAttribute('onclick') || ''); return m && /ConfirmTrade\.aspx/i.test(m[1]) ? new URL(m[1], location.href).href : '';
+  }
+  async function resultat(id, etat, message) { try { await appeler('resultat', { id, etat, message }, API2); } catch (e) { /* ORIGEN sera remis à jour au prochain tour */ } }
+
+  // Ouvre la page « Confirmer la transaction » dans un onglet en arrière-plan : cet onglet (même script) la vérifie puis clique « Confirmer ».
+  // Ici on attend son compte rendu, puis on relit le statut de la transaction sur RACP.
+  function confirmerLigne(l, href, essai) {
+    return new Promise((resolve) => {
+      const job = { id: l.id, conn: l.refVendeur, volume: Math.round(l.volume), prime: usd(l.volume), essai, etat: 'a_faire', t0: Date.now(), msg: '' };
+      GM_setValue('job', JSON.stringify(job));
+      let tab = null; try { tab = GM_openInTab(href, { active: false, insert: true, setParent: true }); } catch (e) { /* ignoré */ }
+      const fermer = () => { try { if (tab && tab.close) tab.close(); } catch (e) { /* ignoré */ } };
+      const debut = Date.now();
+      const iv = setInterval(async () => {
+        let j = {}; try { j = JSON.parse(GM_getValue('job', '{}')); } catch (e) { /* ignoré */ }
+        const fini = ['refus', 'essai_ok', 'clique'].indexOf(j.etat) >= 0;
+        if (!fini && Date.now() - debut < 60000) return;
+        clearInterval(iv);
+        if (!fini) { fermer(); GM_setValue('job', '{}'); resolve({ etat: 'echec', message: 'La page de confirmation ne s’est pas ouverte ou n’a pas répondu en 60 s. Rien n’a été cliqué.' }); return; }
+        if (j.etat === 'refus') { fermer(); GM_setValue('job', '{}'); resolve({ etat: 'echec', message: j.msg || 'Page de confirmation refusée.' }); return; }
+        if (j.etat === 'essai_ok') { fermer(); GM_setValue('job', '{}'); resolve({ etat: 'essai', message: j.msg }); return; }
+        let ok = false, st = '';
+        for (let i = 0; i < 14 && !ok; i++) { await attendre(3000); try { st = (await chargerDetail(l.href)).statut || ''; const nn = N(st); ok = /CONFIRM/.test(nn) && !/^A /.test(nn); } catch (e) { /* on réessaie */ } }
+        fermer(); GM_setValue('job', '{}');
+        resolve(ok ? { etat: 'fait', message: 'Confirmée sur RACP (statut lu : ' + st + ')' } : { etat: 'echec', stop: true, message: 'Clic « Confirmer » effectué mais le statut RACP n’a pas changé (statut lu : ' + (st || '?') + ') — à vérifier sur RACP.' });
+      }, 500);
+    });
+  }
+
+  // Exécute les validations demandées dans ORIGEN : ré-contrôle chaque ligne (verdict du tour qui vient d’avoir lieu), puis confirme
+  async function executer() {
+    if (!dernierControle) return;
+    let r; try { r = await appeler('ordres', {}, API2); } catch (e) { return; }
+    const ordres = (r.ordres || []).slice(0, 25); if (!ordres.length) return;
+    const essai = essaiActif(); let faits = 0, attente = 0;
+    for (const o of ordres) {
+      const l = dernierControle.lignes.find((x) => x.id === String(o.transaction_id));
+      if (!l) { attente++; continue; }   // ligne pas affichée dans la liste actuelle : l’ordre reste en attente
+      const v = dernierControle.ev.verdicts[l.id];
+      if (l.refVendeur !== o.connaissement || Math.round(l.volume) !== Math.round(Number(o.volume_kg))) {
+        await resultat(l.id, 'echec', 'La ligne ne correspond plus à l’ordre (connaissement ou volume modifié sur RACP) — rien cliqué'); continue;
+      }
+      if (l.statut !== 'A confirmer' || !v || ['ok', 'arrondi'].indexOf(v.niveau) < 0) {
+        await resultat(l.id, 'echec', 'Refusée au dernier contrôle : ' + (v ? LIB[v.niveau] + ' — ' + v.raisons.join(' ; ') : 'ligne modifiée') + ' (rien cliqué)'); continue;
+      }
+      const href = hrefConfirmer(l);
+      if (!href) { await resultat(l.id, 'echec', 'Bouton « Confirm » introuvable sur la ligne (rien cliqué)'); continue; }
+      dire('<b>' + (essai ? '🧪 Essai à blanc' : 'Validation') + ' : ' + esc(l.refVendeur) + '…</b>');
+      await resultat(l.id, 'en_cours', essai ? 'Essai à blanc en cours…' : 'Validation en cours…');
+      const res = await confirmerLigne(l, href, essai);
+      await resultat(l.id, res.etat, res.message); faits++;
+      if (res.stop) break;   // un doute : on arrête tout, rien d’autre n’est cliqué
+      await attendre(1500);
+    }
+    messageRobot = (essai ? 'Essai à blanc : ' : 'Validations : ') + faits + ' ordre(s) traité(s)' + (attente ? ', ' + attente + ' en attente (ligne non affichée)' : '');
+    if (faits) { await rafraichirListe(); await controler(); }
+  }
+
+  async function tour(premier) {
+    if (occupe) return; dernierTour = Date.now();
+    try {
+      if (!premier) await rafraichirListe();
+      await controler();
+      await executer();
+    } catch (e) { dire('<b style="color:#b3261e">Tour interrompu : ' + esc(e.message) + '</b>'); }
+    majEtat();
+  }
+  function majEtat() {
+    const e = document.getElementById('or-etat'); if (!e) return;
+    const on = GM_getValue('tours', 'oui') === 'oui', m = parseInt(GM_getValue('intervalle', 10), 10) || 10;
+    const reste = Math.max(0, Math.round((dernierTour + m * 60000 - Date.now()) / 60000));
+    e.textContent = (on ? 'Prochain tour dans ~' + reste + ' min. ' : 'Tours automatiques arrêtés. ') + (essaiActif() ? 'Mode essai : aucun clic « Confirmer ».' : 'MODE RÉEL : les validations demandées sont cliquées.') + (messageRobot ? ' · ' + messageRobot : '');
+  }
+  setInterval(() => {
+    try {
+      const p = document.getElementById('origen-racp'); if (!p || occupe || !GM_getValue('token', '')) return;
+      majEtat();
+      if (GM_getValue('tours', 'oui') !== 'oui') return;
+      const m = parseInt(GM_getValue('intervalle', 10), 10) || 10;
+      if (Date.now() - dernierTour < m * 60000) return;
+      if (Date.now() - derniereAct < 30000) return;     // tu es en train d’utiliser la page : on ne la rafraîchit pas sous tes doigts
+      if (document.activeElement && /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName) && document.activeElement.closest('#origen-racp') === null && Date.now() - derniereAct < 120000) return;
+      tour(dernierTour === 0);
+    } catch (e) { /* ignoré */ }
+  }, 5000);
+
+  // ---------- ONGLET « CONFIRMER LA TRANSACTION » (ouvert par Elijah, jamais par hasard) ----------
+  function banniere(t, couleur) {
+    const b = document.createElement('div'); b.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:99999;padding:8px 12px;color:#fff;font:13px Arial;background:' + (couleur || '#0E3B36'); b.textContent = 'Elijah : ' + t; document.body.appendChild(b);
+  }
+  function pageConfirmation() {
+    if (!/\/ConfirmTrade\.aspx/i.test(location.pathname)) return false;
+    let job = {}; try { job = JSON.parse(GM_getValue('job', '{}')); } catch (e) { /* ignoré */ }
+    if (job.etat !== 'a_faire' || !job.t0 || Date.now() - job.t0 > 120000) { banniere('aucun ordre en cours pour cette page — Elijah ne fait rien ici.', '#555'); return true; }
+    const sauver = (etat, msg) => { job.etat = etat; job.msg = msg; GM_setValue('job', JSON.stringify(job)); };
+    const vals = [...document.querySelectorAll('input,textarea')].filter((e) => ['hidden', 'submit', 'button', 'checkbox', 'radio'].indexOf(e.type) < 0).map((e) => String(e.value || '').trim());
+    const v = verifierConfirmation(vals, job, document.title);
+    if (!v.ok) { sauver('refus', 'La page de confirmation ne correspond pas à la ligne attendue : ' + v.raisons.join(' ; ') + ' (rien cliqué)'); banniere('page différente de la ligne ordonnée, rien cliqué.', '#B3261E'); return true; }
+    if (job.essai) { sauver('essai_ok', 'Essai à blanc : la page de confirmation correspond (connaissement ' + job.conn + ', ' + job.volume + ' kg, prime ' + job.prime + ' USD, acheteur ECORIGINE). « Confirmer » n’a pas été cliqué.'); banniere('essai à blanc réussi, « Confirmer » non cliqué.'); return true; }
+    const btn = [...document.querySelectorAll('input[type=submit]')].find((b) => (b.value || '').trim() === 'Confirmer');
+    if (!btn) { sauver('refus', 'Bouton « Confirmer » introuvable sur la page (rien cliqué)'); banniere('bouton « Confirmer » introuvable.', '#B3261E'); return true; }
+    sauver('clique', ''); banniere('confirmation de ' + job.conn + ' en cours…');
+    const w = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window; const ancien = w.confirm;
+    w.confirm = () => true;      // la boîte « Êtes-vous sûr ? » de RACP : la demande a déjà été confirmée par Nabi dans ORIGEN
+    btn.click();
+    setTimeout(() => { try { w.confirm = ancien; } catch (e) { /* ignoré */ } }, 5000);
+    return true;
+  }
+  if (pageConfirmation()) return;
 
   // le panneau s'affiche dès que la liste des transactions est présente (la page est reconstruite par OutSystems)
   let vu = false;

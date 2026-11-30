@@ -7676,7 +7676,7 @@ function ocInstallerSwipeValidation(){
 ocInstallerSwipeValidation();
 // ---- Barre laterale v2 ----
 const SIDEBAR_GROUPES = [
-  { titre:'Pilotage',       items:[ ['dashboard','ICON_DASHBOARD','Tableau de bord'], ['tracage','ICON_TRACAGE','Traçage & dossier RDUE'], ['saisieobc','ICON_OBC','Saisie OBC'], ['courriels','ICON_COURRIELS','Journal de bord'] ] },
+  { titre:'Pilotage',       items:[ ['dashboard','ICON_DASHBOARD','Tableau de bord'], ['tracage','ICON_TRACAGE','Traçage & dossier RDUE'], ['saisieobc','ICON_OBC','Déclaration'], ['courriels','ICON_COURRIELS','Journal de bord'] ] },
   { titre:'Opérations',     items:[ ['cooperatives','ICON_COOPS','Fournisseurs'], ['demandes','ICON_DEMANDES','Demandes coopératives'], ['shipping','ICON_LOTS','Shipping'], ['prefinancements','ICON_PREFI','Finance'] ] },
   { titre:'Conformité',     items:[ ['conformite','ICON_CONFORMITE','Conformité & documents'], ['basedonnees','ICON_BASEDONNEES','Base de données coop.'], ['cartes','ICON_CARTE','Cartes & déforestation'] ] },
   { titre:'Administration', items:[ ['acces','ICON_ACCES','Accès coopératives'], ['stockage','ICON_STOCKAGE','Stockage'], ['sauvegardes','ICON_SAUVEGARDES','Sauvegardes'] ] },
@@ -36323,13 +36323,109 @@ function celluleMontantCacaoHtml(a){
 }
 function setSaisieObcFiltre(k){ state.saisieObcFiltre = k; render(); }
 // Section « Saisie OBC » : deux vues — les connaissements à saisir dans OBC, et l'état des liasses documentaires rangées dans OneDrive.
+// ===== Déclaration de certification (Rainforest Alliance) : les déclarations lues par Elijah sur RACP, et la validation demandée par Nabi =====
+// Elijah (robot Tampermonkey, ouvert sur MultiTrace) fait des tours : il lit les transactions « A confirmer », les contrôle selon le guide de déclaration et envoie son verdict ici (table racp_scan).
+// Rien n'est validé sans la demande explicite de Nabi : il coche les lignes conformes (✅), clique « Demander la validation », puis Elijah ré-contrôle chaque ligne et clique « Confirmer » sur RACP.
+async function declCharger(silencieux){
+  try{
+    const [a,b] = await Promise.all([ supabaseClient.from('racp_scan').select('*').order('scan_le',{ascending:false}).limit(1500), supabaseClient.from('racp_robot').select('*').eq('id',1).maybeSingle() ]);
+    if (a.error) throw a.error;
+    state.declLignes = a.data||[]; state.declRobot = (b && b.data) || null; state.declErreur = null;
+  }catch(e){ console.warn('racp_scan', e); state.declErreur = (e && e.message) || String(e); state.declLignes = state.declLignes || []; }
+  state.declCharge = true; state.declChargeLe = Date.now();
+  if (!silencieux || state.tab==='saisieobc') render();
+}
+function declMinutes(iso){ if (!iso) return null; const t = Date.parse(iso); return isNaN(t) ? null : Math.max(0, Math.round((Date.now()-t)/60000)); }
+function declDepuis(iso){ const m = declMinutes(iso); if (m==null) return 'jamais'; if (m<1) return 'à l\'instant'; if (m<60) return 'il y a '+m+' min'; if (m<1440) return 'il y a '+Math.round(m/60)+' h'; return 'il y a '+Math.round(m/1440)+' j'; }
+function declUsd(n){ return (Number(n)||0).toLocaleString('fr-FR',{minimumFractionDigits:2,maximumFractionDigits:2}); }
+function declLignesVue(vue){
+  const L = state.declLignes||[], q = String(state.declRecherche||'').trim().toLowerCase();
+  const enAttente = l=>l.statut_racp==='A confirmer';
+  const demande = l=>l.ordre_statut==='demande' || l.ordre_statut==='en_cours';
+  let r;
+  if (vue==='valider') r = L.filter(l=>enAttente(l) && (l.niveau==='ok'||l.niveau==='arrondi') && !demande(l));
+  else if (vue==='bloques') r = L.filter(l=>enAttente(l) && (l.niveau==='examiner'||l.niveau==='erreur'));
+  else if (vue==='ordres') r = L.filter(l=>l.ordre_statut && (demande(l) || l.ordre_statut==='essai_ok' || l.ordre_statut==='echec' || l.ordre_statut==='fait'));
+  else r = L.slice();
+  if (q) r = r.filter(l=>[l.connaissement,l.cooperative,l.transaction_id,l.acheteur].join(' ').toLowerCase().indexOf(q)>=0);
+  return r;
+}
+function declCocher(id){ state.declCoches = state.declCoches||{}; if (state.declCoches[id]) delete state.declCoches[id]; else state.declCoches[id] = true; render(); }
+function declToutCocher(oui){ state.declCoches = {}; if (oui) declLignesVue('valider').forEach(l=>{ state.declCoches[l.transaction_id] = true; }); render(); }
+function declRecherche(v){ state.declRecherche = v; render(); setTimeout(()=>{ const i = document.getElementById('declQ'); if (i){ i.focus(); i.setSelectionRange(i.value.length,i.value.length); } },0); }
+async function declDemander(){
+  const ids = Object.keys(state.declCoches||{}); const L = (state.declLignes||[]).filter(l=>ids.indexOf(l.transaction_id)>=0 && l.statut_racp==='A confirmer' && (l.niveau==='ok'||l.niveau==='arrondi'));
+  if (!L.length){ showToast('Coche d\'abord des lignes conformes (✅).'); return; }
+  const kg = L.reduce((s,l)=>s+(Number(l.volume_kg)||0),0), usd = L.reduce((s,l)=>s+(Number(l.prime_usd)||0),0);
+  const ess = !state.declRobot || state.declRobot.essai!==false;
+  if (!confirm('Demander à Elijah de VALIDER sur RACP ces '+L.length+' déclaration'+(L.length>1?'s':'')+' ?\n\n'+fmtNum(kg)+' kg · prime '+declUsd(usd)+' USD\n\nUne validation sur RACP est définitive. Elijah ré-contrôle chaque ligne juste avant de cliquer, et ne valide que celles qui sont encore conformes.'+(ess ? '\n\nElijah est actuellement en ESSAI À BLANC : il vérifiera chaque ligne mais ne cliquera pas « Confirmer ».' : ''))) return;
+  try{
+    const r = await supabaseClient.from('racp_scan').update({ ordre_statut:'demande', ordre_le:new Date().toISOString(), ordre_par:(state.user && state.user.email)||'', ordre_message:'En attente d\'Elijah', ordre_fin_le:null }).in('transaction_id', L.map(l=>l.transaction_id)).eq('statut_racp','A confirmer').in('niveau',['ok','arrondi']);
+    if (r.error) throw r.error;
+    state.declCoches = {}; state.declVue = 'ordres'; showToast(L.length+' validation'+(L.length>1?'s':'')+' demandée'+(L.length>1?'s':'')+' : Elijah les exécute à son prochain passage.'); await declCharger();
+  }catch(e){ showToast('Demande impossible : '+((e&&e.message)||e)); }
+}
+async function declAnnulerOrdre(id){
+  try{ const r = await supabaseClient.from('racp_scan').update({ ordre_statut:null, ordre_message:null, ordre_le:null }).eq('transaction_id',id).eq('ordre_statut','demande'); if (r.error) throw r.error; await declCharger(); }catch(e){ showToast('Annulation impossible : '+((e&&e.message)||e)); }
+}
+function declTableau(lignes, vue){
+  if (!lignes.length) return '<div class="ls-vide">'+(vue==='valider' ? 'Aucune déclaration conforme en attente de validation.' : vue==='bloques' ? 'Aucune déclaration bloquée.' : vue==='ordres' ? 'Aucune validation demandée pour le moment.' : 'Rien à afficher.')+'</div>';
+  const cases = vue==='valider';
+  const NIV = { ok:['ok','✅ Valider'], arrondi:['ok','✅ Valider (arrondi 1 kg)'], examiner:['warn','⚠ À examiner'], erreur:['bad','❌ Erreur'] };
+  const ORD = { demande:'⏳ Demandée', en_cours:'⚙ En cours', fait:'✅ Confirmée sur RACP', essai_ok:'🧪 Essai réussi (non cliquée)', echec:'❌ Échec' };
+  let h = '<div class="ls-scroll"><table class="ls-tb"><thead><tr>'+(cases?'<th style="width:28px"><input type="checkbox" onclick="declToutCocher(this.checked)" '+(Object.keys(state.declCoches||{}).length && Object.keys(state.declCoches).length===lignes.length?'checked':'')+' title="Tout cocher / décocher"></th>':'')+'<th>Transaction</th><th>Connaissement</th><th>Coopérative</th><th style="text-align:right">Volume (kg)</th><th style="text-align:right">Prime (USD)</th><th>Verdict d\'Elijah</th><th>Lu</th>'+(vue==='ordres'?'<th>Suite</th>':'')+'</tr></thead><tbody>';
+  lignes.forEach(l=>{
+    const n = NIV[l.niveau]||['','—']; const rs = (l.raisons||[]).filter(x=>!/^Conforme/.test(x));
+    const raisons = (l.raisons||[]).length ? '<div class="hint" style="margin-top:2px;white-space:normal">'+(l.niveau==='ok'||l.niveau==='arrondi' ? esc((l.raisons||[])[0]||'') : rs.map(esc).join('<br>'))+'</div>' : '';
+    h += '<tr>'+(cases?'<td><input type="checkbox" '+((state.declCoches||{})[l.transaction_id]?'checked':'')+' onclick="declCocher(\''+l.transaction_id+'\')"></td>':'')
+      + '<td>'+esc(l.transaction_id)+'</td><td><b>'+esc(l.connaissement||'')+'</b></td><td>'+esc(l.cooperative||'')+'</td>'
+      + '<td style="text-align:right">'+fmtNum(l.volume_kg)+'</td><td style="text-align:right">'+declUsd(l.prime_usd)+'</td>'
+      + '<td style="white-space:normal;min-width:260px"><span class="ls-n '+n[0]+'"><b>'+n[1]+'</b></span>'+raisons+'</td>'
+      + '<td>'+declDepuis(l.scan_le)+'</td>'
+      + (vue==='ordres' ? '<td style="white-space:normal">'+(ORD[l.ordre_statut]||'')+(l.ordre_message?'<div class="hint">'+esc(l.ordre_message)+'</div>':'')+(l.ordre_statut==='demande'?'<div><button class="btn" onclick="declAnnulerOrdre(\''+l.transaction_id+'\')">Annuler</button></div>':'')+'</td>' : '')
+      + '</tr>';
+  });
+  return h + '</tbody></table></div>';
+}
+function declChargerSiBesoin(){ if (!state.declCharge && !state.declChargeEnCours){ state.declChargeEnCours = true; declCharger(true).then(()=>{ state.declChargeEnCours = false; }); } }
+function renderDeclarationTab(){
+  declChargerSiBesoin();
+  if (!state.declTimer){ state.declTimer = setInterval(()=>{ if (state.tab==='saisieobc' && state.obcVue==='declaration' && document.visibilityState==='visible' && !state.modal) declCharger(true); }, 60000); }
+  const vue = state.declVue || 'valider';
+  const L = state.declLignes||[], rb = state.declRobot;
+  const nV = declLignesVue('valider').length, nB = declLignesVue('bloques').length, nO = (state.declLignes||[]).filter(l=>l.ordre_statut==='demande'||l.ordre_statut==='en_cours').length;
+  const kgV = declLignesVue('valider').reduce((s,l)=>s+(Number(l.volume_kg)||0),0), usdV = declLignesVue('valider').reduce((s,l)=>s+(Number(l.prime_usd)||0),0);
+  const min = rb ? declMinutes(rb.vu_le) : null; const vivant = min!=null && min<=20;
+  const nCoche = Object.keys(state.declCoches||{}).length;
+  let h = '<div class="ls">';
+  h += '<div class="ls-head"><div><h3>Déclaration de certification <small style="font-weight:600;color:var(--ink-faint)">· Rainforest Alliance</small></h3><p>Elijah fait des tours sur MultiTrace (RACP), lit les déclarations des coopératives « A confirmer » et les compare au guide de déclaration et à ORIGEN. Ici tu vois celles qui peuvent être validées : tu coches, tu demandes la validation, et Elijah les confirme sur RACP après un dernier contrôle de chaque ligne.</p></div>'
+    + '<div class="ls-actions"><div class="ls-grp"><button class="btn" onclick="declCharger()">↻ Actualiser</button></div></div></div>';
+  h += '<div class="ls-vide '+(vivant?'':'warn')+'" style="margin-bottom:12px;text-align:left">'+(vivant ? '🟢 <b>Elijah est actif</b> — dernier passage '+declDepuis(rb.vu_le)+(rb.nb_lignes!=null?' · '+fmtNum(rb.nb_lignes)+' ligne(s) lue(s)':'')+(rb.version?' · v'+esc(rb.version):'') : '🔴 <b>Elijah n\'est pas ouvert.</b> '+(rb?'Dernier passage '+declDepuis(rb.vu_le)+'. ':'Il n\'est encore jamais passé. ')+'Ouvre MultiTrace › Transaction dans Chrome (avec le script Elijah installé) et laisse l\'onglet ouvert : il reprend ses tours tout seul.')
+    + (rb && rb.essai!==false ? '<br>🧪 <b>Essai à blanc</b> : Elijah vérifie chaque ligne demandée mais ne clique pas « Confirmer ». Il se désactive dans son panneau.' : (rb ? '<br>⚠ <b>Mode réel</b> : Elijah clique « Confirmer » sur RACP pour les lignes que tu demandes.' : ''))
+    + (rb && rb.message ? '<br><span class="hint">'+esc(rb.message)+'</span>' : '')+'</div>';
+  if (state.declErreur) h += '<div class="ls-vide bad" style="margin-bottom:12px">Lecture impossible : '+esc(state.declErreur)+'</div>';
+  const tuile = (cls,k,v,s,vv)=>'<div class="ls-k '+cls+' clic'+(vue===vv?' sel':'')+'" onclick="state.declVue=\''+vv+'\';render()" title="Clique pour afficher cette liste"><div class="k">'+k+'</div><div class="v">'+v+'</div><div class="s">'+s+'</div></div>';
+  h += '<div class="ls-kpis">'
+    + tuile(nV?'ok':'','Prêtes à valider',fmtNum(nV),nV?fmtNum(kgV)+' kg · '+declUsd(usdV)+' USD de prime':'rien en attente','valider')
+    + tuile(nB?'warn':'ok','Bloquées',fmtNum(nB),nB?'à examiner ou à corriger':'aucune','bloques')
+    + tuile(nO?'warn':'','Validations demandées',fmtNum(nO),nO?'Elijah les exécute à son prochain passage':'aucune en attente','ordres')
+    + tuile('','Toutes les lignes lues',fmtNum(L.length),'depuis le début des tours','tout')
+    + '</div>';
+  h += '<div class="ls-filtres" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><input id="declQ" type="search" placeholder="Chercher un connaissement, une coopérative, une transaction…" value="'+esc(state.declRecherche||'')+'" oninput="declRecherche(this.value)" style="flex:1;min-width:240px;padding:8px 12px;border:1px solid var(--border);border-radius:8px;font:inherit">'
+    + (vue==='valider' ? '<button class="btn" onclick="declToutCocher(true)">Tout cocher</button><button class="btn" onclick="declToutCocher(false)">Tout décocher</button><button class="btn btn-primary" '+(nCoche?'':'disabled')+' onclick="declDemander()" title="Demande à Elijah de valider les lignes cochées sur RACP">Demander la validation'+(nCoche?' ('+nCoche+')':'')+'</button>' : '')
+    + '</div>';
+  h += declTableau(declLignesVue(vue), vue);
+  return h + '</div>';
+}
 function renderObcSection(){
-  const vue = state.obcVue==='liasses' ? 'liasses' : 'saisie';
+  const vue = state.obcVue==='liasses' ? 'liasses' : state.obcVue==='declaration' ? 'declaration' : 'saisie';
   if (!state.liasseCharge && !state.liasseChargementLance){ state.liasseChargementLance = true; chargerLiasses().then(()=>{ render(); liasseAutoSiActif(); }); }   // pour le repère rouge sur l'onglet Liasses ; lance aussi l'ajout automatique si activé
+  declChargerSiBesoin();
   const barre = '<div class="ob-tabs">'
-    + [['saisie','Connaissements à saisir'],['liasses','Liasses documentaires']].map(([k,l])=>{ const nA = k==='liasses' ? liasseAlertes() : 0; return '<button class="'+(vue===k?'on':'')+'" onclick="state.obcVue=\''+k+'\';render()">'+l+(nA?' <span class="ob-badge" title="Liasses manquantes + liasses sans bordereau + cachets RA à apposer ou niveau à renseigner">'+fmtNum(nA)+'</span>':'')+'</button>'; }).join('')
+    + [['saisie','Saisie OBC'],['liasses','Liasses documentaires'],['declaration','Déclaration de certification']].map(([k,l])=>{ const nA = k==='liasses' ? liasseAlertes() : k==='declaration' ? (state.declLignes||[]).filter(x=>x.statut_racp==='A confirmer' && (x.niveau==='ok'||x.niveau==='arrondi') && x.ordre_statut!=='demande' && x.ordre_statut!=='en_cours').length : 0; return '<button class="'+(vue===k?'on':'')+'" onclick="state.obcVue=\''+k+'\';render()">'+l+(nA?' <span class="ob-badge" title="'+(k==='declaration' ? 'Déclarations conformes, prêtes à valider sur RACP' : 'Liasses manquantes + liasses sans bordereau + cachets RA à apposer ou niveau à renseigner')+'">'+fmtNum(nA)+'</span>':'')+'</button>'; }).join('')
     + '</div>';
   if (vue==='liasses') return barre + renderLiassesTab();
+  if (vue==='declaration') return barre + renderDeclarationTab();
   return barre + renderSaisieObcTab();
 }
 function obcKpiHtml(nb, f){
