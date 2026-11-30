@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Elijah — contrôle des déclarations RACP (ORIGEN)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.4.3
+// @version      0.4.4
 // @description  Fait des tours réguliers sur MultiTrace (RACP), envoie ses verdicts à ORIGEN (onglet Déclaration) et confirme sur RACP uniquement les lignes que Nabi a demandées. Lit les transactions affichées dans MultiTrace (RACP), ouvre leur détail et les compare avec ORIGEN selon le guide de déclaration (poids net payé, prime, code RA, camion/remorque, dates, pièces jointes, doublons) et dit quelles lignes valider. Lecture seule : ne clique jamais sur Confirmer/Rejeter.
 // @author       ECORIGINE — ORIGEN
 // @match        https://portal.ra.org/*
@@ -18,7 +18,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.4.3';
+  const VERSION = '0.4.4';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/multitrace-controle';
   const API2 = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/racp-declarations';   // tours, ordres de validation
   const PRIME_USD_TONNE = 121.06, PRIME_FCFA_KG = 70;  // prime = 121,06 USD/tonne (= 70 F/kg au cours du 01/10/2026) — vérifié sur RACP : 42 073 kg → 5 093,36 USD
@@ -61,7 +61,11 @@
 
       const g = groupes[l.refVendeur]; const ori = parConn[l.refVendeur] || [];
       const erreurs = [], examiner = [];
-      if (!ori.length) { v.niveau = 'erreur'; v.raisons.push('Connaissement inconnu d’ORIGEN (ou sans poids net payé)'); return; }
+      if (!ori.length) {
+        const an = /^SC\d+-(\d{4})-/i.exec(l.refVendeur || '');
+        if (an && Number(an[1]) < 2026) { v.niveau = 'hors'; v.raisons.push('Campagne précédente (' + an[1] + ') : ORIGEN ne suit que la campagne 2026-2027, hors contrôle'); return; }
+        v.niveau = 'erreur'; v.raisons.push('Connaissement inconnu d’ORIGEN (ou sans poids net payé)'); return;
+      }
       const o = ori[0];
       if (ori.length > 1) examiner.push('ORIGEN a ' + ori.length + ' camions avec ce n° de connaissement');
       // 1. volume : net du connaissement dans RACP (ventes actives − annulations passées) contre poids net payé d'ORIGEN
@@ -132,7 +136,14 @@
     ctrl(d.acheteurContrat === conn, 'N° de contrat acheteur = connaissement', 'N° de contrat acheteur « ' + d.acheteurContrat + ' » ≠ connaissement ' + conn);
     // Transport
     ctrl(/^CAMION$/i.test(d.transport), 'Transport : CAMION', 'Type de transport « ' + d.transport + ' » au lieu de CAMION');
-    if (o.immat_vehicule || o.immat_remorque) { const att = sansEsp(o.immat_vehicule) + '/' + sansEsp(o.immat_remorque); ctrl(sansEsp(d.gscn) === att, 'GSCN = n° camion / n° remorque (' + d.gscn + ')', 'GSCN « ' + d.gscn + ' » ≠ camion/remorque d’ORIGEN « ' + o.immat_vehicule + ' / ' + o.immat_remorque + ' »'); }
+    if (o.immat_vehicule || o.immat_remorque) {
+      // Espaces, tirets et points ne comptent pas : « AB-056 KK 01 / 5630 CH 01 » = « AB056KK01/5630CH01 »
+      const al = (x) => String(x || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+      const veh = al(o.immat_vehicule), rem = al(o.immat_remorque), att = veh + '/' + rem, lu = String(d.gscn || '').toUpperCase().replace(/[^A-Z0-9/]/g, '');
+      if (lu === att) OK.push('GSCN = n° camion / n° remorque (' + d.gscn + ')');
+      else if (lu === veh && (!rem || rem === veh)) X.push('GSCN « ' + d.gscn + ' » : seul le camion est indiqué alors qu’ORIGEN a ' + (rem ? 'la même plaque en remorque' : 'aucune remorque') + ' — à confirmer (attendu : ' + (rem ? veh + '/' + rem : veh) + ')');
+      else E.push('GSCN « ' + d.gscn + ' » ≠ camion/remorque d’ORIGEN « ' + o.immat_vehicule + ' / ' + o.immat_remorque + ' » (attendu : ' + att + ')');
+    }
     else X.push('Camion/remorque absents d’ORIGEN : GSCN non vérifiable');
     ctrl(d.connaissementC === conn, 'Connaissement (C) = ' + conn, 'Connaissement (C) « ' + d.connaissementC + ' » ≠ ' + conn);
     ctrl(d.dateEnvoi === o.date, 'Date d’envoi = date du connaissement (' + d.dateEnvoi + ')', 'Date d’envoi ' + d.dateEnvoi + ' ≠ date du connaissement ORIGEN ' + o.date);
