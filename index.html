@@ -35091,43 +35091,133 @@ function bdListeHtml(){
   if (pl.trait) liste = liste.filter(a=>bdTraitant(a)===pl.trait);
   bdAffiches = []; bdNomsAffiches = [];
   if (!liste.length) return '<div class="hint" style="padding:14px;text-align:center">'+(q ? 'Aucun déchargement pour « '+esc(pl.q)+' ».' : 'Aucun déchargement pesé.')+'</div>';
-  // Par traitant d'abord (les coopératives ECORIGINE restent en liste simple, sans case de traitant), puis par coopérative.
-  const parTr = new Map();
-  liste.forEach(a=>{ const t = bdTraitant(a); if (!parTr.has(t)) parTr.set(t, []); parTr.get(t).push(a); });
-  const estEco = t=>/ecorigine/i.test(t);
+  const groupes = new Map();
+  liste.forEach(a=>{ const k = bdCoopNom(a); if (!groupes.has(k)) groupes.set(k, []); groupes.get(k).push(a); });
+  const noms = Array.from(groupes.keys()).sort((x,y)=>x.localeCompare(y,'fr'));
+  const lim = pl.trait ? 5000 : (q ? 400 : 60); let n = 0, coupe = false, h = '';
+  for (const nom of noms){
+    const ls = groupes.get(nom).sort((x,y)=>String(y.date||'').localeCompare(String(x.date||'')) || String(y.connaissement).localeCompare(String(x.connaissement),'fr',{numeric:true}));
+    const ni = bdNomsAffiches.length; bdNomsAffiches.push([]);
+    const rows = [];
+    for (const a of ls){
+      if (n>=lim){ coupe = true; break; } n++;
+      bdAffiches.push(a.id); bdNomsAffiches[ni].push(a.id);
+      const on = sel.has(a.id);
+      rows.push('<div class="bd-cn" onclick="bdBascule(\''+a.id+'\')" style="display:flex;gap:10px;align-items:center;padding:7px 10px;cursor:pointer;border-bottom:1px solid #eee;font-size:13px;'+(on?'background:#fff3d6;':'')+'">'
+        + '<input type="checkbox" '+(on?'checked':'')+' style="pointer-events:none;width:16px;height:16px">'
+        + '<b style="min-width:120px">'+esc(a.connaissement)+'</b><span style="min-width:84px">'+esc(dateFr(a.date))+'</span><span style="flex:1;text-align:right">'+fmtNum(Math.round(Number(a.poids_net_produit)))+' kg</span></div>');
+    }
+    const tousCoches = bdNomsAffiches[ni].length>0 && bdNomsAffiches[ni].every(id=>sel.has(id));
+    h += (ni>0?'<div style="height:8px;background:#fff"></div>':'')+'<div class="bd-coop"><span>'+esc(nom)+'</span><span style="display:flex;gap:10px;align-items:center"><small>'+ls.length+' déchargement'+(ls.length>1?'s':'')+'</small>'
+      + '<button type="button" onclick="bdBasculeCoop('+ni+')" style="font:inherit;font-size:12px;padding:3px 9px;border:0;border-radius:6px;background:#d9a441;color:#1f1f1f;font-weight:700;cursor:pointer">'+(tousCoches?'Décocher la coopérative':'Cocher la coopérative')+'</button></span></div>'
+      + rows.join('');
+    if (coupe) break;
+  }
+  if (coupe) h += '<div class="hint" style="padding:10px;text-align:center">Liste limitée : tape le nom de la coopérative pour afficher le reste.</div>';
+  return h;
+}
+function bdMajListe(){
+  const el = document.getElementById('bd-liste'); if (el){ const t = el.scrollTop; el.innerHTML = bdListeHtml(); el.scrollTop = t; }
+  const pl = state.modal && state.modal.payload, btn = document.getElementById('bd-ok'), n = pl ? bdSelListe().length : 0;
+  if (btn && pl){ btn.disabled = !n; btn.textContent = n>1 ? '⬇ Télécharger les '+n+' bordereaux (un seul PDF)' : '⬇ Valider et télécharger'; }
+  const c = document.getElementById('bd-compte'); if (c) c.textContent = n ? n+' bordereau'+(n>1?'x':'')+' sélectionné'+(n>1?'s':'') : 'Aucun bordereau sélectionné';
+}
+function bdRecherche(v){ const pl = state.modal && state.modal.payload; if (!pl) return; pl.q = v; bdMajListe(); }
+function bdBascule(id){ const l = bdSelListe(), i = l.indexOf(id); if (i>=0) l.splice(i,1); else l.push(id); bdMajListe(); }
+function bdBasculeCoop(ni){
+  const ids = bdNomsAffiches[ni] || [], l = bdSelListe();
+  if (ids.every(id=>l.indexOf(id)>=0)) ids.forEach(id=>{ const i = l.indexOf(id); if (i>=0) l.splice(i,1); });
+  else ids.forEach(id=>{ if (l.indexOf(id)<0) l.push(id); });
+  bdMajListe();
+}
+function bdToutCocher(){ const l = bdSelListe(); bdAffiches.forEach(id=>{ if (l.indexOf(id)<0) l.push(id); }); bdMajListe(); }
+function bdToutDecocher(){ const pl = state.modal && state.modal.payload; if (!pl) return; pl.sel = []; bdMajListe(); }
+function renderBordereauParticulierModal(m){
+  const n = bdSelListe().length;
+  const comptes = new Map(); bdLivraisons().forEach(a=>{ const k = bdTraitant(a); comptes.set(k, (comptes.get(k)||0)+1); });
+  const optsTrait = '<option value="">Tous les traitants / usines</option>'+Array.from(comptes.keys()).sort((x,y)=>x.localeCompare(y,'fr')).map(k=>'<option value="'+esc(k)+'"'+(m.payload.trait===k?' selected':'')+'>'+esc(k)+' ('+comptes.get(k)+')</option>').join('');
+  return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal"><h3>🖨 Imprimer un bordereau</h3><div id="modal-fields">'
+    + '<input id="bd-q" class="bd-q" type="search" placeholder="Rechercher une coopérative ou un n° de connaissement…" value="'+esc(m.payload.q)+'" oninput="bdRecherche(this.value)" autocomplete="off">'
+    + '<label class="field" style="margin:8px 0 0">Par traitant / usine<select id="bd-trait" onchange="bdFiltrerTraitant(this.value)">'+optsTrait+'</select></label>'
+    + '<label style="display:flex;gap:8px;align-items:center;margin:8px 0 0;font-size:13px;cursor:pointer"><input type="checkbox" '+(m.payload.sep===false?'':'checked')+' onchange="state.modal.payload.sep=this.checked"> <b>Intercaler une page avec le nom de la coopérative</b> avant ses bordereaux (rangés par coopérative, dans l\'ordre des numéros)</label>'
+    + '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0"><span id="bd-compte" style="font-weight:700;flex:1;min-width:150px">'+(n ? n+' bordereau'+(n>1?'x':'')+' sélectionné'+(n>1?'s':'') : 'Aucun bordereau sélectionné')+'</span>'
+    + '<button type="button" class="btn btn-compact" onclick="bdToutCocher()">Tout cocher (liste affichée)</button><button type="button" class="btn btn-compact" onclick="bdToutDecocher()">Tout décocher</button></div>'
+    + '<div id="bd-liste" style="max-height:48vh;overflow:auto;border:1px solid #d7ded9;border-radius:8px">'+bdListeHtml()+'</div>'
+    + '<div class="hint" style="margin-top:8px">Coche un ou plusieurs déchargements (même de coopératives différentes) : ils sont réunis dans un seul PDF, un bordereau par page. <b>Par coopérative</b> : bouton « Cocher la coopérative » sur sa ligne. <b>Par traitant</b> : choisis-le dans la liste puis « Tout cocher (liste affichée) ». Ce téléchargement ne change rien au statut « téléchargé en groupe ».</div>'
+    + '</div><div class="actions"><button class="btn" onclick="closeModal()">Annuler</button><button id="bd-ok" class="btn btn-primary" onclick="bdTelecharger()" '+(n?'':'disabled')+'>'+(n>1 ? '⬇ Télécharger les '+n+' bordereaux (un seul PDF)' : '⬇ Valider et télécharger')+'</button></div></div></div>';
+}
+// Le bordereau (mise en page OBC, positions en points) est dessiné hors écran, photographié, puis mis dans un PDF Lettre (une page par bordereau).
+async function bdPdfBlob(liste, progression){
+  const bs = Array.isArray(liste) ? liste : [liste];
+  if (!window.html2canvas) await chargerScriptExterne(CDN_PDF.canvas);
+  if (!(window.jspdf && window.jspdf.jsPDF)) await chargerScriptExterne(CDN_PDF.jspdf);
+  const cadre = document.createElement('iframe');
+  cadre.setAttribute('aria-hidden','true'); cadre.style.cssText = 'position:fixed;left:-10000px;top:0;width:816px;height:1056px;border:0;visibility:hidden;';
+  document.body.appendChild(cadre);
+  try{
+    const d = cadre.contentDocument;
+    d.open(); d.write(bordereauReceptionHTML(bs).replace('</head>','<style>.bar,.note{display:none!important}body.avecbar{padding-top:0!important;background:#fff!important}.page{margin:0!important}</style></head>')); d.close();
+    if (d.fonts && d.fonts.ready) { try{ await d.fonts.ready; }catch(e){} }
+    await new Promise(r=>setTimeout(r,150));
+    const pages = Array.from(d.querySelectorAll('.page')), multi = pages.length>1;
+    const pdf = new window.jspdf.jsPDF({ unit:'mm', format:'letter', orientation:'portrait', compress:true });
+    for (let i=0; i<pages.length; i++){
+      if (progression) progression(i+1, pages.length);
+      const canvas = await window.html2canvas(pages[i], { scale: multi ? 2 : 2.5, backgroundColor:'#ffffff', useCORS:true, logging:false });
+      if (i>0) pdf.addPage('letter','portrait');
+      pdf.addImage(canvas.toDataURL('image/jpeg', multi ? 0.9 : 0.95), 'JPEG', 0, 0, 215.9, 279.4, undefined, 'FAST');
+      await new Promise(r=>setTimeout(r,0));
+    }
+    return pdf.output('blob');
+  } finally { cadre.remove(); }
+}
+// ====================== CORRIGER LE BIC (restitution de la retenue à une coopérative) ======================
+// La retenue BIC est faite à chaque livraison. Quand la coopérative présente son document d'exonération, on lui restitue la retenue :
+// ORIGEN marque le camion « BIC restitué » (retenue = 0 dans tous les calculs), le montant à payer augmente du BIC, Noah supprime dans OBC
+// le seul bordereau et le refait avec BIC à 0 (reprise à l'étape Bordereau), puis on télécharge le nouveau bordereau à coller sur la liasse.
+function bicAchats(){ return (state.achats||[]).filter(a=>!a.producteur_id && a.connaissement && !a.refoulee && Number(a.poids_net_produit)>0 && (a.obc_saisi_le || a.bic_restitue)); }
+function bicEstBobivo(a){ const s = sachSiteDe(a.usine_dechargement); return !!s && /bobby|sicocoa/i.test(String(s.traitant||'')+' '+String(s.nom||'')); }
+function bicRetenue(a){ const m = calcMontantPaiement(a); return m ? (m.bicRestitue ? (Number(a.bic_restitue_montant)||m.retenueBicInitiale||0) : (m.retenueBic||0)) : 0; }
+function bicEtat(a){
+  if (!a.bic_restitue) return { cle:'retenu', txt:'BIC retenu' };
+  const f = state.obcFile && state.obcFile[a.id];
+  if (f && f.statut==='saisi' && a.obc_saisi_le) return { cle:'fait', txt:'✓ Corrigé dans OBC' };
+  if (f && f.statut==='en_cours') return { cle:'cours', txt:'🤖 Noah corrige…' };
+  if (f && f.statut==='echec') return { cle:'echec', txt:'⚠ Échec : '+String(f.message||'').slice(0,60) };
+  return { cle:'attente', txt:'⏳ À lancer dans OBC (Noah)' };
+}
+function bicMention(a){
+  if (!a.bic_restitue) return '';
+  const e = bicEtat(a), ok = e.cle==='fait';
+  return '<div style="font-size:10px;font-weight:700;color:'+(ok?'#2e7d32':'#8a6d00')+'" title="Le BIC retenu ('+fmtNum(Number(a.bic_restitue_montant)||0)+' FCFA) a été restitué à la coopérative">💸 BIC restitué'+(ok?'':' — '+esc(e.txt))+'</div>';
+}
+function bicOuvrir(){ state.modal = { type:'bicCorrection', payload:{ q:'', sel:[], toutes:true } }; render(); if (!state.obcFileLance){ state.obcFileLance = true; } obcFileCharger().then(()=>{ if (state.modal && state.modal.type==='bicCorrection') bicMajListe(); }); }
+let bicAffiches = [];
+function bicListeHtml(){
+  const pl = state.modal && state.modal.payload; if (!pl) return '';
+  const q = bdNorm(pl.q).trim(), sel = new Set(pl.sel);
+  let liste = bicAchats();   // toutes les coopératives, tous traitants confondus
+  liste = liste.filter(a=>bicRetenue(a)>0 || a.bic_restitue);
+  if (q) liste = liste.filter(a=> bdNorm(bdCoopNom(a)).includes(q) || bdNorm(a.connaissement).includes(q));
+  bicAffiches = [];
+  if (!liste.length) return '<div class="hint" style="padding:14px;text-align:center">'+(q ? 'Aucun camion pour « '+esc(pl.q)+' ».' : 'Aucun camion saisi dans OBC avec une retenue BIC.')+'</div>';
+  const groupes = new Map();
+  liste.forEach(a=>{ const k = bdCoopNom(a); if (!groupes.has(k)) groupes.set(k, []); groupes.get(k).push(a); });
   let h = '', n = 0;
-  Array.from(parTr.keys()).sort((x,y)=> (estEco(x)?1:0)-(estEco(y)?1:0) || x.localeCompare(y,'fr')).forEach(tr=>{
-    const lt = parTr.get(tr), groupes = new Map();
-    lt.forEach(a=>{ const k = bdCoopNom(a); if (!groupes.has(k)) groupes.set(k, []); groupes.get(k).push(a); });
-    const coopsAvec = Array.from(groupes.values()).filter(ls=>coopABic(ls[0].cooperative_id)), nSans = groupes.size - coopsAvec.length;
-    const aCorr = coopsAvec.reduce((t,ls)=>t+ls.filter(a=>!a.bic_restitue).length,0);
-    const tJs = esc(tr).replace(/'/g,"\\'");
-    h += '<div style="position:sticky;top:0;z-index:2;display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:8px 10px;background:#e8f1ec;border-bottom:1px solid #c9d8cf"><b style="font-size:14px;flex:1;min-width:160px">'+esc(estEco(tr) ? 'Coopératives ECORIGINE' : tr)+'</b>'
-      + '<small>'+coopsAvec.length+' coopérative'+(coopsAvec.length>1?'s':'')+' avec BIC · '+aCorr+' camion'+(aCorr>1?'s':'')+' à corriger'+(nSans ? ' · '+nSans+' sans BIC (laissée'+(nSans>1?'s':'')+' de côté)' : '')+'</small>'
-      + (estEco(tr) ? '' : '<button type="button" class="btn btn-compact" '+(aCorr?'':'disabled ')+'onclick="bicCocherTraitant(\''+tJs+'\',true)">☑ Cocher tout '+esc(tr)+'</button><button type="button" class="btn btn-compact" onclick="bicCocherTraitant(\''+tJs+'\',false)">☐ Décocher</button>')+'</div>';
-    Array.from(groupes.keys()).sort((x,y)=>x.localeCompare(y,'fr')).forEach(nom=>{
-      const ls = groupes.get(nom).sort((x,y)=>String(y.date||'').localeCompare(String(x.date||'')) || String(y.connaissement).localeCompare(String(x.connaissement),'fr',{numeric:true}));
-      const aBic = coopABic(ls[0].cooperative_id), tot = ls.filter(a=>!a.bic_restitue).reduce((t,a)=>t+bicRetenue(a),0);
-      h += '<div class="bd-coop"><span>'+esc(nom)+(aBic?' <small title="Le document BIC figure dans les documents de la coopérative">· document BIC fourni</small>':' <small style="color:#8a6d00" title="Sans document BIC dans ORIGEN : la retenue reste appliquée, elle n\'est pas touchée par « Cocher tout »">· pas de document BIC</small>')+'</span><small>'+(tot?fmtNum(tot)+' FCFA de BIC retenu':'tout restitué')+'</small></div>';
-      ls.forEach(a=>{
-        if (n>=400) return; n++; bicAffiches.push(a.id);
-        const e = bicEtat(a), on = sel.has(a.id), couleur = e.cle==='fait' ? '#2e7d32' : e.cle==='echec' ? '#B3261E' : e.cle==='retenu' ? '#555' : '#8a6d00';
-        h += '<div onclick="bicBascule(\''+a.id+'\')" style="display:flex;gap:10px;align-items:center;padding:7px 10px;cursor:pointer;border-bottom:1px solid #eee;font-size:13px;'+(on?'background:#fff3d6;':'')+'">'
-          + '<input type="checkbox" '+(on?'checked':'')+' style="pointer-events:none;width:16px;height:16px"><b style="min-width:120px">'+esc(a.connaissement)+'</b><span style="min-width:84px">'+esc(dateFr(a.date))+'</span>'
-          + '<span style="min-width:80px;text-align:right">'+fmtNum(Math.round(Number(a.poids_net_produit)))+' kg</span><span style="min-width:90px;text-align:right">'+fmtNum(bicRetenue(a))+' F</span>'
-          + '<span style="flex:1;text-align:right;font-size:12px;font-weight:700;color:'+couleur+'">'+esc(e.txt)+'</span></div>';
-      });
+  Array.from(groupes.keys()).sort((x,y)=>x.localeCompare(y,'fr')).forEach(nom=>{
+    const ls = groupes.get(nom).sort((x,y)=>String(y.date||'').localeCompare(String(x.date||'')) || String(y.connaissement).localeCompare(String(x.connaissement),'fr',{numeric:true}));
+    const aBic = coopABic(ls[0].cooperative_id), tot = ls.filter(a=>!a.bic_restitue).reduce((t,a)=>t+bicRetenue(a),0);
+    h += '<div class="bd-coop"><span>'+esc(nom)+(aBic?' <small title="Le document BIC figure dans les documents de la coopérative">· document BIC fourni</small>':'')+'</span><small>'+(tot?fmtNum(tot)+' FCFA de BIC retenu':'tout restitué')+'</small></div>';
+    ls.forEach(a=>{
+      if (n>=300) return; n++; bicAffiches.push(a.id);
+      const e = bicEtat(a), on = sel.has(a.id), couleur = e.cle==='fait' ? '#2e7d32' : e.cle==='echec' ? '#B3261E' : e.cle==='retenu' ? '#555' : '#8a6d00';
+      h += '<div onclick="bicBascule(\''+a.id+'\')" style="display:flex;gap:10px;align-items:center;padding:7px 10px;cursor:pointer;border-bottom:1px solid #eee;font-size:13px;'+(on?'background:#fff3d6;':'')+'">'
+        + '<input type="checkbox" '+(on?'checked':'')+' style="pointer-events:none;width:16px;height:16px"><b style="min-width:120px">'+esc(a.connaissement)+'</b><span style="min-width:84px">'+esc(dateFr(a.date))+'</span>'
+        + '<span style="min-width:80px;text-align:right">'+fmtNum(Math.round(Number(a.poids_net_produit)))+' kg</span><span style="min-width:90px;text-align:right">'+fmtNum(bicRetenue(a))+' F</span>'
+        + '<span style="flex:1;text-align:right;font-size:12px;font-weight:700;color:'+couleur+'">'+esc(e.txt)+'</span></div>';
     });
   });
   return h;
-}
-// Camions à cocher en bloc : seulement ceux des coopératives qui ont un document BIC dans ORIGEN et dont le BIC n'est pas déjà restitué (les autres restent retenus, rien n'y est touché).
-function bicCandidats(){ return bicAchats().filter(a=>!a.bic_restitue && bicRetenue(a)>0 && coopABic(a.cooperative_id)); }
-function bicCocherTraitant(tr, oui){
-  const pl = state.modal && state.modal.payload; if (!pl) return;
-  const ids = bicAchats().filter(a=>bdTraitant(a)===tr && (oui ? (!a.bic_restitue && bicRetenue(a)>0 && coopABic(a.cooperative_id)) : true)).map(a=>a.id);
-  if (oui) ids.forEach(id=>{ if (pl.sel.indexOf(id)<0) pl.sel.push(id); }); else pl.sel = pl.sel.filter(id=>ids.indexOf(id)<0);
-  bicMajListe();
 }
 function bicSelParEtat(){ const pl = state.modal && state.modal.payload; const as = (pl ? pl.sel : []).map(id=>(state.achats||[]).find(x=>x.id===id)).filter(Boolean); return { aCorriger:as.filter(a=>!a.bic_restitue), aTelecharger:as.filter(a=>bicEtat(a).cle==='fait') }; }
 function bicMajListe(){
@@ -35141,7 +35231,7 @@ function bicMajListe(){
 }
 function bicRecherche(v){ const pl = state.modal && state.modal.payload; if (!pl) return; pl.q = v; bicMajListe(); }
 function bicBascule(id){ const pl = state.modal && state.modal.payload; if (!pl) return; const i = pl.sel.indexOf(id); if (i>=0) pl.sel.splice(i,1); else pl.sel.push(id); bicMajListe(); }
-function bicToutCocher(){ const pl = state.modal && state.modal.payload; if (!pl) return; bicCandidats().forEach(a=>{ if (pl.sel.indexOf(a.id)<0) pl.sel.push(a.id); }); bicMajListe(); }
+function bicToutCocher(){ const pl = state.modal && state.modal.payload; if (!pl) return; bicAffiches.forEach(id=>{ if (pl.sel.indexOf(id)<0) pl.sel.push(id); }); bicMajListe(); }
 function bicToutDecocher(){ const pl = state.modal && state.modal.payload; if (!pl) return; pl.sel = []; bicMajListe(); }
 function bicToutes(v){ const pl = state.modal && state.modal.payload; if (!pl) return; pl.toutes = !!v; bicMajListe(); }
 // ====================== CATALOGUE « 🔧 CORRECTION » : problèmes OBC connus et déjà résolus ======================
@@ -35214,10 +35304,10 @@ async function correctionValider(){
 function renderBicModal(m){
   const pl = m.payload;
   return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal"><h3>💸 Corriger le BIC</h3><div id="modal-fields">'
-    + '<div class="hint" style="margin-bottom:8px">La coopérative a présenté son document d\'exonération : on lui restitue le BIC retenu. Les camions sont classés par traitant : « Cocher tout » d\'un traitant ne coche que les coopératives qui ont un document BIC dans ORIGEN (les autres restent retenues, et ceux déjà restitués sont ignorés). Tu peux aussi cocher camion par camion. Puis « Restituer le BIC ». Le montant à payer augmente du BIC, puis Noah refait le bordereau dans OBC sans BIC (rien d\'autre n\'est touché). Quand c\'est fini, télécharge le nouveau bordereau pour la liasse.</div>'
+    + '<div class="hint" style="margin-bottom:8px">La coopérative a présenté son document d\'exonération : on lui restitue le BIC retenu. Coche les camions concernés puis « Restituer le BIC ». Le montant à payer augmente du BIC, puis Noah refait le bordereau dans OBC sans BIC (rien d\'autre n\'est touché). Quand c\'est fini, télécharge le nouveau bordereau pour la liasse.</div>'
     + '<input id="bic-q" class="bd-q" type="search" placeholder="Rechercher une coopérative ou un n° de connaissement…" value="'+esc(pl.q)+'" oninput="bicRecherche(this.value)" autocomplete="off">'
     + '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0"><span id="bic-compte" style="font-weight:700;flex:1;min-width:150px">Aucun camion sélectionné</span>'
-    + '<button type="button" class="btn btn-compact" onclick="bicToutCocher()" title="Coche les camions de toutes les coopératives qui ont un document BIC dans ORIGEN et dont le BIC n\'est pas déjà restitué">Tout cocher (coopératives avec BIC)</button><button type="button" class="btn btn-compact" onclick="bicToutDecocher()">Tout décocher</button></div>'
+    + '<button type="button" class="btn btn-compact" onclick="bicToutCocher()">Tout cocher</button><button type="button" class="btn btn-compact" onclick="bicToutDecocher()">Tout décocher</button></div>'
     + '<div id="bic-liste" style="max-height:46vh;overflow:auto;border:1px solid #d7ded9;border-radius:8px">'+bicListeHtml()+'</div>'
     + '<div class="hint" style="margin-top:8px">Seuls les camions déjà saisis dans OBC sont proposés. Après « Restituer le BIC », ouvre OBC dans Chrome et clique « Lancer la file » (Noah). Quand la ligne affiche « ✓ Corrigé dans OBC », coche-la et télécharge le nouveau bordereau.</div>'
     + '</div><div class="actions"><button class="btn" onclick="closeModal()">Fermer</button><button id="bic-dl" class="btn" onclick="bicTelecharger()" disabled>⬇ Nouveau bordereau</button><button id="bic-ok" class="btn btn-primary" onclick="bicAppliquer()" disabled>💸 Restituer le BIC</button></div></div></div>';
