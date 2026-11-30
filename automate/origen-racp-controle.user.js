@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Elijah — contrôle des déclarations RACP (ORIGEN)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.4.5
+// @version      0.4.6
 // @description  Fait des tours réguliers sur MultiTrace (RACP), envoie ses verdicts à ORIGEN (onglet Déclaration) et confirme sur RACP uniquement les lignes que Nabi a demandées. Lit les transactions affichées dans MultiTrace (RACP), ouvre leur détail et les compare avec ORIGEN selon le guide de déclaration (poids net payé, prime, code RA, camion/remorque, dates, pièces jointes, doublons) et dit quelles lignes valider. Lecture seule : ne clique jamais sur Confirmer/Rejeter.
 // @author       ECORIGINE — ORIGEN
 // @match        https://portal.ra.org/*
@@ -139,15 +139,7 @@
     ctrl(d.acheteurContrat === conn, 'N° de contrat acheteur = connaissement', 'N° de contrat acheteur « ' + d.acheteurContrat + ' » ≠ connaissement ' + conn);
     // Transport
     ctrl(/^CAMION$/i.test(d.transport), 'Transport : CAMION', 'Type de transport « ' + d.transport + ' » au lieu de CAMION');
-    if (o.immat_vehicule || o.immat_remorque) {
-      // Espaces, tirets et points ne comptent pas : « AB-056 KK 01 / 5630 CH 01 » = « AB056KK01/5630CH01 »
-      const al = (x) => String(x || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-      const veh = al(o.immat_vehicule), rem = al(o.immat_remorque), att = veh + '/' + rem, lu = String(d.gscn || '').toUpperCase().replace(/[^A-Z0-9/]/g, '');
-      if (lu === att) OK.push('GSCN = n° camion / n° remorque (' + d.gscn + ')');
-      else if (lu === veh && (!rem || rem === veh)) X.push('GSCN « ' + d.gscn + ' » : seul le camion est indiqué alors qu’ORIGEN a ' + (rem ? 'la même plaque en remorque' : 'aucune remorque') + ' — à confirmer (attendu : ' + (rem ? veh + '/' + rem : veh) + ')');
-      else E.push('GSCN « ' + d.gscn + ' » ≠ camion/remorque d’ORIGEN « ' + o.immat_vehicule + ' / ' + o.immat_remorque + ' » (attendu : ' + att + ')');
-    }
-    else X.push('Camion/remorque absents d’ORIGEN : GSCN non vérifiable');
+    // Plaques (GSCN) : volontairement non contrôlées (décision de Nabi, 30/11 : seuls comptent connaissement, volume, coopérative, prime)
     ctrl(d.connaissementC === conn, 'Connaissement (C) = ' + conn, 'Connaissement (C) « ' + d.connaissementC + ' » ≠ ' + conn);
     ctrl(d.dateEnvoi === o.date, 'Date d’envoi = date du connaissement (' + d.dateEnvoi + ')', 'Date d’envoi ' + d.dateEnvoi + ' ≠ date du connaissement ORIGEN ' + o.date);
     // Produit
