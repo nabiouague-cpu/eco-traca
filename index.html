@@ -9274,7 +9274,9 @@ function liasseAutoBasculer(){ try{ localStorage.setItem('origen_liasse_auto', l
 function liasseOneDriveBoutons(){
   if (!GRAPH_CLIENT_ID) return '<span class="hint" style="align-self:center">Connexion OneDrive : en cours de mise en place</span>';
   return '<button class="btn" onclick="liasseOneDriveConnecter()">🔗 '+(state.graphCompte ? 'OneDrive : '+esc(state.graphCompte) : 'Connecter OneDrive')+'</button>'
-    + '<button class="btn btn-primary" onclick="liasseBordereauxOneDrive(false)" title="Pour chaque liasse à compléter : ORIGEN ajoute le bordereau en première page et le cachet RA sur chaque page, et remplace le PDF dans OneDrive, même nom">⚡ Ajouter bordereaux et cachets</button>'
+    + '<button class="btn btn-primary" onclick="liasseBordereauxOneDrive(false,\'bord\')" title="Ajoute le bordereau de réception en première page des liasses qui n\'en ont pas (le cachet RA n\'est pas touché). Remplace le PDF dans OneDrive, même nom ; l\'ancienne version reste dans l\'historique.">📄 Ajouter les bordereaux</button>'
+    + '<button class="btn" onclick="liasseBordereauxOneDrive(false,\'cachet\')" title="Appose le cachet Rainforest Alliance sur les liasses concernées (le bordereau n\'est pas touché). Actuellement suspendu en attente du modèle de cachet.">🔖 Ajouter les cachets RA</button>'
+    + '<button class="btn" onclick="liasseBordereauxOneDrive(false,\'tout\')" title="Les deux en une seule passe : bordereau en première page ET cachet RA sur chaque page.">⚡ Les deux</button>'
     + (()=>{ let n = 0; try{ n = liasseEtat().total.bordObs||0; }catch(e){} return '<button class="btn'+(n?' btn-primary':'')+'" onclick="liasseBordereauxOneDrive(false,true)" title="Remplace, dans OneDrive, le bordereau en première page des liasses dont le bordereau a changé depuis son ajout (BIC, prix, poids…). Même nom de fichier ; l\'ancienne version reste dans l\'historique OneDrive.">🔄 Corriger les bordereaux modifiés'+(n ? ' ('+n+')' : '')+'</button>'; })()
     + '<button class="btn" onclick="liasseAutoBasculer()" title="Quand ORIGEN s\'ouvre, il ajoute lui-même les bordereaux et cachets manquants (OneDrive doit être connecté)">Automatique : '+(liasseAutoActif() ? 'oui' : 'non')+'</button>';
 }
@@ -9285,8 +9287,11 @@ async function liasseAutoSiActif(){
   try{ await graphJeton(false); }catch(e){ return; }
   await liasseBordereauxOneDrive(true);
 }
-async function liasseBordereauxOneDrive(auto, seulMaj){
+// mode : 'bord' = seulement les bordereaux (ajout ou remplacement) · 'cachet' = seulement les cachets RA · 'maj' = seulement remplacer les bordereaux modifiés · 'tout' (défaut) = les deux. Les deux actions sont indépendantes.
+async function liasseBordereauxOneDrive(auto, modeArg){
   if (state.liasseBordEnCours) return;
+  const mode = modeArg===true ? 'maj' : (modeArg || 'tout'), seulMaj = mode==='maj';
+  if (mode==='cachet' && !LIASSE_CACHET_ACTIF){ if (!auto) showToast('Le cachet RA est suspendu : en attente du modèle de cachet. Le bordereau, lui, peut être ajouté seul avec « Ajouter les bordereaux ».'); return; }
   const statut = t=>{ const el = document.getElementById('liasseBordStatut'); if (el) el.textContent = t; };
   try{
     if (!state.prefCharge) await chargerPrefinancements();
@@ -9298,13 +9303,15 @@ async function liasseBordereauxOneDrive(auto, seulMaj){
     Object.values(E.traitants).forEach(T=>Object.values(T.coops).forEach(K=>K.lignes.forEach(l=>{
       if (l.statut!=='present' || l.refoulee) return;
       const P = liassePreparer(l, parCn[l.cle], !!l.bord);
+      if (mode==='bord' || mode==='maj'){ P.code = ''; P.avert = ''; }          // bordereau seul : le cachet n'est pas touché
+      if (mode==='cachet'){ P.b = null; P.remplacer = false; P.emp = ''; }    // cachet seul : le bordereau n'est pas touché
       if (seulMaj && !P.remplacer) return;
       if (!P.b && !P.code){ if (P.avert && !auto) avert.push({ nom:l.cn, raison:P.avert }); return; }
       const fs = l.fichiers.filter(f=>f.source!=='serge');
       if (fs.length!==1){ ignores.push({ nom:l.cn, raison: fs.length>1 ? 'plusieurs fichiers pour ce camion dans le dossier : à ranger d\'abord' : 'fichier introuvable' }); return; }
       cibles.push({ l, f:fs[0], P });
     })));
-    if (!cibles.length){ if (!auto){ showToast(seulMaj ? 'Aucun bordereau à corriger : tous ceux des liasses sont à jour.' : 'Rien à ajouter : tous les bordereaux et cachets RA sont en place.', 'success'); if (avert.length){ state.modal = { type:'liasseBordRapport', payload:{ ok:[], ignores:[], avert, mode:'onedrive' } }; render(); } } return; }
+    if (!cibles.length){ if (!auto){ showToast(seulMaj ? 'Aucun bordereau à corriger : tous ceux des liasses sont à jour.' : mode==='bord' ? 'Rien à ajouter : tous les bordereaux sont en place.' : mode==='cachet' ? 'Rien à ajouter : tous les cachets RA sont en place.' : 'Rien à ajouter : tous les bordereaux et cachets RA sont en place.', 'success'); if (avert.length){ state.modal = { type:'liasseBordRapport', payload:{ ok:[], ignores:[], avert, mode:'onedrive' } }; render(); } } return; }
     const nB = cibles.filter(c=>c.P.b).length, nC = cibles.filter(c=>c.P.code).length, nR = cibles.filter(c=>c.P.remplacer).length;
     if (!auto && !confirm('Mettre à jour '+cibles.length+' liasse'+(cibles.length>1?'s':'')+' dans OneDrive ('+nB+' bordereau'+(nB>1?'x':'')+' en première page'+(nR ? ' dont '+nR+' à REMPLACER (bordereau modifié depuis son ajout)' : '')+', '+nC+' cachet'+(nC>1?'s':'')+' RA à apposer sur toutes les pages) ? Même nom de fichier ; l\'ancienne version reste dans l\'historique OneDrive.')) return;
     state.liasseBordEnCours = true;
