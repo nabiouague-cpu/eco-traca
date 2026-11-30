@@ -9115,7 +9115,7 @@ function renderLiassesTabCorps(){
   // --- En-tête : titre, actions
   html += '<div class="ls-head"><div><h3>Liasses documentaires</h3><p>Un PDF par connaissement, rangé dans LIASSE DOCUMENTAIRE 26-27 (port › traitant › coopérative). Le client de chaque camion est déduit des lots d\'usinage, et l\'inventaire est comparé aux camions déchargés dans nos usines.'+(E.inventaire?' <span class="ls-maj">Inventaire du '+dateFr(E.inventaire)+' à '+String(E.inventaire).slice(11,16)+'</span>':'')+'</p></div>'
     + '<div class="ls-actions">'
-    + '<div class="ls-grp"><button class="btn btn-primary" onclick="liasseExportOuvrir(\'manquantes\')">⬇ Liasses manquantes</button><button class="btn" onclick="liasseExportOuvrir(\'tout\')">⬇ Tout l\'état</button><button class="btn" onclick="state.liasseCharge=false;render()" title="Relit l\'inventaire des liasses">↻ Actualiser</button></div>'
+    + '<div class="ls-grp"><button class="btn btn-primary" onclick="liasseExportOuvrir(\'manquantes\')">⬇ Liasses manquantes</button><button class="btn" onclick="liasseExportOuvrir(\'tout\')">⬇ Tout l\'état</button><button class="btn btn-primary" onclick="lcOuvrir()" title="Assemble les liasses cochées (par coopérative, par traitant…) en un seul PDF : page blanche avec le nom de la coopérative et ses connaissements, puis ses liasses avec leur bordereau">📚 Liasses en un seul PDF</button><button class="btn" onclick="state.liasseCharge=false;render()" title="Relit l\'inventaire des liasses">↻ Actualiser</button></div>'
     + '<div class="ls-grp">'+liasseOneDriveBoutons()+'<button class="btn" onclick="liasseBordereauxChoisir()" title="Dépose des PDF de liasse : ORIGEN ajoute le bordereau de réception en première page et le cachet RA (selon le niveau de traçabilité) sur chaque page">📎 Déposer des PDF à compléter</button><input type="file" id="liasseBordFichiers" accept="application/pdf,.pdf" multiple style="display:none" onchange="liasseBordereauxLancer(this.files);this.value=\'\'"></div>'
     + '</div></div><div class="hint" id="liasseBordStatut" style="margin:-4px 0 10px"></div>';
   // --- Indicateurs
@@ -9461,6 +9461,195 @@ async function liasseEnregistrerSuivi(pris, prisC){
     if (r.error) showToast('Le suivi des cachets n\'a pas pu être enregistré : '+r.error.message);
     else { state.liasseCachets = state.liasseCachets || {}; prisC.forEach(x=>{ state.liasseCachets[x.connaissement] = Object.assign({ ajoute_le:new Date().toISOString() }, x); }); }
   }
+}
+// ====================== LIASSES DOCUMENTAIRES EN UN SEUL PDF (pour les paiements) ======================
+// On coche des camions (par coopérative, par traitant ou à la main) : ORIGEN lit chaque liasse dans le OneDrive de Nabi et les assemble dans UN SEUL PDF, rangé par coopérative :
+// une page blanche (nom de la coopérative + liste des connaissements du lot), puis les liasses de la coopérative, dans l'ordre des numéros, chacune avec son bordereau de réception en première page.
+// Rien n'est modifié dans OneDrive : le bordereau ajouté ou mis à jour n'existe que dans le PDF assemblé. Au-delà de ~120 Mo, le fichier est coupé en plusieurs parties (toujours entre deux coopératives quand c'est possible).
+const LC_LIMITE_OCTETS = 120*1024*1024;
+let lcAffiches = [], lcGroupesAffiches = [];
+function lcCle(x){ return x.coop+'\u0001'+x.traitant; }
+function lcItems(){
+  const E = liasseEtat(), out = [];
+  Object.values(E.traitants).forEach(T=>Object.values(T.coops).forEach(K=>{
+    const sans = K.lignes.filter(l=>!l.refoulee && l.statut!=='present').length;
+    K.lignes.forEach(l=>{
+      if (l.statut!=='present' || l.refoulee) return;
+      const fs = l.fichiers.filter(f=>f.source!=='serge'); if (fs.length!==1) return;
+      out.push({ cle:l.cle, cn:l.cn, coop:K.coop, traitant:T.traitant, usine:K.usine||'', date:l.date, f:fs[0], taille:Number(fs[0].taille)||0, bord:l.bord, bordObs:l.bordObs, sans });
+    });
+  }));
+  return out;
+}
+function lcTri(x,y){ return x.coop.localeCompare(y.coop,'fr') || x.traitant.localeCompare(y.traitant,'fr') || String(x.cn).localeCompare(String(y.cn),'fr',{numeric:true}); }
+function lcOuvrir(){
+  if (!GRAPH_CLIENT_ID){ showToast('La connexion OneDrive n\'est pas encore en place.'); return; }
+  state.modal = { type:'liasseCompil', payload:{ q:'', trait:'', sel:[], sep:true, bord:true } }; render();
+  setTimeout(()=>{ const i = document.getElementById('lc-q'); if (i) i.focus(); }, 50);
+}
+function lcListeHtml(){
+  const pl = state.modal && state.modal.payload; if (!pl) return '';
+  const q = bdNorm(pl.q).trim(), sel = new Set(pl.sel);
+  let liste = lcItems();
+  if (q) liste = liste.filter(x=>bdNorm(x.coop).includes(q) || bdNorm(x.cn).includes(q) || bdNorm(x.traitant).includes(q));
+  if (pl.trait) liste = liste.filter(x=>x.traitant===pl.trait);
+  lcAffiches = []; lcGroupesAffiches = [];
+  if (!liste.length) return '<div class="hint" style="padding:14px;text-align:center">'+(q ? 'Aucune liasse pour « '+esc(pl.q)+' ».' : 'Aucune liasse présente.')+'</div>';
+  liste.sort(lcTri);
+  const groupes = new Map(); liste.forEach(x=>{ const k = lcCle(x); if (!groupes.has(k)) groupes.set(k, []); groupes.get(k).push(x); });
+  let h = '', ni = 0;
+  groupes.forEach(ls=>{
+    const ids = ls.map(x=>x.cle); lcGroupesAffiches.push(ids); lcAffiches.push.apply(lcAffiches, ids);
+    const tous = ids.every(id=>sel.has(id)), t0 = ls[0];
+    const rows = ls.map(x=>{
+      const on = sel.has(x.cle), chip = x.bord ? (x.bordObs ? lsChip('warn','bordereau à mettre à jour') : lsChip('ok','bordereau ✓')) : lsChip('neu','bordereau à ajouter');
+      return '<div class="bd-cn" onclick="lcBascule(\''+x.cle+'\')" style="display:flex;gap:10px;align-items:center;padding:7px 10px;cursor:pointer;border-bottom:1px solid #eee;font-size:13px;'+(on?'background:#fff3d6;':'')+'">'
+        + '<input type="checkbox" '+(on?'checked':'')+' style="pointer-events:none;width:16px;height:16px"><b style="min-width:130px">'+esc(x.cn)+'</b><span style="min-width:84px">'+esc(dateFr(x.date))+'</span>'
+        + '<span style="min-width:70px;text-align:right">'+esc(fmtOctets(x.taille))+'</span><span style="flex:1;text-align:right">'+chip+'</span></div>';
+    }).join('');
+    h += (ni>0?'<div style="height:8px;background:#fff"></div>':'')+'<div class="bd-coop"><span>'+esc(t0.coop)+' <small style="font-weight:400;opacity:.85">· '+esc(t0.traitant)+'</small></span><span style="display:flex;gap:10px;align-items:center"><small>'+ls.length+' liasse'+(ls.length>1?'s':'')+(t0.sans ? ' · '+t0.sans+' sans liasse' : '')+'</small>'
+      + '<button type="button" onclick="lcBasculeCoop('+ni+')" style="font:inherit;font-size:12px;padding:3px 9px;border:0;border-radius:6px;background:#d9a441;color:#1f1f1f;font-weight:700;cursor:pointer">'+(tous?'Décocher la coopérative':'Cocher la coopérative')+'</button></span></div>'+rows;
+    ni++;
+  });
+  return h;
+}
+function lcSelItems(){ const pl = state.modal && state.modal.payload; if (!pl) return []; const s = new Set(pl.sel); return lcItems().filter(x=>s.has(x.cle)); }
+function lcMaj(){
+  const el = document.getElementById('lc-liste'); if (el){ const t = el.scrollTop; el.innerHTML = lcListeHtml(); el.scrollTop = t; }
+  const its = lcSelItems(), n = its.length, tot = its.reduce((s,x)=>s+x.taille,0), parts = Math.max(1, Math.ceil(tot/LC_LIMITE_OCTETS));
+  const c = document.getElementById('lc-compte'); if (c) c.textContent = n ? n+' liasse'+(n>1?'s':'')+' sélectionnée'+(n>1?'s':'')+' · '+fmtOctets(tot)+(parts>1 ? ' · en '+parts+' fichiers' : '') : 'Aucune liasse sélectionnée';
+  const b = document.getElementById('lc-ok'); if (b){ b.disabled = !n; b.textContent = n>1 ? '⬇ Assembler les '+n+' liasses' : '⬇ Assembler la liasse'; }
+}
+function lcRecherche(v){ const pl = state.modal && state.modal.payload; if (!pl) return; pl.q = v; lcMaj(); }
+function lcFiltrerTraitant(v){ const pl = state.modal && state.modal.payload; if (!pl) return; pl.trait = v || ''; lcMaj(); }
+function lcBascule(cle){ const pl = state.modal.payload, i = pl.sel.indexOf(cle); if (i>=0) pl.sel.splice(i,1); else pl.sel.push(cle); lcMaj(); }
+function lcBasculeCoop(ni){
+  const pl = state.modal.payload, ids = lcGroupesAffiches[ni] || [];
+  if (ids.every(id=>pl.sel.indexOf(id)>=0)) ids.forEach(id=>{ const i = pl.sel.indexOf(id); if (i>=0) pl.sel.splice(i,1); });
+  else ids.forEach(id=>{ if (pl.sel.indexOf(id)<0) pl.sel.push(id); });
+  lcMaj();
+}
+function lcToutCocher(){ const pl = state.modal.payload; lcAffiches.forEach(id=>{ if (pl.sel.indexOf(id)<0) pl.sel.push(id); }); lcMaj(); }
+function lcToutDecocher(){ state.modal.payload.sel = []; lcMaj(); }
+function renderLiasseCompilModal(m){
+  const pl = m.payload, comptes = new Map(); lcItems().forEach(x=>comptes.set(x.traitant, (comptes.get(x.traitant)||0)+1));
+  const opts = '<option value="">Tous les traitants</option>'+Array.from(comptes.keys()).sort((x,y)=>x.localeCompare(y,'fr')).map(k=>'<option value="'+esc(k)+'"'+(pl.trait===k?' selected':'')+'>'+esc(k)+' ('+comptes.get(k)+')</option>').join('');
+  return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal"><h3>📚 Liasses documentaires en un seul PDF</h3><div id="modal-fields">'
+    + '<input id="lc-q" class="bd-q" type="search" placeholder="Rechercher une coopérative, un traitant ou un n° de connaissement…" value="'+esc(pl.q)+'" oninput="lcRecherche(this.value)" autocomplete="off">'
+    + '<label class="field" style="margin:8px 0 0">Par traitant<select id="lc-trait" onchange="lcFiltrerTraitant(this.value)">'+opts+'</select></label>'
+    + '<label style="display:flex;gap:8px;align-items:center;margin:8px 0 0;font-size:13px;cursor:pointer"><input type="checkbox" '+(pl.sep?'checked':'')+' onchange="state.modal.payload.sep=this.checked"> <b>Page blanche avec le nom de la coopérative</b> et la liste de ses connaissements, avant ses liasses</label>'
+    + '<label style="display:flex;gap:8px;align-items:center;margin:6px 0 0;font-size:13px;cursor:pointer"><input type="checkbox" '+(pl.bord?'checked':'')+' onchange="state.modal.payload.bord=this.checked"> <b>Bordereau de réception en première page</b> de chaque liasse (ajouté ou mis à jour dans ce PDF seulement)</label>'
+    + '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0"><span id="lc-compte" style="font-weight:700;flex:1;min-width:150px">Aucune liasse sélectionnée</span>'
+    + '<button type="button" class="btn btn-compact" onclick="lcToutCocher()">Tout cocher (liste affichée)</button><button type="button" class="btn btn-compact" onclick="lcToutDecocher()">Tout décocher</button></div>'
+    + '<div id="lc-liste" style="max-height:46vh;overflow:auto;border:1px solid #d7ded9;border-radius:8px">'+lcListeHtml()+'</div>'
+    + '<div class="hint" style="margin-top:8px">Les liasses sont lues dans ton OneDrive (rien n\'y est modifié) puis réunies par coopérative, dans l\'ordre des numéros. Si une liasse a déjà son bordereau, ORIGEN n\'en remet pas un second ; s\'il est dépassé (BIC, prix…), il est remplacé dans le PDF assemblé. Au-delà d\'environ 120 Mo, le résultat est coupé en plusieurs fichiers.</div>'
+    + '</div><div class="actions"><button class="btn" onclick="closeModal()">Annuler</button><button id="lc-ok" class="btn btn-primary" onclick="lcTelecharger()" disabled>⬇ Assembler la liasse</button></div></div></div>';
+}
+function lcTexteSur(police, s){ return String(s==null?'':s).split('').map(ch=>{ try{ police.widthOfTextAtSize(ch,10); return ch; }catch(e){ return '?'; } }).join(''); }
+function lcLignes(police, texte, taille, largeur){
+  const mots = String(texte).split(/\s+/).filter(Boolean), lignes = []; let cur = '';
+  mots.forEach(w=>{ const t = cur ? cur+' '+w : w; if (cur && police.widthOfTextAtSize(t, taille)>largeur){ lignes.push(cur); cur = w; } else cur = t; });
+  if (cur) lignes.push(cur); return lignes;
+}
+// Page de séparation : nom de la coopérative en grand, puis la liste des connaissements du lot (en colonnes ; page de suite si la liste est longue).
+function lcPageSeparation(L, out, gras, norm, info){
+  const noir = L.rgb(0,0,0), gris = L.rgb(0.32,0.32,0.32), W = 612, nom = lcTexteSur(gras, info.coop);
+  let page = out.addPage([612,792]), taille = 34, lignes = lcLignes(gras, nom, taille, 500);
+  while ((lignes.length>3 || lignes.some(l=>gras.widthOfTextAtSize(l,taille)>500)) && taille>16){ taille -= 2; lignes = lcLignes(gras, nom, taille, 500); }
+  let y = 690;
+  lignes.forEach(l=>{ page.drawText(l, { x:(W-gras.widthOfTextAtSize(l,taille))/2, y, size:taille, font:gras, color:noir }); y -= taille*1.2; });
+  const sous = lcTexteSur(norm, (info.traitant ? info.traitant+' · ' : '')+info.cns.length+' liasse'+(info.cns.length>1?'s':'')+(info.suite ? ' · suite' : ''));
+  y -= 6; page.drawText(sous, { x:(W-norm.widthOfTextAtSize(sous,13))/2, y, size:13, font:norm, color:gris });
+  y -= 22; page.drawLine({ start:{x:56,y}, end:{x:W-56,y}, thickness:0.8, color:gris });
+  y -= 24; page.drawText('Connaissements du lot', { x:56, y, size:12, font:gras, color:noir });
+  y -= 22;
+  const colX = [56, 226, 396], pas = 16, bas = 56; let col = 0, ligne0 = y, yy = y;
+  info.cns.forEach((cn,i)=>{
+    if (yy < bas){ col++; yy = ligne0; if (col>2){ col = 0; page = out.addPage([612,792]); ligne0 = yy = 730; page.drawText(lcTexteSur(gras, info.coop)+' (suite)', { x:56, y:752, size:12, font:gras, color:noir }); } }
+    page.drawText(lcTexteSur(norm, cn), { x:colX[col], y:yy, size:10.5, font:norm, color:noir });
+    yy -= pas;
+  });
+}
+async function lcAjouterLiasse(L, out, it, pl, a){
+  const buf = await (await graphFetch('/me/drive/items/'+it.f.id+'/content')).arrayBuffer();
+  const src = await L.PDFDocument.load(buf, { ignoreEncryption:true, updateMetadata:false });
+  const mots = src.getKeywords() || '', aBord = mots.indexOf(LIASSE_MARQUE_BORDEREAU)>=0;
+  let idx = src.getPageIndices(), img = null, note = '';
+  if (pl.bord && (!aBord || it.bordObs)){
+    if (!a || a.refoulee || !(Number(a.poids_net_produit)>0)) note = 'sans bordereau (camion non pesé ou introuvable)';
+    else {
+      const b = bordereauReceptionData(a);
+      if (b.manque==='prix') note = 'sans bordereau (prix d\'entrée usine à renseigner)';
+      else {
+        let ok = true;
+        if (aBord){ const sz = src.getPage(0).getSize(); if (src.getPageCount()<2 || Math.abs(sz.width-612)>3 || Math.abs(sz.height-792)>3){ ok = false; note = 'bordereau ancien conservé (première page non reconnue)'; } else idx = idx.slice(1); }
+        if (ok) img = await out.embedJpg(await liasseBordereauImage(b));
+      }
+    }
+  }
+  if (img){ const p = out.addPage([612,792]); p.drawImage(img, { x:0, y:0, width:612, height:792 }); }
+  const pages = await out.copyPages(src, idx); pages.forEach(p=>out.addPage(p));
+  return { note, bord:!!img };
+}
+async function lcTelecharger(){
+  const pl = state.modal && state.modal.type==='liasseCompil' ? state.modal.payload : null; if (!pl || state.lcEnCours) return;
+  const items = lcSelItems().sort(lcTri);
+  if (!items.length){ showToast('Coche d\'abord au moins une liasse.'); return; }
+  const btn = document.getElementById('lc-ok'), txt = btn ? btn.textContent : '', stat = t=>{ if (btn) btn.textContent = t; };
+  state.lcEnCours = true; if (btn) btn.disabled = true;
+  const ignores = [], notes = []; let nBord = 0, nOk = 0, nParts = 0;
+  try{
+    stat('Connexion OneDrive…'); await graphJeton(true);
+    if (!state.prefCharge) await chargerPrefinancements();
+    const L = await chargerPdfLib();
+    const camp = campagneCourante(), cid = camp ? camp.id : null, parCn = {};
+    (state.achats||[]).filter(a=>!a.producteur_id && a.connaissement && (!cid || a.campagne_id===cid)).forEach(a=>{ const k = liasseCnNorm(a.connaissement); if (k) parCn[k] = a; });
+    // Parties : on coupe entre deux coopératives dès que la taille dépasse la limite (une coopérative trop grosse est coupée au milieu).
+    const groupes = []; items.forEach(x=>{ const g = groupes[groupes.length-1]; if (g && g.k===lcCle(x)) g.its.push(x); else groupes.push({ k:lcCle(x), its:[x] }); });
+    const parts = []; let cur = [], tc = 0;
+    groupes.forEach(g=>{
+      const tg = g.its.reduce((s,x)=>s+x.taille,0);
+      if (cur.length && tc+tg>LC_LIMITE_OCTETS){ parts.push(cur); cur = []; tc = 0; }
+      if (tg>LC_LIMITE_OCTETS){ g.its.forEach(x=>{ if (cur.length && tc+x.taille>LC_LIMITE_OCTETS){ parts.push(cur); cur = []; tc = 0; } cur.push(x); tc += x.taille; }); }
+      else { g.its.forEach(x=>cur.push(x)); tc += tg; }
+    });
+    if (cur.length) parts.push(cur);
+    const coops = Array.from(new Set(items.map(x=>x.coop))), total = items.length; let fait = 0;
+    for (let p=0; p<parts.length; p++){
+      const its = parts[p], out = await L.PDFDocument.create();
+      const gras = await out.embedFont(L.StandardFonts.HelveticaBold), norm = await out.embedFont(L.StandardFonts.Helvetica);
+      let kPrec = null, ajoutees = 0;
+      for (let i=0; i<its.length; i++){
+        const it = its[i];
+        if (pl.sep && lcCle(it)!==kPrec){
+          const lot = its.filter(y=>lcCle(y)===lcCle(it)), debut = i===0 && groupes.some(g=>g.k===lcCle(it) && g.its[0]!==it);
+          lcPageSeparation(L, out, gras, norm, { coop:it.coop, traitant:it.traitant, cns:lot.map(y=>y.cn), suite:debut });
+        }
+        kPrec = lcCle(it);
+        stat('Liasse '+(fait+1)+' / '+total+' · '+it.cn+(parts.length>1 ? ' (fichier '+(p+1)+'/'+parts.length+')' : ''));
+        try{
+          const r = await lcAjouterLiasse(L, out, it, pl, parCn[it.cle]);
+          if (r.bord) nBord++; if (r.note) notes.push(it.cn+' : '+r.note);
+          nOk++; ajoutees++;
+        }catch(e){ ignores.push(it.cn+' : '+(e && e.message ? e.message : String(e))); }
+        fait++; await new Promise(r=>setTimeout(r,0));
+      }
+      if (!ajoutees) continue;
+      stat('Enregistrement du PDF'+(parts.length>1 ? ' '+(p+1)+'/'+parts.length : '')+'…');
+      const octets = await out.save();
+      const base = 'Liasses documentaires ('+ajoutees+') '+(coops.length===1 ? coops[0] : 'plusieurs coopératives').replace(/[\\\/:*?"<>|]/g,'-')+' '+new Date().toISOString().slice(0,10);
+      telechargerBlob(new Blob([octets], { type:'application/pdf' }), base+(parts.length>1 ? ' - partie '+(p+1)+' sur '+parts.length : '')+'.pdf'); nParts++;
+      await new Promise(r=>setTimeout(r,900));
+    }
+    closeModal();
+    showToast(nOk+' liasse'+(nOk>1?'s':'')+' assemblée'+(nOk>1?'s':'')+' dans '+nParts+' fichier'+(nParts>1?'s':'')+(nBord ? ' · '+nBord+' bordereau'+(nBord>1?'x':'')+' ajouté'+(nBord>1?'s':'')+' ou mis à jour' : '')+'.', 'success');
+    if (ignores.length) showToast(ignores.length+' liasse(s) non incluse(s) : '+ignores.slice(0,3).join(' · ')+(ignores.length>3 ? '…' : ''));
+    else if (notes.length) showToast(notes.length+' remarque(s) : '+notes.slice(0,2).join(' · ')+(notes.length>2 ? '…' : ''));
+  }catch(e){
+    showToast('Impossible d\'assembler les liasses : '+(e && e.message ? e.message : e));
+    if (btn){ btn.disabled = false; btn.textContent = txt; }
+  }
+  state.lcEnCours = false;
 }
 // ---- Dossier de conformité (RDUE) à transmettre au client : retire la page de bordereau de réception
 // qu'ORIGEN a lui-même insérée en première page de la liasse (cf. liasseTraiterPdf, marqueur interne
@@ -15665,6 +15854,7 @@ function lotsModalsHtml(){
   if (m.type==='liasseBordRapport') return renderLiasseBordRapportModal(m);
   if (m.type==='potentielCoops') return renderPotentielCoopsModal(m);
   if (m.type==='bordereauParticulier') return renderBordereauParticulierModal(m);
+  if (m.type==='liasseCompil') return renderLiasseCompilModal(m);
   if (m.type==='bicCorrection') return renderBicModal(m);
   if (m.type==='correction') return renderCorrectionModal(m);
   if (m.type==='finLtdLots') return renderFinLtdLotsModal(m);
