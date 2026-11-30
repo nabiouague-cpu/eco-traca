@@ -10607,7 +10607,9 @@ async function finEtatTraitantDonnees(traitant, silencieux){
 // Prime RA due sur UN déchargement (poids net payé à l'usine), jamais sur un lot ; 0 si le cacao n'est pas RA ou si le camion est refoulé.
 function finPrimeDue(a, tauxRA){ return (a.type_cacao==='RA' && !a.refoulee) ? Math.round((Number(a.poids_net_produit)||0)*tauxRA) : 0; }
 // Prix du cacao payé à la coopérative sur UN déchargement (poids net payé), jamais sur un lot ; 0 si le camion est refoulé.
-function finCacaoDu(a, prixEntree){ return !a.refoulee ? Math.round((Number(a.poids_net_produit)||0)*prixEntree) : 0; }
+// Même règle que « Paiements par connaissement » : (prix entrée usine + TKM RÉEL du connaissement + commission) × poids net payé − retenue BIC. Jamais de TKM moyen ni de forfait.
+function finCacaoDu(a){ if (a.refoulee) return 0; const m = calcMontantPaiement(a); return (m && m.montant!==null) ? m.montant : 0; }
+function finCacaoManque(a){ if (a.refoulee) return false; const m = calcMontantPaiement(a); return !!(m && m.montant===null); }
 // Ajoute au classeur les feuilles « Paiement traitant » et « Rapprochement ».
 function finEtatTraitantFeuilles(wb, d){
   const { traitant, f, prix, campNom, codes, lots } = d;
@@ -10618,7 +10620,7 @@ function finEtatTraitantFeuilles(wb, d){
   const viaTraitant = f.prix_entree_usine_via_traitant !== false;
   const achatsT = finAchatsCampagne().filter(a=>{ const u = String(a.usine_dechargement||'').trim().toUpperCase(); return Array.from(codes).some(k=>k && u.indexOf(String(k).toUpperCase())===0); });
   const primeTotal = achatsT.reduce((s,a)=>s+finPrimeDue(a, tauxRA),0);
-  const cacaoTotal = achatsT.reduce((s,a)=>s+finCacaoDu(a, prixEntree),0);
+  const cacaoTotal = achatsT.reduce((s,a)=>s+finCacaoDu(a),0), cacaoSansTkm = achatsT.filter(finCacaoManque).length;
   const ws = wb.addWorksheet('Paiement traitant');
   ws.columns = [{ width:2 },{ width:5 },{ width:12 },{ width:9 },{ width:11 },{ width:16 },{ width:17 },{ width:17 },{ width:19 },{ width:16 },{ width:16 },{ width:18 },{ width:12 },{ width:14 }];
   const ent = (row, libs)=>{ const h = ws.getRow(row); h.height = 30; libs.forEach((x,i)=>{ const q = h.getCell(i+2); q.value = x; q.font = F({ bold:true, color:{ argb:'FFFFFFFF' } }); q.fill = { type:'pattern', pattern:'solid', fgColor:{ argb:ENTETE } }; q.alignment = { horizontal:'center', vertical:'middle', wrapText:true }; q.border = cadre; }); };
@@ -10665,13 +10667,13 @@ function finEtatTraitantFeuilles(wb, d){
   const liens = (state.lotsUsinageAchats||[]).filter(x=>lots.some(l=>l.id===x.lot_id));
   const kgDecharge = achatsT.reduce((s,a)=>s+(Number(a.poids_net_produit)||0),0), kgLots = lots.reduce((s,l)=>s+finLotPoidsSortie(l),0);
   w2.getCell('B1').value = 'PAIEMENT DES COOPÉRATIVES — '+String(traitant).toUpperCase(); w2.getCell('B1').font = F({ size:13, bold:true, color:{ argb:ENTETE } });
-  w2.getCell('B2').value = 'Campagne '+campNom+' · Prix cacao et prime RA : poids net déchargé par la coopérative (jamais le poids des lots) · Poids en lots / écart : rapprochement avec les lots produits'; w2.getCell('B2').font = F({ italic:true, color:{ argb:'FF595959' } });
+  w2.getCell('B2').value = 'Campagne '+campNom+' · Prix cacao = (prix entrée usine + TKM réel de chaque connaissement + commission) × poids net payé − retenue BIC ; prime RA : poids net déchargé par la coopérative (jamais le poids des lots) · Poids en lots / écart : rapprochement avec les lots produits'+(cacaoSansTkm ? ' · ⚠ '+cacaoSansTkm+' camion(s) sans TKM ou sans prix : non chiffrés' : ''); w2.getCell('B2').font = F({ italic:true, color:{ argb:'FF595959' } });
   let q = 4;
   const bloc = [['Poids net déchargé par les coopératives (kg)', kgDecharge], ['Prix cacao payé aux coopératives (FCFA)', cacaoTotal], ['Prime Rainforest Alliance due (FCFA)', primeTotal], ['Total payé aux coopératives (FCFA)', { formula:'D5+D6' }], ['Poids sorti usine en lots (kg)', { formula:'\'Paiement traitant\'!F'+rTl }], ['Écart : en cours d\'usinage + freinte (kg)', { formula:'D4-D8' }], ['Écart (%)', { formula:'IF(D4>0,D9/D4,"")' }], ['Nombre de connaissements déchargés', achatsT.length], ['Nombre de lots produits', lots.length], ['Lots rattachés à leurs connaissements', liens.length ? new Set(liens.map(x=>x.lot_id)).size : 0]];
   bloc.forEach(([lib,val],i)=>{ w2.mergeCells('B'+q+':C'+q); w2.getCell('B'+q).value = lib; w2.getCell('D'+q).value = val; w2.getCell('D'+q).numFmt = i===6 ? '0.0%' : NB; ['B','C','D'].forEach(l=>{ const x = w2.getCell(l+q); x.border = cadre; x.font = F({ bold: i===3 || i===5 }); if (i===3 || i===5) x.fill = { type:'pattern', pattern:'solid', fgColor:{ argb:JAUNE } }; }); q++; });
   q += 1;
   ent2(q, ['N°','COOPÉRATIVE','CONNAISSEMENTS','POIDS NET DÉCHARGÉ (kg)','PRIX CACAO (FCFA)','PRIME RA DUE (FCFA)','TOTAL PAYÉ À LA COOPÉRATIVE (FCFA)','POIDS EN LOTS (kg)','ÉCART (kg)','LOTS RATTACHÉS']); q++;
-  const parCoop = {}; achatsT.forEach(a=>{ const k = a.cooperative_id; (parCoop[k] = parCoop[k] || { n:0, kg:0, kgLots:0, lots:new Set(), prime:0, cacao:0 }); parCoop[k].n++; parCoop[k].kg += Number(a.poids_net_produit)||0; parCoop[k].prime += finPrimeDue(a, tauxRA); parCoop[k].cacao += finCacaoDu(a, prixEntree); liens.filter(x=>x.achat_id===a.id).forEach(x=>{ parCoop[k].kgLots += Number(x.poids_kg)||0; const l = lots.find(y=>y.id===x.lot_id); if (l) parCoop[k].lots.add(String(l.numero)); }); });
+  const parCoop = {}; achatsT.forEach(a=>{ const k = a.cooperative_id; (parCoop[k] = parCoop[k] || { n:0, kg:0, kgLots:0, lots:new Set(), prime:0, cacao:0 }); parCoop[k].n++; parCoop[k].kg += Number(a.poids_net_produit)||0; parCoop[k].prime += finPrimeDue(a, tauxRA); parCoop[k].cacao += finCacaoDu(a); liens.filter(x=>x.achat_id===a.id).forEach(x=>{ parCoop[k].kgLots += Number(x.poids_kg)||0; const l = lots.find(y=>y.id===x.lot_id); if (l) parCoop[k].lots.add(String(l.numero)); }); });
   const q1 = q;
   Object.keys(parCoop).map(k=>({ k, co:coopById(k), d:parCoop[k] })).sort((x,y)=>String(x.co?x.co.nom:'').localeCompare(String(y.co?y.co.nom:''),'fr')).forEach((o,i)=>{
     const row = w2.getRow(q), v = [i+1, o.co ? o.co.nom : o.k, o.d.n, o.d.kg, o.d.cacao||0, o.d.prime||0, { formula:'F'+q+'+G'+q }, o.d.kgLots||null, { formula:'E'+q+'-I'+q }, Array.from(o.d.lots).sort().join(', ')];
