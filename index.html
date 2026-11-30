@@ -9311,31 +9311,33 @@ async function liasseBordereauxOneDrive(auto, modeArg){
       if (fs.length!==1){ ignores.push({ nom:l.cn, raison: fs.length>1 ? 'plusieurs fichiers pour ce camion dans le dossier : à ranger d\'abord' : 'fichier introuvable' }); return; }
       cibles.push({ l, f:fs[0], P });
     })));
-    if (!cibles.length){ if (!auto){ showToast(seulMaj ? 'Aucun bordereau à corriger : tous ceux des liasses sont à jour.' : mode==='bord' ? 'Rien à ajouter : tous les bordereaux sont en place.' : mode==='cachet' ? 'Rien à ajouter : tous les cachets RA sont en place.' : 'Rien à ajouter : tous les bordereaux et cachets RA sont en place.', 'success'); if (avert.length){ state.modal = { type:'liasseBordRapport', payload:{ ok:[], ignores:[], avert, mode:'onedrive' } }; render(); } } return; }
+    if (!cibles.length){ if (!auto){ showToast(seulMaj ? 'Aucun bordereau à corriger parmi ceux dont ORIGEN garde le suivi. Pour enregistrer ceux déjà posés dans OneDrive, clique « Ajouter les bordereaux » : il les reconnaît sans les réécrire.' : mode==='bord' ? 'Rien à ajouter : tous les bordereaux sont en place.' : mode==='cachet' ? 'Rien à ajouter : tous les cachets RA sont en place.' : 'Rien à ajouter : tous les bordereaux et cachets RA sont en place.', 'success'); if (avert.length){ state.modal = { type:'liasseBordRapport', payload:{ ok:[], ignores:[], avert, mode:'onedrive' } }; render(); } } return; }
     const nB = cibles.filter(c=>c.P.b).length, nC = cibles.filter(c=>c.P.code).length, nR = cibles.filter(c=>c.P.remplacer).length;
     if (!auto && !confirm('Mettre à jour '+cibles.length+' liasse'+(cibles.length>1?'s':'')+' dans OneDrive ('+nB+' bordereau'+(nB>1?'x':'')+' en première page'+(nR ? ' dont '+nR+' à REMPLACER (bordereau modifié depuis son ajout)' : '')+', '+nC+' cachet'+(nC>1?'s':'')+' RA à apposer sur toutes les pages) ? Même nom de fichier ; l\'ancienne version reste dans l\'historique OneDrive.')) return;
     state.liasseBordEnCours = true;
     const L = await chargerPdfLib(), ok = [], pris = [], prisC = [];
+    const vider = async()=>{ if (pris.length || prisC.length) await liasseEnregistrerSuivi(pris.splice(0), prisC.splice(0)); };
     for (let i=0; i<cibles.length; i++){
       const { l, f, P } = cibles[i];
       statut('OneDrive '+(i+1)+' / '+cibles.length+' · '+f.nom);
       try{
-        const buf = await (await graphFetch('/me/drive/items/'+f.id+'/content')).arrayBuffer();
+        const buf = await (await graphFetchAvecReprise('/me/drive/items/'+f.id+'/content', undefined, 4)).arrayBuffer();
         const r = await liasseTraiterPdf(L, buf, P);
         if (P.raisonBord && P.code) avert.push({ nom:f.nom, raison:'bordereau non ajouté : '+P.raisonBord });
         if (P.avert) avert.push({ nom:f.nom, raison:P.avert });
         if (r.autreCachet) avert.push({ nom:f.nom, raison:'un autre cachet est déjà dans ce PDF ('+r.autreCachet+') : laissé tel quel, à vérifier' });
-        if (r.bordDeja) pris.push({ connaissement:l.cle, nom:f.nom, source:'origen', taille_apres:buf.byteLength, empreinte:null, ajoute_le:f.modifie_le || new Date().toISOString() });   // bordereau déjà dans le PDF : date du fichier (et non « maintenant »), pour savoir s'il date d'avant un changement de BIC
+        if (r.bordDeja) pris.push({ connaissement:l.cle, nom:f.nom, source:'origen', taille_apres:buf.byteLength, empreinte:r.empDansPdf||null, ajoute_le:f.modifie_le || new Date().toISOString() });   // bordereau déjà dans le PDF : date du fichier (et non « maintenant »), pour savoir s'il date d'avant un changement de BIC
         if (r.cachetDeja) prisC.push({ connaissement:l.cle, cachet:LIASSE_CACHETS[P.code], nom:f.nom, source:'origen' });
         if (!r.sortie){ ignores.push({ nom:f.nom, raison:'déjà fait dans le PDF : noté dans le suivi' }); continue; }
-        const rep = await graphRemplacer(f.id, r.sortie);
+        const rep = await liasseRemplacerAvecReprise(f.id, r.sortie);
         if (rep && rep.size && Number(rep.size)!==r.sortie.length) throw new Error('la taille du fichier enregistré ne correspond pas');
         if (r.bord) pris.push({ connaissement:l.cle, nom:f.nom, source:'origen', taille_apres:r.sortie.length, empreinte:P.emp||null, ajoute_le:new Date().toISOString() });
         if (r.cachet) prisC.push({ connaissement:l.cle, cachet:LIASSE_CACHETS[P.code], nom:f.nom, source:'origen' });
         ok.push({ nom:f.nom, bord:r.bord, rempl:!!r.bordRemplace, cachet:r.cachet ? P.code : '' });
       }catch(e){ ignores.push({ nom:f.nom, raison:(e && e.message ? e.message : String(e)) }); }
+      if (i%5===4) await vider();   // le suivi est enregistré au fur et à mesure : un arrêt en cours de route ne fait rien perdre
     }
-    await liasseEnregistrerSuivi(pris, prisC);
+    await vider();
     state.modal = { type:'liasseBordRapport', payload:{ ok, ignores, avert, mode:'onedrive' } };
     if (!auto || ok.length || ignores.length) render();
   }catch(e){ if (!auto) showToast('Échec : '+(e && e.message ? e.message : e)); }
@@ -9419,8 +9421,11 @@ async function liasseTraiterPdf(L, buf, P){
   const doc = await L.PDFDocument.load(buf, { ignoreEncryption:true, updateMetadata:false });
   const mots = doc.getKeywords() || '', mCach = (mots.match(/ORIGEN-CACHET-(SEG|MB|IP)/)||[])[1] || '';
   const r = { sortie:null, bord:false, bordDeja:false, cachet:false, cachetDeja:false, autreCachet:'' };
-  const veutBord = !!P.b, aBord = mots.indexOf(LIASSE_MARQUE_BORDEREAU)>=0, remplacer = veutBord && aBord && !!P.remplacer;
-  if (veutBord && aBord && !remplacer) r.bordDeja = true;
+  const empPdf = (mots.match(/ORIGEN-EMP-(\S+)/)||[])[1] || '';
+  const veutBord = !!P.b, aBord = mots.indexOf(LIASSE_MARQUE_BORDEREAU)>=0;
+  // Bordereau posé par ORIGEN, non suivi, mais dont l'empreinte est dans le PDF : si les données ont changé depuis, il est remplacé comme un bordereau suivi.
+  const remplacer = veutBord && aBord && (!!P.remplacer || (!!empPdf && !!P.emp && empPdf!==P.emp));
+  if (veutBord && aBord && !remplacer){ r.bordDeja = true; if (empPdf) r.empDansPdf = empPdf; }
   const veutCachet = !!P.code;
   if (veutCachet && mCach===P.code) r.cachetDeja = true; else if (veutCachet && mCach) r.autreCachet = 'RA '+LIASSE_CACHETS[mCach];
   const faireBord = veutBord && (!aBord || remplacer), faireCachet = veutCachet && !mCach;
@@ -9449,6 +9454,15 @@ async function liasseTraiterPdf(L, buf, P){
   doc.setKeywords([((motsSans ? motsSans+' ' : '')+marques.join(' ')).trim()]);
   r.sortie = await doc.save();
   return r;
+}
+// Remplacement d'un PDF dans OneDrive avec reprise (le contenu est identique à chaque essai) : un incident passager (limitation de débit, réseau) ne fait plus sauter la liasse.
+async function liasseRemplacerAvecReprise(id, octets){
+  let derniere;
+  for (let t=0; t<3; t++){
+    try{ return await graphRemplacer(id, octets); }
+    catch(e){ derniere = e; if (/\s40[0134]\b/.test((e && e.message)||'')) break; await new Promise(r=>setTimeout(r, 1500*Math.pow(2,t))); }
+  }
+  throw derniere;
 }
 async function liasseEnregistrerSuivi(pris, prisC){
   if (pris.length){
