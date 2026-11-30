@@ -9862,6 +9862,13 @@ function finEtatUsineLibelle(code){
 // Présent => retenue BIC non appliquée ; absent => retenue appliquée (voir bicStatut).
 function finBicOuvrir(){ state.modal = { type:'finBic', payload:{} }; render(); }
 function finBicIndex(){ return DOCS_REQUIS.indexOf('BIC (si disponible)'); }
+// Recherche dans la liste : masque les lignes sans redessiner la fenêtre (sinon la saisie perdrait le focus à chaque lettre).
+function finBicFiltrer(v){
+  const pl = state.modal && state.modal.type==='finBic' ? state.modal.payload : null; if (pl) pl.q = v;
+  const q = nrmAchat(v).trim(); let n = 0;
+  document.querySelectorAll('#fin-bic-liste tbody tr[data-q]').forEach(tr=>{ const ok = !q || tr.getAttribute('data-q').indexOf(q)>=0; tr.style.display = ok ? '' : 'none'; if (ok) n++; });
+  const c = document.getElementById('fin-bic-n'); if (c) c.textContent = q ? n+' résultat(s)' : '';
+}
 async function finBicTelecharger(coopId){
   const rec = bicDocCoop(coopId); if (!rec || !rec.fichier_path){ showToast('Aucun fichier BIC pour cette coopérative.'); return; }
   const { data, error } = await supabaseClient.storage.from('documents-coop').createSignedUrl(rec.fichier_path, 600, { download: rec.fichier_nom || true });
@@ -9877,23 +9884,26 @@ function renderFinBicModal(m){
   });
   const coops = Array.from(parCoop.keys()).map(id=>coopById(id)).sort((x,y)=>String(x.nom).localeCompare(String(y.nom),'fr',{sensitivity:'base'}));
   const idx = finBicIndex();
+  const qInit = nrmAchat((m.payload && m.payload.q) || '').trim();
+  const rowHide = txt=> (qInit && nrmAchat(txt).indexOf(qInit)<0) ? ' style="display:none"' : '';
   const nPresent = coops.filter(c=>bicDocCoop(c.id)).length;
   const lignes = coops.map(c=>{
     const rec = bicDocCoop(c.id), ls = parCoop.get(c.id);
     const evite = ls.reduce((t,a)=>{ const r = calcMontantPaiement(a); return t + (r && !r.bicRestitue && r.bicStatut && r.bicStatut.exempte ? r.retenueBicInitiale : 0); }, 0);
     const retenu = ls.reduce((t,a)=>{ const r = calcMontantPaiement(a); return t + (r ? r.retenueBic : 0); }, 0);
-    return '<tr><td><b>'+esc(c.nom)+'</b></td>'
+    return '<tr data-q="'+esc(nrmAchat(c.nom+' '+(c.ccc_num||'')))+'"'+rowHide(c.nom+' '+(c.ccc_num||''))+'><td><b>'+esc(c.nom)+'</b></td>'
       + '<td>'+(rec ? '<span class="badge ok">BIC présent</span> <small>retenue non appliquée</small>' : '<span class="badge warn">BIC absent</span> <small>retenue appliquée</small>')+'</td>'
       + '<td class="num">'+(retenu>0 ? fmtNum(retenu) : '—')+'</td><td class="num">'+(evite>0 ? fmtNum(evite) : '—')+'</td>'
       + '<td style="white-space:nowrap">'+(rec && rec.fichier_path ? '<button type="button" class="btn-ghost btn-compact" onclick="finBicTelecharger(\''+escJs(c.id)+'\')" title="'+esc(rec.fichier_nom||'')+'">Voir</button> ' : (rec ? '<span class="hint" style="margin:0 6px 0 0" title="Marqué disponible dans Conformité, sans fichier">sans fichier</span>' : ''))
       + '<label class="btn btn-compact'+(rec?'':' btn-primary')+'" style="cursor:pointer;margin:0">'+(rec ? 'Remplacer' : '📎 Déposer le BIC')+'<input type="file" accept=".pdf,.png,.jpg,.jpeg,.doc,.docx" style="display:none" onchange="ocAdminDeposerDocCoop(\''+escJs(c.id)+'\','+idx+',this)"></label></td></tr>';
   }).join('');
-  const lignesInc = Array.from(inconnues.entries()).map(([k,a])=>'<tr><td><b>'+esc(k)+'</b></td><td><span class="badge neutral">Coopérative non enregistrée</span> <small>retenue appliquée</small></td><td class="num">—</td><td class="num">—</td>'
+  const lignesInc = Array.from(inconnues.entries()).map(([k,a])=>'<tr data-q="'+esc(nrmAchat(k))+'"'+rowHide(k)+'><td><b>'+esc(k)+'</b></td><td><span class="badge neutral">Coopérative non enregistrée</span> <small>retenue appliquée</small></td><td class="num">—</td><td class="num">—</td>'
     + '<td><button type="button" class="btn btn-compact" onclick="identifierCoopSaigic(\''+escJs(a.id)+'\')" title="Enregistre d\'abord la coopérative : son dossier pourra alors recevoir le BIC">Identifier</button></td></tr>').join('');
   return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal xl"><h3>📎 Documents BIC des coopératives</h3>'
     + '<div class="hint" style="margin-bottom:10px">Le document BIC déposé ici va directement dans le <b>dossier de la coopérative</b> (même place que dans Conformité). <b>Document présent → la retenue BIC n\'est pas appliquée</b> ; <b>absent → retenue appliquée</b>. L\'état de paiement (Excel) l\'indique pour chaque coopérative. Un camion déjà saisi dans OBC avec retenue avant le dépôt reste retenu : il se rend par « Corriger le BIC ». '
     + 'Campagne'+(finCampagneId() ? ' <b>'+esc(lotsCampagneNom(finCampagneId()))+'</b>' : ' : toutes')+' · '+nPresent+' coopérative(s) sur '+coops.length+' avec le BIC.</div>'
-    + '<div class="achats-defile" style="max-height:55vh;overflow:auto"><table class="tbl-fiches"><thead><tr><th>Coopérative</th><th>Document BIC</th><th class="num">BIC retenu (FCFA)</th><th class="num">BIC non retenu (FCFA)</th><th></th></tr></thead><tbody>'
+    + '<div style="display:flex;align-items:center;gap:10px;margin:0 0 10px"><input type="search" id="fin-bic-q" placeholder="🔍 Rechercher une coopérative (nom ou n° CCC)…" value="'+esc((m.payload && m.payload.q)||'')+'" oninput="finBicFiltrer(this.value)" style="flex:1;max-width:420px;margin:0"><span id="fin-bic-n" class="hint" style="margin:0"></span></div>'
+    + '<div class="achats-defile" id="fin-bic-liste" style="max-height:55vh;overflow:auto"><table class="tbl-fiches"><thead><tr><th>Coopérative</th><th>Document BIC</th><th class="num">BIC retenu (FCFA)</th><th class="num">BIC non retenu (FCFA)</th><th></th></tr></thead><tbody>'
     + (lignes + lignesInc || '<tr><td colspan="5" class="hint">Aucune livraison sur cette campagne.</td></tr>')+'</tbody></table></div>'
     + '<div class="actions"><button class="btn" onclick="closeModal()">Fermer</button></div></div></div>';
 }
