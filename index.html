@@ -10110,7 +10110,8 @@ function finEtatPaiementOuvrir(){
   const A = finAchatsCampagne().concat((state.achats||[]).filter(a=>!a.producteur_id && a.refoulee && (!finCampagneId() || (a.campagne_id||'')===finCampagneId())));
   const usines = Array.from(new Set(A.map(a=>String(a.usine_dechargement||'').trim().toUpperCase()).filter(Boolean))).sort();
   if (!usines.length){ showToast('Aucune livraison sur cette campagne.'); return; }
-  state.modal = { type:'finEtatPaiement', payload:{ usines, usine: usines.length===1 ? usines[0] : '' } }; render();
+  let exclure = ''; try{ exclure = localStorage.getItem('origen_fin_deja_payes') || ''; }catch(e){}
+  state.modal = { type:'finEtatPaiement', payload:{ usines, usine: usines.length===1 ? usines[0] : '', exclure } }; render();
 }
 function finEtatUsineLibelle(code){
   const S = state.sitesUsinage||[], u = String(code||'').toUpperCase();
@@ -10171,8 +10172,15 @@ function renderFinEtatPaiementModal(m){
   return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal"><h3>État de paiement des coopératives</h3><div id="modal-fields">'
     + '<div class="hint" style="margin-bottom:8px">Campagne'+(finCampagneId() ? ' <b>'+esc(lotsCampagneNom(finCampagneId()))+'</b>' : ' : toutes (choisis une campagne dans le tableau de bord pour limiter)')+'. Feuille 1 : chaque connaissement avec prix, TKM, commission, retenue BIC et montant dû. Feuille 2 : récap par coopérative (déchargements, sacs, poids net, montant dû, procuration reçue ou non, bon à payer).</div>'
     + '<label class="field">Usine de déchargement<select onchange="state.modal.payload.usine=this.value"><option value="">Toutes les usines</option>'+pl.usines.map(u=>'<option value="'+esc(u)+'" '+(pl.usine===u?'selected':'')+'>'+esc(finEtatUsineLibelle(u))+'</option>').join('')+'</select></label>'
+    + '<label class="field" style="margin-top:10px">Déjà payés — connaissements à ne PAS mettre dans l\'état (un par ligne, facultatif)<textarea rows="5" style="width:100%;font:12px monospace" placeholder="SC020284-2026-2-1" oninput="finDejaPayesMemoriser(this.value)">'+esc(pl.exclure||'')+'</textarea></label>'
+    + '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px"><button type="button" class="btn btn-compact" onclick="finDejaPayesBobbyVo()" title="Remplit la liste avec les 13 camions du 1er lot de 506 166 kg payé aux coopératives de Bobby Vo (mails du 19 au 26/11/2026)">Remplir : 1er lot Bobby Vo déjà payé (13 camions)</button><button type="button" class="btn btn-compact" onclick="finDejaPayesMemoriser(\'\');render()">Vider</button></div>'
+    + '<div class="hint" style="margin-top:6px">Avec cette liste, l\'état ne contient que le reste à payer. Les feuilles du traitant (lots) ne sont alors pas ajoutées.</div>'
     + '</div><div class="actions"><button class="btn" onclick="closeModal()">Annuler</button><button class="btn btn-primary" onclick="finEtatPaiementExporter()">⬇ Télécharger (Excel)</button></div></div></div>';
 }
+// Camions du 1er lot de Bobby Vo (SICOCOA, 506 166 kg) déjà payés aux coopératives : liste des mails de Bobby Vo (19-20/11/2026) reprise par la Finance (24-26/11/2026), rapprochée par le poids déclaré. Le complément « SCOPAD 6 352 kg » n'a pas de connaissement.
+const FIN_BOBBY_VO_LOT1 = ['SC020284-2026-2-1','SC070554-2026-2-2','SC070027-2026-2-22','SC070827-2026-2-12','SC070027-2026-2-24','SC070879-2026-2-4','SC070827-2026-2-15','SC060560-2026-2-16','SC060560-2026-2-18','SC070827-2026-2-16','SC060560-2026-2-17','SC130134-2026-2-8','SC020226-2026-2-3'];
+function finDejaPayesMemoriser(v){ if (state.modal && state.modal.payload) state.modal.payload.exclure = v; try{ localStorage.setItem('origen_fin_deja_payes', v||''); }catch(e){} }
+function finDejaPayesBobbyVo(){ finDejaPayesMemoriser(FIN_BOBBY_VO_LOT1.join('\n')); render(); }
 function finProcurationCoop(coopId){
   // Procuration = demande dont le nom contient « procuration », avec un fichier soumis (statut soumise / acceptee), ou un fichier déposé.
   const ds = (state.demandesCoop||[]).filter(d=>d.cooperative_id===coopId && /procuration/i.test(String(d.name||'')));
@@ -10188,6 +10196,8 @@ async function finEtatPaiementExporter(){
   const camp = finCampagneId(), campNom = camp ? lotsCampagneNom(camp) : 'toutes campagnes';
   let A = (state.achats||[]).filter(a=>!a.producteur_id && (!camp || (a.campagne_id||'')===camp));
   if (usine) A = A.filter(a=>String(a.usine_dechargement||'').trim().toUpperCase()===usine);
+  const dejaPayes = new Set(String(pl.exclure||'').split(/[\s,;]+/).map(liasseCnNorm).filter(Boolean)); let nExclus = 0;
+  if (dejaPayes.size){ const av = A.length; A = A.filter(a=>!dejaPayes.has(liasseCnNorm(a.connaissement))); nExclus = av - A.length; }
   if (!A.length){ showToast('Aucun connaissement pour cette sélection.'); return; }
   A.sort((x,y)=>String((coopById(x.cooperative_id)||{}).nom||'').localeCompare(String((coopById(y.cooperative_id)||{}).nom||''),'fr') || String(x.date||'').localeCompare(String(y.date||'')) || String(x.connaissement||'').localeCompare(String(y.connaissement||''),'fr',{numeric:true}));
   const ENTETE='FFC55A11', VERT='FFCCFFCC', JAUNE='FFFFF2CC', ROUGE='FFFFE0E0', NOIR={argb:'FF000000'};
@@ -10270,11 +10280,11 @@ async function finEtatPaiementExporter(){
    '2. « Dont non pesés » : connaissements dont le poids net payé par l\'usine n\'est pas encore connu — le montant dû sera complété après pesée.',
    '3. Prix d\'entrée usine '+fmtNum(prix0)+' FCFA/kg, retenue BIC '+String(bic0).replace('.',',')+' FCFA/kg (paramètres de paiement ORIGEN de la campagne). TKM et commission : ceux de chaque connaissement.',
    '3 bis. Document BIC : s\'il est dans le dossier de la coopérative, la retenue BIC n\'est pas appliquée (taux 0) ; sinon elle est appliquée au taux ci-dessus. Un camion déjà saisi dans OBC avec retenue avant le dépôt du document reste retenu (à restituer par « Corriger le BIC »).',
-   '4. Les connaissements refoulés figurent sur la feuille 1 pour mémoire (en rouge) et ne sont pas payés.'].forEach((t,k)=>{ w2.getCell('C'+r2).value=t; w2.getCell('C'+r2).font=F({bold:k===0,italic:k>0}); r2++; });
+   '4. Les connaissements refoulés figurent sur la feuille 1 pour mémoire (en rouge) et ne sont pas payés.'].concat(nExclus ? ['5. RESTE À PAYER : '+nExclus+' connaissement(s) déjà payé(s) ne figurent pas dans cet état (liste « déjà payés » de la fenêtre de téléchargement).'] : []).forEach((t,k)=>{ w2.getCell('C'+r2).value=t; w2.getCell('C'+r2).font=F({bold:k===0,italic:k>0}); r2++; });
   // Si l'usine choisie est celle d'un traitant (loco-magasin) : on ajoute ses feuilles « Paiement traitant » et « Rapprochement ».
   { const st = usine ? lotsSiteParCode(usine) : null, tr = st && st.traitant && !/^coops?\s/i.test(String(st.traitant).trim()) ? String(st.traitant).trim() : null;
-    if (tr){ const d = await finEtatTraitantDonnees(tr, true); if (d) finEtatTraitantFeuilles(wb, d); } }
-  await qcTelechargerClasseur(wb, 'Etat_paiement_cooperatives'+(usine ? '_'+usine : '')+'_'+String(campNom).replace(/[^A-Za-z0-9]+/g,'_')+'_'+new Date().toISOString().slice(0,10)+'.xlsx');
+    if (tr && !nExclus){ const d = await finEtatTraitantDonnees(tr, true); if (d) finEtatTraitantFeuilles(wb, d); } }
+  await qcTelechargerClasseur(wb, 'Etat_paiement_cooperatives'+(nExclus ? '_reste_a_payer' : '')+(usine ? '_'+usine : '')+'_'+String(campNom).replace(/[^A-Za-z0-9]+/g,'_')+'_'+new Date().toISOString().slice(0,10)+'.xlsx');
   showToast('État de paiement téléchargé : '+A.length+' connaissement(s), '+coops.length+' coopérative(s).', 'success');
 }
 function renderFinCoops(){
