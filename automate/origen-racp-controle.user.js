@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ORIGEN ↔ RACP (contrôle des déclarations MultiTrace)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.2.1
+// @version      0.2.2
 // @description  Lit les transactions affichées dans MultiTrace (RACP), ouvre leur détail et les compare avec ORIGEN selon le guide de déclaration (poids net payé, prime, code RA, camion/remorque, dates, pièces jointes, doublons) et dit quelles lignes valider. Lecture seule : ne clique jamais sur Confirmer/Rejeter.
 // @author       ECORIGINE — ORIGEN
 // @match        https://portal.ra.org/*
@@ -16,7 +16,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.2.1';
+  const VERSION = '0.2.2';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/multitrace-controle';
   const PRIME_USD_TONNE = 121.06, PRIME_FCFA_KG = 70;  // prime = 121,06 USD/tonne (= 70 F/kg au cours du 01/10/2026) — vérifié sur RACP : 42 073 kg → 5 093,36 USD
   const TOLERANCE_KG = 1;                              // écart d'arrondi accepté (le poids net payé est exact, RACP arrondit parfois d'1 kg)
@@ -105,7 +105,7 @@
   // Le ticket de pesée fait foi (le Conseil peut se tromper ; ORIGEN peut aussi avoir un poids non corrigé)
   function conseilTicket(o) {
     if (o.ticket_net === null || o.ticket_net === undefined) return ' — le ticket de pesée fait foi : à vérifier sur le ticket joint';
-    return o.ticket_net === o.net ? ' — ORIGEN = ticket de pesée (' + fmt(o.ticket_net) + ' kg) : le ticket fait foi, donc la coopérative/le Conseil doit corriger sur RACP' : ' — ORIGEN (' + fmt(o.net) + ' kg) ≠ ticket de pesée (' + fmt(o.ticket_net) + ' kg) : vérifier le ticket joint et corriger ORIGEN si besoin';
+    return o.ticket_net === o.net ? ' — ORIGEN = ticket de pesée (' + fmt(o.ticket_net) + ' kg) : le ticket fait foi : la déclaration de la coopérative sur RACP est à corriger' : ' — ORIGEN (' + fmt(o.net) + ' kg) ≠ ticket de pesée (' + fmt(o.ticket_net) + ' kg) : vérifier le ticket joint et corriger ORIGEN si besoin';
   }
   function controleDetail(d, l, o) {
     const E = [], X = [], OK = [];
