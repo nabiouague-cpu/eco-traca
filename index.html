@@ -9062,21 +9062,22 @@ function liasseEtat(){
     const k = liasseCnNorm(a.connaissement); vus.add(k);
     const fs = parCn[k]||[], nabi = fs.filter(f=>f.source!=='serge'), serge = fs.filter(f=>f.source==='serge');
     const statut = nabi.length ? 'present' : serge.length ? 'serge' : 'manquant';
-    const T = traitants[traitant] = traitants[traitant] || { traitant, coops:{}, n:0, present:0, serge:0, manquant:0, sansBord:0, cachetAFaire:0, niveauManque:0 };
+    const T = traitants[traitant] = traitants[traitant] || { traitant, coops:{}, n:0, present:0, serge:0, manquant:0, sansBord:0, bordObs:0, cachetAFaire:0, niveauManque:0 };
     const nomCoop = coop ? coop.nom : (a.cooperative_id||'?');
     const K = T.coops[nomCoop] = T.coops[nomCoop] || { coop:nomCoop, usine: ex ? ex.usine : a.usine_dechargement, lignes:[] };
     const bord = bords[k] || null, ca = liasseCachetPourCamion(infoCamions.lots[a.id]), cachetRec = cachets[k] || null;
-    K.lignes.push({ cn:a.connaissement, cle:k, client, date:a.date, kg:Number(a.poids_net_produit)||0, refoulee:!!a.refoulee, statut, bord, fichiers:fs, cachetEtat:ca.etat, cachetCode:ca.code, cachetSource:ca.source, cachetRec });
-    T.n++; T[statut]++; if (statut==='present' && !bord) T.sansBord++;
+    const bordObs = statut==='present' && !!bord && liasseBordObsolete(a, bord);
+    K.lignes.push({ cn:a.connaissement, cle:k, client, date:a.date, kg:Number(a.poids_net_produit)||0, refoulee:!!a.refoulee, statut, bord, bordObs, fichiers:fs, cachetEtat:ca.etat, cachetCode:ca.code, cachetSource:ca.source, cachetRec });
+    T.n++; T[statut]++; if (statut==='present' && !bord) T.sansBord++; if (bordObs) T.bordObs++;
     if (statut==='present'){ if (ca.etat==='attendu' && !cachetRec) T.cachetAFaire++; else if (ca.etat==='niveau' || ca.etat==='mixte') T.niveauManque++; }
   });
   const orphelins = (state.liasseFichiers||[]).filter(f=>f.source!=='serge' && (!liasseCnNorm(f.connaissement||f.nom) || !vus.has(liasseCnNorm(f.connaissement||f.nom))));
   const inventaire = (state.liasseFichiers||[]).reduce((m,f)=>f.vu_le>m?f.vu_le:m, '');
   const som = c=>Object.values(traitants).reduce((t,x)=>t+x[c],0);
-  return { traitants, orphelins, inventaire, total:{ n:achats.length, present:som('present'), serge:som('serge'), manquant:som('manquant'), sansBord:som('sansBord'), cachetAFaire:som('cachetAFaire'), niveauManque:som('niveauManque') } };
+  return { traitants, orphelins, inventaire, total:{ n:achats.length, present:som('present'), serge:som('serge'), manquant:som('manquant'), sansBord:som('sansBord'), bordObs:som('bordObs'), cachetAFaire:som('cachetAFaire'), niveauManque:som('niveauManque') } };
 }
 // Nombre de points à traiter (liasses manquantes + liasses présentes sans bordereau), pour le repère sur l'onglet.
-function liasseAlertes(){ try{ if (!state.liasseCharge) return 0; const T = liasseEtat().total; return T.manquant + T.sansBord + T.cachetAFaire + T.niveauManque; }catch(e){ return 0; } }
+function liasseAlertes(){ try{ if (!state.liasseCharge) return 0; const T = liasseEtat().total; return T.manquant + T.sansBord + (T.bordObs||0) + T.cachetAFaire + T.niveauManque; }catch(e){ return 0; } }
 function lsChip(cls, txt, titre){ return '<span class="ls-chip '+cls+'"'+(titre?' title="'+esc(titre)+'"':'')+'>'+esc(txt)+'</span>'; }
 function liassePastille(statut){
   return statut==='present' ? lsChip('ok','Présent')
@@ -9088,7 +9089,7 @@ function renderLiassesTab(){
   if (!state.liasseCharge){ chargerLiasses().then(()=>render()); return '<div class="ls-vide">Chargement de l\'inventaire des liasses…</div>'; }
   const E = liasseEtat(), T = E.total, filtre = state.liasseTraitant || '';
   const noms = Object.keys(E.traitants).sort(), vueL = state.liasseVue || '';
-  const garde = l=>vueL==='sansliasse' ? l.statut!=='present' : vueL==='sansbord' ? (l.statut==='present' && !l.bord) : vueL==='sanscachet' ? (l.statut==='present' && ((l.cachetEtat==='attendu' && !l.cachetRec) || l.cachetEtat==='niveau' || l.cachetEtat==='mixte')) : true;
+  const garde = l=>vueL==='sansliasse' ? l.statut!=='present' : vueL==='sansbord' ? (l.statut==='present' && !l.bord) : vueL==='bordmaj' ? !!l.bordObs : vueL==='sanscachet' ? (l.statut==='present' && ((l.cachetEtat==='attendu' && !l.cachetRec) || l.cachetEtat==='niveau' || l.cachetEtat==='mixte')) : true;
   const pct = (x,y)=> y>0 ? Math.round(x/y*100) : 0;
   const nCachet = T.cachetAFaire + T.niveauManque;
   const barre3 = (p,m,s,n)=>{ n = n||1; return '<div class="ls-barre" title="'+p+' présentes · '+m+' manquantes'+(s?' · '+s+' chez Serge':'')+'"><i class="ok" style="width:'+(p/n*100)+'%"></i><i class="sg" style="width:'+(s/n*100)+'%"></i><i class="bad" style="width:'+(m/n*100)+'%"></i></div>'; };
@@ -9107,10 +9108,11 @@ function renderLiassesTab(){
     + tuile('ok', 'Liasses présentes', fmtNum(T.present)+' <small>/ '+fmtNum(T.n)+'</small>', pct(T.present,T.n)+' % complètes'+(T.serge ? ' · '+fmtNum(T.serge)+' chez Serge seulement' : ''), barre3(T.present, T.manquant, T.serge||0, T.n), '')
     + tuile(T.manquant ? 'bad' : 'ok', 'Sans liasse', fmtNum(T.manquant), T.manquant ? 'camions sans PDF rangé' : 'Tous les camions ont leur liasse', '', 'sansliasse')
     + tuile(T.sansBord ? 'warn' : 'ok', 'Sans bordereau', fmtNum(T.sansBord), T.sansBord ? 'liasses présentes à compléter' : 'Toutes les liasses ont leur bordereau', '', 'sansbord')
+    + tuile(T.bordObs ? 'warn' : 'ok', 'Bordereaux modifiés', fmtNum(T.bordObs||0), T.bordObs ? 'à remplacer dans la liasse (BIC, prix…)' : 'Tous les bordereaux sont à jour', '', 'bordmaj')
     + tuile(nCachet ? 'warn' : 'ok', 'Cachets RA à régler', fmtNum(nCachet), nCachet ? 'à apposer, ou niveau à renseigner' : 'Tous les cachets sont réglés', '', 'sanscachet')
     + '</div>';
   // --- Filtres
-  const vues = [['','Tout',T.n],['sansliasse','Sans liasse',T.manquant],['sansbord','Sans bordereau',T.sansBord],['sanscachet','Cachet RA à régler',nCachet]];
+  const vues = [['','Tout',T.n],['sansliasse','Sans liasse',T.manquant],['sansbord','Sans bordereau',T.sansBord],['bordmaj','Bordereau à mettre à jour',T.bordObs||0],['sanscachet','Cachet RA à régler',nCachet]];
   html += '<div class="ls-filtres"><div class="ls-seg">'+vues.map(([k,l,n])=>'<button class="'+(vueL===k?'on':'')+'" onclick="state.liasseVue=\''+k+'\';render()">'+l+' <small>'+fmtNum(n)+'</small></button>').join('')+'</div>'
     + '<div class="ls-chips"><button class="'+(filtre?'':'on')+'" onclick="state.liasseTraitant=\'\';render()">Tous les traitants</button>'+noms.map(n=>'<button class="'+(filtre===n?'on':'')+'" onclick="state.liasseTraitant=\''+esc(n)+'\';render()">'+esc(n)+' <small>'+fmtNum(E.traitants[n].n)+'</small></button>').join('')+'</div></div>';
   let nbBlocs = 0;
@@ -9137,7 +9139,7 @@ function renderLiassesTab(){
     });
     html += '</section>';
   });
-  if (vueL && !nbBlocs) html += '<div class="ls-vide ok">✓ '+(vueL==='sansliasse' ? 'Tous les camions ont leur liasse.' : vueL==='sanscachet' ? 'Tous les cachets RA sont réglés.' : 'Toutes les liasses présentes ont leur bordereau.')+'</div>';
+  if (vueL && !nbBlocs) html += '<div class="ls-vide ok">✓ '+(vueL==='sansliasse' ? 'Tous les camions ont leur liasse.' : vueL==='sanscachet' ? 'Tous les cachets RA sont réglés.' : vueL==='bordmaj' ? 'Tous les bordereaux des liasses sont à jour.' : 'Toutes les liasses présentes ont leur bordereau.')+'</div>';
   if (!filtre && E.orphelins.length){
     html += '<section class="ls-tr"><header><h4>Fichiers rangés sans camion correspondant</h4><div class="ls-tr-c"><span class="ls-n warn"><b>'+fmtNum(E.orphelins.length)+'</b> fichier'+(E.orphelins.length>1?'s':'')+'</span></div></header><div class="ls-coop-b"><div class="hint" style="margin:0 0 8px">Le nom ne contient pas de numéro de connaissement reconnu, ou ce numéro n\'est pas dans les déchargements.</div>'
       + '<div class="ls-scroll"><table class="ls-tb"><thead><tr><th>Dossier</th><th>Fichier</th><th>Modifié le</th></tr></thead><tbody>'
@@ -9147,6 +9149,7 @@ function renderLiassesTab(){
 }
 function liasseBordCellule(l){
   if (l.statut!=='present') return '<span class="hint">—</span>';
+  if (l.bordObs) return lsChip('warn','À mettre à jour','Le bordereau a changé depuis son ajout (BIC, prix, poids…) : « Mettre à jour dans OneDrive » remplace la première page')+' <a href="#" class="ls-lien" onclick="liasseBordMarquer(\''+l.cle+'\',true);return false" title="Ne plus signaler : le bordereau de la liasse est bon">déjà à jour</a>';
   if (l.bord) return lsChip('ok','Ajouté',(l.bord.source==='manuel'?'Marqué à la main':'Ajouté par ORIGEN')+(l.bord.ajoute_le?' le '+dateFr(String(l.bord.ajoute_le).slice(0,10)):''))+' <a href="#" class="ls-lien" onclick="liasseBordMarquer(\''+l.cle+'\',false);return false" title="Remettre « sans bordereau »">retirer</a>';
   return lsChip('warn','À ajouter')+' <a href="#" class="ls-lien" onclick="liasseBordMarquer(\''+l.cle+'\',true);return false" title="Le PDF contient déjà son bordereau">déjà fait</a>';
 }
@@ -9284,8 +9287,8 @@ async function liasseBordereauxOneDrive(auto){
       cibles.push({ l, f:fs[0], P });
     })));
     if (!cibles.length){ if (!auto){ showToast('Rien à ajouter : tous les bordereaux et cachets RA sont en place.', 'success'); if (avert.length){ state.modal = { type:'liasseBordRapport', payload:{ ok:[], ignores:[], avert, mode:'onedrive' } }; render(); } } return; }
-    const nB = cibles.filter(c=>c.P.b).length, nC = cibles.filter(c=>c.P.code).length;
-    if (!auto && !confirm('Mettre à jour '+cibles.length+' liasse'+(cibles.length>1?'s':'')+' dans OneDrive ('+nB+' bordereau'+(nB>1?'x':'')+' à ajouter en première page, '+nC+' cachet'+(nC>1?'s':'')+' RA à apposer sur toutes les pages) ? Même nom de fichier ; l\'ancienne version reste dans l\'historique OneDrive.')) return;
+    const nB = cibles.filter(c=>c.P.b).length, nC = cibles.filter(c=>c.P.code).length, nR = cibles.filter(c=>c.P.remplacer).length;
+    if (!auto && !confirm('Mettre à jour '+cibles.length+' liasse'+(cibles.length>1?'s':'')+' dans OneDrive ('+nB+' bordereau'+(nB>1?'x':'')+' en première page'+(nR ? ' dont '+nR+' à REMPLACER (bordereau modifié depuis son ajout)' : '')+', '+nC+' cachet'+(nC>1?'s':'')+' RA à apposer sur toutes les pages) ? Même nom de fichier ; l\'ancienne version reste dans l\'historique OneDrive.')) return;
     state.liasseBordEnCours = true;
     const L = await chargerPdfLib(), ok = [], pris = [], prisC = [];
     for (let i=0; i<cibles.length; i++){
@@ -9297,14 +9300,14 @@ async function liasseBordereauxOneDrive(auto){
         if (P.raisonBord && P.code) avert.push({ nom:f.nom, raison:'bordereau non ajouté : '+P.raisonBord });
         if (P.avert) avert.push({ nom:f.nom, raison:P.avert });
         if (r.autreCachet) avert.push({ nom:f.nom, raison:'un autre cachet est déjà dans ce PDF ('+r.autreCachet+') : laissé tel quel, à vérifier' });
-        if (r.bordDeja) pris.push({ connaissement:l.cle, nom:f.nom, source:'origen', taille_apres:buf.byteLength });
+        if (r.bordDeja) pris.push({ connaissement:l.cle, nom:f.nom, source:'origen', taille_apres:buf.byteLength, empreinte:null, ajoute_le:new Date().toISOString() });
         if (r.cachetDeja) prisC.push({ connaissement:l.cle, cachet:LIASSE_CACHETS[P.code], nom:f.nom, source:'origen' });
         if (!r.sortie){ ignores.push({ nom:f.nom, raison:'déjà fait dans le PDF : noté dans le suivi' }); continue; }
         const rep = await graphRemplacer(f.id, r.sortie);
         if (rep && rep.size && Number(rep.size)!==r.sortie.length) throw new Error('la taille du fichier enregistré ne correspond pas');
-        if (r.bord) pris.push({ connaissement:l.cle, nom:f.nom, source:'origen', taille_apres:r.sortie.length });
+        if (r.bord) pris.push({ connaissement:l.cle, nom:f.nom, source:'origen', taille_apres:r.sortie.length, empreinte:P.emp||null, ajoute_le:new Date().toISOString() });
         if (r.cachet) prisC.push({ connaissement:l.cle, cachet:LIASSE_CACHETS[P.code], nom:f.nom, source:'origen' });
-        ok.push({ nom:f.nom, bord:r.bord, cachet:r.cachet ? P.code : '' });
+        ok.push({ nom:f.nom, bord:r.bord, rempl:!!r.bordRemplace, cachet:r.cachet ? P.code : '' });
       }catch(e){ ignores.push({ nom:f.nom, raison:(e && e.message ? e.message : String(e)) }); }
     }
     await liasseEnregistrerSuivi(pris, prisC);
@@ -9351,16 +9354,35 @@ function liasseCachetTracer(L, page, police, code){
   ligne(label, 13*s, bh/2-5*s);
   ligne('ECORIGINE SA', 7*s, 6*s);
 }
+// Empreinte du bordereau : change dès qu'un chiffre ou une mention du bordereau change (BIC, prix, poids, TKM, avance…). Gardée dans liasse_bordereaux.empreinte au moment de l'ajout.
+function liasseBordEmpreinte(b){
+  const o = [b.connaissement,b.fournisseur,b.agrement,b.dateDechargement,b.typeCacao,b.usine,b.netPaye,b.netLivre,b.sacsDecharges,b.sacsAcceptes,b.prix,b.tauxBic,b.retBic,b.revolving,b.commission,b.tkm,b.montantBrut,b.net,b.netExact].map(x=>x==null?'':x).join('|');
+  let h = 5381; for (let i=0;i<o.length;i++) h = ((h*33) ^ o.charCodeAt(i)) >>> 0;
+  return h.toString(36)+'.'+o.length;
+}
+// Le bordereau déjà mis en première page est-il dépassé ? (seulement s'il a été ajouté par ORIGEN : un bordereau « marqué à la main » n'est jamais touché)
+function liasseBordObsolete(a, bord){
+  try{
+    if (!bord || bord.source!=='origen' || !a || a.refoulee) return false;
+    const b = bordereauReceptionData(a); if (b.manque==='prix') return false;
+    if (bord.empreinte) return bord.empreinte!==liasseBordEmpreinte(b);
+    // Ajouté avant le suivi par empreinte : on ne sait comparer que pour le BIC (présent ou restitué après l'ajout du bordereau)
+    const bs = bicStatut(a); if (!(bs.exempte || bs.restitue) || !bord.ajoute_le) return false;
+    const rec = bicDocCoop(a.cooperative_id), depuis = [BIC_REGLE_DEPUIS, String((rec && rec.soumis_le)||'').slice(0,19)].sort().pop();
+    return String(bord.ajoute_le).slice(0,19) < depuis;
+  }catch(e){ return false; }
+}
 // Choisit ce qu'il faut ajouter à une liasse : bordereau (sauf s'il y est déjà) et cachet RA (si le niveau est connu et qu'il n'est pas déjà apposé).
 // Cachet RA suspendu : en attente du modèle de cachet de Nabi (le premier dessin a été refusé). Passer à true seulement quand le modèle est intégré.
 const LIASSE_CACHET_ACTIF = false;
 function liassePreparer(l, a, bordFait){
   const out = { b:null, code:'', raisonBord:'', avert:'' };
-  if (!bordFait){
+  const remplacer = !!(bordFait && l && l.bordObs);
+  if (!bordFait || remplacer){
     if (!a) out.raisonBord = 'camion introuvable dans la campagne en cours';
     else if (a.refoulee) out.raisonBord = 'camion refoulé : pas de bordereau';
     else if (!(Number(a.poids_net_produit)>0)) out.raisonBord = 'pas encore pesé à l\'usine : pas de bordereau';
-    else { const b = bordereauReceptionData(a); if (b.manque==='prix') out.raisonBord = 'prix d\'entrée usine de la campagne à renseigner'; else out.b = b; }
+    else { const b = bordereauReceptionData(a); if (b.manque==='prix') out.raisonBord = 'prix d\'entrée usine de la campagne à renseigner'; else { out.b = b; out.emp = liasseBordEmpreinte(b); out.remplacer = remplacer; } }
   } else out.raisonBord = 'doublon : cette liasse a déjà son bordereau';
   if (!LIASSE_CACHET_ACTIF) return out;
   if (l && l.cachetEtat==='attendu' && !l.cachetRec && !(a && a.refoulee)) out.code = l.cachetCode;
@@ -9372,17 +9394,24 @@ async function liasseTraiterPdf(L, buf, P){
   const doc = await L.PDFDocument.load(buf, { ignoreEncryption:true, updateMetadata:false });
   const mots = doc.getKeywords() || '', mCach = (mots.match(/ORIGEN-CACHET-(SEG|MB|IP)/)||[])[1] || '';
   const r = { sortie:null, bord:false, bordDeja:false, cachet:false, cachetDeja:false, autreCachet:'' };
-  const veutBord = !!P.b, aBord = mots.indexOf(LIASSE_MARQUE_BORDEREAU)>=0;
-  if (veutBord && aBord) r.bordDeja = true;
+  const veutBord = !!P.b, aBord = mots.indexOf(LIASSE_MARQUE_BORDEREAU)>=0, remplacer = veutBord && aBord && !!P.remplacer;
+  if (veutBord && aBord && !remplacer) r.bordDeja = true;
   const veutCachet = !!P.code;
   if (veutCachet && mCach===P.code) r.cachetDeja = true; else if (veutCachet && mCach) r.autreCachet = 'RA '+LIASSE_CACHETS[mCach];
-  const faireBord = veutBord && !aBord, faireCachet = veutCachet && !mCach;
+  const faireBord = veutBord && (!aBord || remplacer), faireCachet = veutCachet && !mCach;
   if (!faireBord && !faireCachet) return r;
   const marques = [];
   if (faireBord){
+    if (remplacer){
+      // Le bordereau a changé : on retire l'ancienne page 1 (celle qu'ORIGEN a ajoutée, repérée par le mot-clé interne) et on remet la nouvelle. Garde-fou : une page au format du bordereau et au moins une autre page derrière.
+      const p0 = doc.getPage(0), sz = p0.getSize();
+      if (doc.getPageCount()<2 || Math.abs(sz.width-612)>3 || Math.abs(sz.height-792)>3) throw new Error('la première page n\'est pas le bordereau ajouté par ORIGEN : liasse laissée telle quelle');
+      doc.removePage(0); r.bordRemplace = true;
+    }
     const img = await doc.embedJpg(await liasseBordereauImage(P.b));
     const page = doc.insertPage(0, [612,792]); page.drawImage(img, { x:0, y:0, width:612, height:792 });
-    marques.push(LIASSE_MARQUE_BORDEREAU); r.bord = true;
+    if (!remplacer) marques.push(LIASSE_MARQUE_BORDEREAU);
+    r.bord = true;
   }
   const codeDoc = faireCachet ? P.code : mCach;
   if (codeDoc){
@@ -9390,7 +9419,7 @@ async function liasseTraiterPdf(L, buf, P){
     if (faireCachet){ pages.forEach(pg=>liasseCachetTracer(L, pg, police, codeDoc)); marques.push(LIASSE_MARQUE_CACHET+codeDoc); r.cachet = true; }
     else liasseCachetTracer(L, pages[0], police, codeDoc);   // cachet déjà sur les autres pages : on marque seulement la page de bordereau ajoutée
   }
-  doc.setKeywords([(mots ? mots+' ' : '')+marques.join(' ')]);
+  doc.setKeywords([((mots ? mots+' ' : '')+marques.join(' ')).trim()]);
   r.sortie = await doc.save();
   return r;
 }
@@ -9451,12 +9480,12 @@ async function liasseBordereauxLancer(fichiers){
         if (P.avert) avert.push({ nom:f.name, raison:P.avert });
         if (r.autreCachet) avert.push({ nom:f.name, raison:'un autre cachet est déjà dans ce PDF ('+r.autreCachet+') : laissé tel quel, à vérifier' });
         if (bords[k] && P.code && bords[k].source==='origen' && !r.bord){ /* le bordereau est dans le suivi : rien à faire */ }
-        if (r.bordDeja) pris.push({ connaissement:k, nom:f.name, source:'origen', taille_apres:f.size });
+        if (r.bordDeja) pris.push({ connaissement:k, nom:f.name, source:'origen', taille_apres:f.size, empreinte:null, ajoute_le:new Date().toISOString() });
         if (r.cachetDeja) prisC.push({ connaissement:k, cachet:LIASSE_CACHETS[P.code], nom:f.name, source:'origen' });
         if (!r.sortie){ ignores.push({ nom:f.name, raison:'déjà fait dans le PDF : noté dans le suivi' }); continue; }
         zip.file(f.name, r.sortie, { compression:'STORE' }); vus.add(k);
-        ok.push({ nom:f.name, bord:r.bord, cachet:r.cachet ? P.code : '' });
-        if (r.bord) pris.push({ connaissement:k, nom:f.name, source:'origen', taille_apres:r.sortie.length });
+        ok.push({ nom:f.name, bord:r.bord, rempl:!!r.bordRemplace, cachet:r.cachet ? P.code : '' });
+        if (r.bord) pris.push({ connaissement:k, nom:f.name, source:'origen', taille_apres:r.sortie.length, empreinte:P.emp||null, ajoute_le:new Date().toISOString() });
         if (r.cachet) prisC.push({ connaissement:k, cachet:LIASSE_CACHETS[P.code], nom:f.name, source:'origen' });
         const ex = inv[k]||[]; if (ex.length && !ex.some(x=>x.nom===f.name && Number(x.taille)===f.size)) avert.push({ nom:f.name, raison:'une liasse existe déjà dans le dossier pour ce camion sous un autre nom ou une autre taille : vérifie qu\'il n\'y a pas de doublon' });
       }catch(e){ ignores.push({ nom:f.name, raison:'PDF illisible ou protégé ('+(e && e.message ? e.message : e)+')' }); }
@@ -9468,9 +9497,9 @@ async function liasseBordereauxLancer(fichiers){
   if (ok.length || ignores.length || avert.length){ state.modal = { type:'liasseBordRapport', payload:{ ok, ignores, avert } }; render(); }
 }
 function renderLiasseBordRapportModal(m){
-  const p = m.payload, nB = p.ok.filter(x=>x.bord).length, nC = p.ok.filter(x=>x.cachet).length;
+  const p = m.payload, nB = p.ok.filter(x=>x.bord).length, nR = p.ok.filter(x=>x.rempl).length, nC = p.ok.filter(x=>x.cachet).length;
   return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal"><h3>Liasses mises à jour</h3><div id="modal-fields">'
-    + (p.ok.length ? '<p><b style="color:#1F6E5C">'+p.ok.length+' liasse'+(p.ok.length>1?'s':'')+'</b> mise'+(p.ok.length>1?'s':'')+' à jour, même nom de fichier : <b>'+nB+'</b> bordereau'+(nB>1?'x':'')+' en première page, <b>'+nC+'</b> cachet'+(nC>1?'s':'')+' RA sur toutes les pages. '+(p.mode==='onedrive' ? 'Les PDF ont été remplacés directement dans OneDrive (l\'ancienne version reste dans l\'historique du fichier).' : 'Le ZIP vient d\'être téléchargé : remets ces fichiers dans le dossier de la liasse, à la place des anciens.')+'</p>' : '<p><b>Aucun fichier modifié.</b></p>')
+    + (p.ok.length ? '<p><b style="color:#1F6E5C">'+p.ok.length+' liasse'+(p.ok.length>1?'s':'')+'</b> mise'+(p.ok.length>1?'s':'')+' à jour, même nom de fichier : <b>'+nB+'</b> bordereau'+(nB>1?'x':'')+' en première page'+(nR ? ' (dont <b>'+nR+'</b> remplacé'+(nR>1?'s':'')+' : bordereau modifié)' : '')+', <b>'+nC+'</b> cachet'+(nC>1?'s':'')+' RA sur toutes les pages. '+(p.mode==='onedrive' ? 'Les PDF ont été remplacés directement dans OneDrive (l\'ancienne version reste dans l\'historique du fichier).' : 'Le ZIP vient d\'être téléchargé : remets ces fichiers dans le dossier de la liasse, à la place des anciens.')+'</p>' : '<p><b>Aucun fichier modifié.</b></p>')
     + ((p.avert||[]).length ? '<p style="margin-top:10px"><b style="color:#B25E00">À vérifier ('+p.avert.length+')</b></p><table class="data-table" style="width:100%"><tbody>'+p.avert.map(x=>'<tr><td>'+esc(x.nom)+'</td><td class="hint">'+esc(x.raison)+'</td></tr>').join('')+'</tbody></table>' : '')
     + (p.ignores.length ? '<p style="margin-top:10px"><b style="color:#B42318">'+p.ignores.length+' laissé'+(p.ignores.length>1?'s':'')+' tel'+(p.ignores.length>1?'s':'')+' quel</b></p><table class="data-table" style="width:100%"><thead><tr><th>Fichier</th><th>Raison</th></tr></thead><tbody>'+p.ignores.map(x=>'<tr><td>'+esc(x.nom)+'</td><td class="hint">'+esc(x.raison)+'</td></tr>').join('')+'</tbody></table>' : '')
     + '</div><div class="actions"><button class="btn btn-primary" onclick="closeModal()">Fermer</button></div></div></div>';
