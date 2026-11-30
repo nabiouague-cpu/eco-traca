@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Elijah — contrôle des déclarations RACP (ORIGEN)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.4.0
+// @version      0.4.1
 // @description  Fait des tours réguliers sur MultiTrace (RACP), envoie ses verdicts à ORIGEN (onglet Déclaration) et confirme sur RACP uniquement les lignes que Nabi a demandées. Lit les transactions affichées dans MultiTrace (RACP), ouvre leur détail et les compare avec ORIGEN selon le guide de déclaration (poids net payé, prime, code RA, camion/remorque, dates, pièces jointes, doublons) et dit quelles lignes valider. Lecture seule : ne clique jamais sur Confirmer/Rejeter.
 // @author       ECORIGINE — ORIGEN
 // @match        https://portal.ra.org/*
@@ -18,7 +18,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.4.0';
+  const VERSION = '0.4.1';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/multitrace-controle';
   const API2 = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/racp-declarations';   // tours, ordres de validation
   const PRIME_USD_TONNE = 121.06, PRIME_FCFA_KG = 70;  // prime = 121,06 USD/tonne (= 70 F/kg au cours du 01/10/2026) — vérifié sur RACP : 42 073 kg → 5 093,36 USD
@@ -282,9 +282,9 @@
     p.querySelector('#or-go').onclick = controler; p.querySelector('#or-rap').onclick = rapportAnomalies; p.querySelector('#or-man').onclick = chercherManquants;
     p.querySelector('#or-copy').onclick = () => { try { navigator.clipboard.writeText(dernierRapport); p.querySelector('#or-res').insertAdjacentHTML('afterbegin', '<div style="color:#1F6E5C">Rapport copié.</div>'); } catch (e) { /* ignoré */ } };
     const cT = p.querySelector('#or-tours'), sI = p.querySelector('#or-int'), cE = p.querySelector('#or-essai');
-    cT.checked = GM_getValue('tours', 'oui') === 'oui'; sI.value = String(GM_getValue('intervalle', 10)); cE.checked = essaiActif();
+    cT.checked = GM_getValue('tours', 'oui') === 'oui'; sI.value = String(GM_getValue('intervalle', 5)); cE.checked = essaiActif();
     cT.onchange = () => { GM_setValue('tours', cT.checked ? 'oui' : 'non'); majEtat(); };
-    sI.onchange = () => { GM_setValue('intervalle', parseInt(sI.value, 10) || 10); majEtat(); };
+    sI.onchange = () => { GM_setValue('intervalle', parseInt(sI.value, 10) || 5); majEtat(); };
     cE.onchange = () => {
       if (!cE.checked && !window.confirm('Désactiver l’essai à blanc ?\n\nElijah cliquera réellement « Confirmer » sur RACP pour les lignes que tu demandes dans ORIGEN. Une confirmation RACP est définitive.')) { cE.checked = true; return; }
       GM_setValue('essai', cE.checked ? 'oui' : 'non'); majEtat();
@@ -490,7 +490,7 @@
   }
   function majEtat() {
     const e = document.getElementById('or-etat'); if (!e) return;
-    const on = GM_getValue('tours', 'oui') === 'oui', m = parseInt(GM_getValue('intervalle', 10), 10) || 10;
+    const on = GM_getValue('tours', 'oui') === 'oui', m = parseInt(GM_getValue('intervalle', 5), 10) || 5;
     const reste = Math.max(0, Math.round((dernierTour + m * 60000 - Date.now()) / 60000));
     e.textContent = (on ? 'Prochain tour dans ~' + reste + ' min. ' : 'Tours automatiques arrêtés. ') + (essaiActif() ? 'Mode essai : aucun clic « Confirmer ».' : 'MODE RÉEL : les validations demandées sont cliquées.') + (messageRobot ? ' · ' + messageRobot : '');
   }
@@ -499,7 +499,7 @@
       const p = document.getElementById('origen-racp'); if (!p || occupe || !GM_getValue('token', '')) return;
       majEtat();
       if (GM_getValue('tours', 'oui') !== 'oui') return;
-      const m = parseInt(GM_getValue('intervalle', 10), 10) || 10;
+      const m = parseInt(GM_getValue('intervalle', 5), 10) || 5;
       if (Date.now() - dernierTour < m * 60000) return;
       if (Date.now() - derniereAct < 30000) return;     // tu es en train d’utiliser la page : on ne la rafraîchit pas sous tes doigts
       if (document.activeElement && /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName) && document.activeElement.closest('#origen-racp') === null && Date.now() - derniereAct < 120000) return;
