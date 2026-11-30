@@ -36387,6 +36387,129 @@ function declTableau(lignes, vue){
   });
   return h + '</tbody></table></div>';
 }
+// ===== Analyse d'un rapport d'anomalies d'Elijah (fichier CSV) : début =====
+// Elijah télécharge un rapport « Anomalies_declarations_RACP_<date>.csv » (une ligne par anomalie). ORIGEN le lit lui-même, regroupe par transaction,
+// dit QUI doit agir (la coopérative sur RACP, ORIGEN de notre côté, ou à examiner) et écrit la correction exacte à demander.
+function declCsvLire(texte){
+  const t = String(texte||'').replace(/^﻿/,''); const out = []; let row = [], cur = '', q = false;
+  for (let i=0;i<t.length;i++){ const c = t[i];
+    if (q){ if (c==='"'){ if (t[i+1]==='"'){ cur += '"'; i++; } else q = false; } else cur += c; }
+    else if (c==='"') q = true;
+    else if (c===';'){ row.push(cur); cur = ''; }
+    else if (c==='\n' || c==='\r'){ if (c==='\r' && t[i+1]==='\n') i++; row.push(cur); cur = ''; if (row.length>1 || row[0]!=='') out.push(row); row = []; }
+    else cur += c;
+  }
+  if (cur!=='' || row.length){ row.push(cur); out.push(row); }
+  if (out.length<2) return [];
+  const h = out[0].map(x=>x.trim());
+  return out.slice(1).map(r=>{ const o = {}; h.forEach((k,i)=>{ o[k] = (r[i]||'').trim(); }); return o; });
+}
+function declAlnum(x){ return String(x||'').toUpperCase().replace(/[^A-Z0-9]/g,''); }
+function declNb(x){ const v = parseFloat(String(x||'').replace(/[\s ]/g,'').replace(',','.')); return isNaN(v) ? null : v; }
+// Une ligne du rapport -> { type, acteur: coop|origen|ecorigine|aucun, titre, correction, faux, horsCampagne }
+function declClasser(r){
+  const a = r['Anomalie']||'', niv = r['Niveau']||'', conn = r['Connaissement']||'';
+  const volR = declNb(r['Volume RACP (kg)']), net = declNb(r['Poids net payé ORIGEN (kg)']), tick = declNb(r['Poids ticket ORIGEN (kg)']);
+  const base = { rubrique: r['Rubrique du guide']||'', texte: a, faux:false, horsCampagne:false };
+  const nb = n=>n==null ? '?' : Math.round(n).toLocaleString('fr-FR').replace(/ /g,' ');
+  let m;
+  if (/^Connaissement inconnu d’ORIGEN/.test(a)){
+    const an = /^SC\d+-(\d{4})-/i.exec(conn);
+    if (an && Number(an[1])<2026) return Object.assign(base, { type:'campagne_precedente', acteur:'aucun', horsCampagne:true, titre:'Campagne '+an[1]+' : ORIGEN ne suit que 2026-2027', correction:'' });
+    return Object.assign(base, { type:'inconnu', acteur:'origen', titre:'Connaissement inconnu d’ORIGEN (ou sans poids net payé)', correction:'Vérifier que ce camion existe dans ORIGEN avec un poids net payé' });
+  }
+  if ((m = /^GSCN « (.*?) » ≠ camion\/remorque d’ORIGEN « (.*?)\s*\/\s*(.*?)\s*»/.exec(a))){
+    const lu = String(m[1]).toUpperCase().replace(/[^A-Z0-9/]/g,''), veh = declAlnum(m[2]), rem = declAlnum(m[3]);
+    const att = rem ? veh+'/'+rem : veh;
+    if (lu === veh+'/'+rem) return Object.assign(base, { type:'gscn', acteur:'aucun', faux:true, titre:'Plaques identiques (seuls les tirets et espaces diffèrent)', correction:'' });
+    if (lu === veh && (!rem || rem===veh)) return Object.assign(base, { type:'gscn_seul', acteur:'ecorigine', titre:'GSCN : seul le camion est indiqué ('+m[1]+') alors qu’ORIGEN a '+(rem ? 'la même plaque en remorque' : 'aucune remorque'), correction:'Dis si un GSCN avec le camion seul est accepté' });
+    return Object.assign(base, { type:'gscn', acteur:'coop', titre:'GSCN : « '+m[1]+' » au lieu de « '+att+' »', correction:'GSCN : remplacer « '+m[1]+' » par « '+att+' »' });
+  }
+  if (/^Volume commercé .* ≠ poids net payé ORIGEN/.test(a)){
+    if (tick!=null && net!=null && tick===net) return Object.assign(base, { type:'volume', acteur:'coop', titre:'Volume déclaré '+nb(volR)+' kg, ticket de pesée '+nb(tick)+' kg', correction:'Volume commercé : remplacer '+nb(volR)+' kg par '+nb(tick)+' kg (poids du ticket de pesée)' });
+    return Object.assign(base, { type:'volume_origen', acteur:'origen', titre:'Ticket '+nb(tick)+' kg ≠ poids net payé ORIGEN '+nb(net)+' kg', correction:'Vérifier le ticket joint et corriger ORIGEN d’abord' });
+  }
+  if ((m = /^ORIGEN note une déclaration RA le (\S+), RACP indique le (\S+)/.exec(a))) return Object.assign(base, { type:'date_ra', acteur:'ecorigine', titre:'Date de déclaration : ORIGEN '+m[1]+', RACP '+m[2], correction:'Vérifier la date de déclaration RA enregistrée dans ORIGEN' });
+  if (/ventes pour ce connaissement/.test(a)) return Object.assign(base, { type:'ventes', acteur:'ecorigine', titre:a, correction:'Rien à corriger si le net est conforme (annulation passée)' });
+  return Object.assign(base, { type:'autre', acteur: niv==='ERREUR' ? 'coop' : 'ecorigine', titre:a, correction: r['Que faire']||'' });
+}
+// Lignes du rapport -> une entrée par transaction
+function declAnalyserRapport(rows){
+  const par = {};
+  (rows||[]).forEach(r=>{
+    const id = r['N° transaction']; if (!id) return;
+    const t = par[id] = par[id] || { id, conn:r['Connaissement']||'', coop:r['Coopérative (RACP)']||'', statut:r['Statut RACP']||'', volume:declNb(r['Volume RACP (kg)']), anos:[] };
+    const c = declClasser(r); if (!t.anos.some(x=>x.texte===c.texte)) t.anos.push(c);
+  });
+  const T = Object.values(par);
+  T.forEach(t=>{
+    t.reelles = t.anos.filter(a=>!a.faux && !a.horsCampagne); t.faux = t.anos.filter(a=>a.faux); t.horsCampagne = t.anos.some(a=>a.horsCampagne);
+    t.acteur = t.reelles.some(a=>a.acteur==='coop') ? 'coop' : t.reelles.some(a=>a.acteur==='origen') ? 'origen' : t.reelles.length ? 'ecorigine' : (t.horsCampagne ? 'hors' : 'ok');
+  });
+  return T;
+}
+function declMessageCoop(coop, lignes){
+  return 'Bonjour,\n\nVoici les corrections à apporter à vos déclarations « '+coop+' » sur RACP, avant que nous puissions les confirmer :\n\n'
+    + lignes.map(t=>t.reelles.filter(a=>a.acteur==='coop').map(a=>'- Transaction n° '+t.id+' (connaissement '+t.conn+') : '+a.correction+'.').join('\n')).join('\n')
+    + '\n\nMerci de corriger puis de nous prévenir.\n\nCordialement,\nECORIGINE';
+}
+// ===== Analyse d'un rapport d'anomalies d'Elijah (fichier CSV) : fin =====
+async function declRapportCharger(input){
+  const f = input && input.files && input.files[0]; if (!f) return;
+  try{
+    const rows = declCsvLire(await f.text());
+    if (!rows.length || !('N° transaction' in rows[0]) || !('Anomalie' in rows[0])){ showToast('Ce fichier n\'est pas un rapport d\'anomalies d\'Elijah.'); return; }
+    const T = declAnalyserRapport(rows);
+    state.declRapport = { nom:f.name, nbLignes:rows.length, T, coops:[] };
+  }catch(e){ showToast('Lecture impossible : '+((e&&e.message)||e)); }
+  input.value = ''; render();
+}
+function declRapportFermer(){ state.declRapport = null; render(); }
+function declRapportCopier(i){
+  const R = state.declRapport; const g = R && R.coops[i]; if (!g) return;
+  const txt = declMessageCoop(g.nom, g.T);
+  try{ navigator.clipboard.writeText(txt).then(()=>showToast('Message copié : colle-le dans ton mail ou WhatsApp.','success')); }catch(e){ prompt('Message à envoyer :', txt); }
+}
+function declRapportCsv(){
+  const R = state.declRapport; if (!R) return;
+  const q = x=>'"'+String(x==null?'':x).replace(/"/g,'""')+'"';
+  const who = { coop:'Coopérative (RACP)', origen:'ORIGEN (nous)', ecorigine:'À examiner (nous)', aucun:'Hors campagne' };
+  const rows = [['N° transaction','Connaissement','Coopérative','Statut RACP','Qui doit agir','Problème','Correction à faire']];
+  R.T.forEach(t=>t.anos.forEach(a=>rows.push([t.id,t.conn,t.coop,t.statut,a.faux?'Fausse alerte (aucune action)':(who[a.acteur]||''),a.titre,a.correction])));
+  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['﻿'+rows.map(r=>r.map(q).join(';')).join('\r\n')],{type:'text/csv;charset=utf-8'}));
+  a.download = 'Analyse_rapport_declarations_'+new Date().toISOString().slice(0,10)+'.csv'; document.body.appendChild(a); a.click(); a.remove();
+}
+function declRapportHtml(){
+  const R = state.declRapport; if (!R) return '';
+  const aConf = R.T.filter(t=>t.statut==='A confirmer'), deja = R.T.filter(t=>t.statut!=='A confirmer');
+  const nCoop = aConf.filter(t=>t.acteur==='coop'), nOri = aConf.filter(t=>t.acteur==='origen'), nEx = aConf.filter(t=>t.acteur==='ecorigine'), nOk = aConf.filter(t=>t.acteur==='ok'), nHors = aConf.filter(t=>t.acteur==='hors');
+  const bloc = (couleur, titre, corps)=>'<div style="border:1.5px solid '+couleur+';border-radius:12px;padding:12px 14px;margin-bottom:10px;background:var(--surface)"><div style="font-weight:700;margin-bottom:6px">'+titre+'</div>'+corps+'</div>';
+  const ligne = (t, a)=>'<div style="padding:3px 0;border-top:1px solid var(--border)"><b>'+esc(t.conn)+'</b> <span class="hint" style="margin:0">· n° '+esc(t.id)+' · '+fmtNum(t.volume||0)+' kg</span><br>'+esc(a)+'</div>';
+  let h = '<div style="border:1.5px solid var(--accent);border-radius:14px;padding:14px 16px;margin-bottom:14px;background:var(--surface-2)">'
+    + '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:8px"><h4 style="margin:0;flex:1">Analyse du rapport <small style="font-weight:600;color:var(--ink-faint)">'+esc(R.nom)+'</small></h4>'
+    + '<button class="btn" onclick="declRapportCsv()">⬇ Télécharger l\'analyse (Excel)</button><button class="btn" onclick="declRapportFermer()">Fermer</button></div>'
+    + '<p style="margin:0 0 10px">'+fmtNum(R.nbLignes)+' anomalies sur '+fmtNum(R.T.length)+' transactions. <b>À confirmer : '+aConf.length+'</b> — '
+    + fmtNum(nCoop.length)+' à corriger par la coopérative, '+fmtNum(nOri.length)+' à vérifier côté ORIGEN, '+fmtNum(nEx.length)+' à examiner, '+fmtNum(nOk.length)+' sans anomalie réelle. <b>Déjà confirmées : '+deja.length+'</b>'+(R.T.some(t=>t.horsCampagne) ? ' (dont '+R.T.filter(t=>t.horsCampagne).length+' d\'une campagne précédente)' : '')+'.</p>';
+  // coopératives : un bloc par coopérative avec le message à envoyer
+  const parCoop = {}; nCoop.forEach(t=>{ (parCoop[t.coop] = parCoop[t.coop]||[]).push(t); });
+  R.coops = Object.keys(parCoop).sort().map(n=>({ nom:n, T:parCoop[n] }));
+  R.coops.forEach((g,i)=>{
+    h += bloc('var(--danger)', '🟥 '+esc(g.nom)+' — à corriger sur RACP par la coopérative <button class="btn btn-primary btn-compact" style="margin-left:8px" onclick="declRapportCopier('+i+')">Copier le message à envoyer</button>',
+      g.T.map(t=>t.reelles.filter(a=>a.acteur==='coop').map(a=>ligne(t,a.correction)).join('')).join(''));
+  });
+  if (nOri.length) h += bloc('var(--warn)', '🟧 Côté ORIGEN — à vérifier chez nous', nOri.map(t=>t.reelles.filter(a=>a.acteur==='origen').map(a=>ligne(t,a.titre+' — '+a.correction)).join('')).join(''));
+  if (nEx.length) h += bloc('var(--warn)', '🟧 À examiner', nEx.map(t=>t.reelles.map(a=>ligne(t,a.titre+(a.correction?' — '+a.correction:''))).join('')).join(''));
+  if (nOk.length) h += bloc('var(--ok)', '🟩 Plus aucune anomalie réelle ('+nOk.length+') — à valider', '<div class="hint" style="margin:0 0 4px">Les anomalies de ces lignes étaient de fausses alertes (plaques écrites avec ou sans tirets). Elles passeront ✅ au prochain tour d\'Elijah à jour (v0.4.4).</div>'+nOk.map(t=>'<div style="padding:3px 0;border-top:1px solid var(--border)"><b>'+esc(t.conn)+'</b> <span class="hint" style="margin:0">· n° '+esc(t.id)+' · '+esc(t.coop)+'</span></div>').join(''));
+  if (nHors.length) h += bloc('var(--border)', '⚪ Campagne précédente ('+nHors.length+' à confirmer) — hors contrôle', '<span class="hint" style="margin:0">ORIGEN ne suit que 2026-2027.</span>');
+  if (deja.length){
+    const pasHors = deja.filter(t=>!t.horsCampagne), hors = deja.filter(t=>t.horsCampagne);
+    h += '<details style="margin-top:6px"><summary style="cursor:pointer;font-weight:700">Déjà confirmées sur RACP — pour information ('+deja.length+')</summary><div style="margin-top:6px">'
+      + (pasHors.length ? pasHors.map(t=>t.anos.filter(a=>!a.faux).map(a=>ligne(t,a.titre)).join('')).join('') : '')
+      + (hors.length ? '<div style="padding:6px 0;border-top:1px solid var(--border)"><b>'+hors.length+' transactions de la campagne 2025</b> (SOCAKI, SCADJA, BARACOOP…) : inconnues d\'ORIGEN car antérieures à la campagne suivie, hors contrôle.</div>' : '')
+      + '</div></details>';
+  }
+  return h + '</div>';
+}
 function declChargerSiBesoin(){ if (!state.declCharge && !state.declChargeEnCours){ state.declChargeEnCours = true; declCharger(true).then(()=>{ state.declChargeEnCours = false; }); } }
 function renderDeclarationTab(){
   declChargerSiBesoin();
@@ -36399,10 +36522,11 @@ function renderDeclarationTab(){
   const nCoche = Object.keys(state.declCoches||{}).length;
   let h = '<div class="ls">';
   h += '<div class="ls-head"><div><h3>Déclaration de certification <small style="font-weight:600;color:var(--ink-faint)">· Rainforest Alliance</small></h3><p>Elijah fait des tours sur MultiTrace (RACP), lit les déclarations des coopératives « A confirmer » et les compare au guide de déclaration et à ORIGEN. Ici tu vois celles qui peuvent être validées : tu coches, tu demandes la validation, et Elijah les confirme sur RACP après un dernier contrôle de chaque ligne.</p></div>'
-    + '<div class="ls-actions"><div class="ls-grp"><button class="btn" onclick="obcCodeLiaison()" title="Copie le code à coller une seule fois dans le panneau d\'Elijah (sur MultiTrace)">🔑 Code de liaison</button><button class="btn" onclick="declCharger()">↻ Actualiser</button></div></div></div>';
+    + '<div class="ls-actions"><div class="ls-grp"><input type="file" id="declRapportFile" accept=".csv,text/csv" style="display:none" onchange="declRapportCharger(this)"><button class="btn btn-primary" onclick="document.getElementById(\'declRapportFile\').click()" title="Ouvre un rapport d\'anomalies téléchargé par Elijah (fichier .csv) : ORIGEN l\'analyse et dit qui doit corriger quoi">📥 Analyser un rapport (CSV)</button><button class="btn" onclick="obcCodeLiaison()" title="Copie le code à coller une seule fois dans le panneau d\'Elijah (sur MultiTrace)">🔑 Code de liaison</button><button class="btn" onclick="declCharger()">↻ Actualiser</button></div></div></div>';
   h += '<div class="ls-vide '+(vivant?'':'warn')+'" style="margin-bottom:12px;text-align:left">'+(vivant ? '🟢 <b>Elijah est actif</b> — dernier passage '+declDepuis(rb.vu_le)+(rb.nb_lignes!=null?' · '+fmtNum(rb.nb_lignes)+' ligne(s) lue(s)':'')+(rb.version?' · v'+esc(rb.version):'') : '🔴 <b>Elijah n\'est pas ouvert.</b> '+(rb?'Dernier passage '+declDepuis(rb.vu_le)+'. ':'Il n\'est encore jamais passé. ')+'Ouvre MultiTrace › Transaction dans Chrome (avec le script Elijah installé) et laisse l\'onglet ouvert : il reprend ses tours tout seul.')
     + (rb && rb.essai!==false ? '<br>🧪 <b>Essai à blanc</b> : Elijah vérifie chaque ligne demandée mais ne clique pas « Confirmer ». Il se désactive dans son panneau.' : (rb ? '<br>⚠ <b>Mode réel</b> : Elijah clique « Confirmer » sur RACP pour les lignes que tu demandes.' : ''))
     + (rb && rb.message ? '<br><span class="hint">'+esc(rb.message)+'</span>' : '')+'</div>';
+  h += declRapportHtml();
   if (state.declErreur) h += '<div class="ls-vide bad" style="margin-bottom:12px">Lecture impossible : '+esc(state.declErreur)+'</div>';
   const tuile = (cls,k,v,s,vv)=>'<div class="ls-k '+cls+' clic'+(vue===vv?' sel':'')+'" onclick="state.declVue=\''+vv+'\';render()" title="Clique pour afficher cette liste"><div class="k">'+k+'</div><div class="v">'+v+'</div><div class="s">'+s+'</div></div>';
   h += '<div class="ls-kpis">'
