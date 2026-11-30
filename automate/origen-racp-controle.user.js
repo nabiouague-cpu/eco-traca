@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Elijah — contrôle des déclarations RACP (ORIGEN)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.4.1
+// @version      0.4.2
 // @description  Fait des tours réguliers sur MultiTrace (RACP), envoie ses verdicts à ORIGEN (onglet Déclaration) et confirme sur RACP uniquement les lignes que Nabi a demandées. Lit les transactions affichées dans MultiTrace (RACP), ouvre leur détail et les compare avec ORIGEN selon le guide de déclaration (poids net payé, prime, code RA, camion/remorque, dates, pièces jointes, doublons) et dit quelles lignes valider. Lecture seule : ne clique jamais sur Confirmer/Rejeter.
 // @author       ECORIGINE — ORIGEN
 // @match        https://portal.ra.org/*
@@ -18,7 +18,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.4.1';
+  const VERSION = '0.4.2';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/multitrace-controle';
   const API2 = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/racp-declarations';   // tours, ordres de validation
   const PRIME_USD_TONNE = 121.06, PRIME_FCFA_KG = 70;  // prime = 121,06 USD/tonne (= 70 F/kg au cours du 01/10/2026) — vérifié sur RACP : 42 073 kg → 5 093,36 USD
@@ -261,8 +261,10 @@
   }
 
   function panneau() {
-    if (document.getElementById('origen-racp')) return document.getElementById('origen-racp');
-    const p = document.createElement('div'); p.id = 'origen-racp';
+    const ex = document.getElementById('origen-racp');
+    if (ex && ex.getAttribute('data-elijah') === '1') return ex;
+    if (ex) ex.remove();      // panneau d'un ancien script (v0.3.0 « ORIGEN ↔ RACP ») : Elijah prend la place
+    const p = document.createElement('div'); p.id = 'origen-racp'; p.setAttribute('data-elijah', '1');
     p.style.cssText = 'position:fixed;right:12px;bottom:12px;width:420px;max-height:80vh;min-width:320px;overflow:auto;resize:both;z-index:99999;background:#fff;border:2px solid #0E3B36;border-radius:10px;box-shadow:0 8px 30px rgba(0,0,0,.3);font:12px/1.4 Arial,sans-serif;color:#1E2B29;';
     p.innerHTML = '<div style="background:#0E3B36;color:#fff;padding:8px 10px;font-weight:bold;display:flex;justify-content:space-between;align-items:center"><span>Elijah · contrôle des déclarations RACP <small style="font-weight:normal;opacity:.7">v' + VERSION + '</small></span><span id="or-min" style="cursor:pointer;padding:0 6px">–</span></div>'
       + '<div id="or-corps" style="padding:10px">'
@@ -533,5 +535,5 @@
 
   // le panneau s'affiche dès que la liste des transactions est présente (la page est reconstruite par OutSystems)
   let vu = false;
-  setInterval(() => { try { if (tableau() && !document.getElementById('origen-racp')) { panneau(); vu = true; } else if (!tableau() && vu) { const p = document.getElementById('origen-racp'); if (p) p.remove(); vu = false; } } catch (e) { /* ignoré */ } }, 1500);
+  setInterval(() => { try { if (tableau() && (!document.getElementById('origen-racp') || document.getElementById('origen-racp').getAttribute('data-elijah') !== '1')) { panneau(); vu = true; } else if (!tableau() && vu) { const p = document.getElementById('origen-racp'); if (p) p.remove(); vu = false; } } catch (e) { /* ignoré */ } }, 1500);
 })();
