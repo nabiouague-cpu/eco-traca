@@ -34960,6 +34960,12 @@ function bordereauReceptionPage(b){
 }
 function bordereauReceptionNote(b){ return '<div class="note">Transport : '+esc(b.transporteur)+(b.chauffeur ? ' / '+esc(b.chauffeur) : '')+' · tracteur '+esc(b.tracteur)+' · remorque '+esc(b.remorque)+(b.localite ? ' · localité '+esc(b.localite) : '')+(b.sousPref ? ' · s/p '+esc(b.sousPref) : '')+(b.dateSaigic ? ' · pesée usine : '+esc(b.dateSaigic) : '')+'.</div>'; }
 // Document imprimable : un bordereau, ou plusieurs (un par page Lettre) pour tout enregistrer d'un coup en un seul PDF.
+// Page de séparation (feuille blanche, nom de la coopérative en grand) intercalée avant les bordereaux d'une coopérative dans un PDF groupé.
+function bordereauSeparateurPage(b){
+  const nom = String(b.separateur||''), tl = nom.length>38 ? 22 : (nom.length>24 ? 28 : 36);
+  return '<div class="page"><div style="position:absolute;left:36pt;right:36pt;top:270pt;text-align:center;font:700 '+tl+'pt Arial,Helvetica,sans-serif;line-height:1.2;color:#000;white-space:normal">'+esc(nom)+'</div>'
+    + '<div style="position:absolute;left:36pt;right:36pt;top:'+(270+tl*3.2)+'pt;text-align:center;font:12pt Arial,Helvetica,sans-serif;color:#444;white-space:normal">'+esc(b.sousTitre||'')+'</div></div>';
+}
 function bordereauReceptionHTML(liste){
   const bs = Array.isArray(liste) ? liste : [liste], multi = bs.length>1;
   return '<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><title>'+(multi ? 'Bordereaux de réception ('+bs.length+')' : 'Bordereau de réception '+esc(bs[0].connaissement))+'</title>'
@@ -34971,7 +34977,7 @@ function bordereauReceptionHTML(liste){
     + '.note{width:612pt;margin:10px auto 30px;font:8.5pt Arial,sans-serif;color:#555}body.avecbar{padding-top:50px;background:#e9e9e9}@media print{.bar,.note{display:none}body.avecbar{padding-top:0;background:#fff}}'
     + '.page+.page{break-before:page;page-break-before:always;margin-top:14px}@media print{.page+.page{margin-top:0}}</style></head><body class="avecbar">'
     + '<div class="bar"><button onclick="window.print()">🖨 Imprimer / Enregistrer en PDF</button><span>'+(multi ? bs.length+' bordereaux, un par page : choisis « Enregistrer au format PDF » pour obtenir un seul fichier.' : 'Bordereau de réception ORIGEN — même modèle que celui imprimé depuis OBC.')+'</span></div>'
-    + bs.map(bordereauReceptionPage).join('')
+    + bs.map(b=>b.separateur ? bordereauSeparateurPage(b) : bordereauReceptionPage(b)).join('')
     + (multi ? '' : bordereauReceptionNote(bs[0]))
     + '</body></html>';
 }
@@ -35086,6 +35092,7 @@ function renderBordereauParticulierModal(m){
   return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal"><h3>🖨 Imprimer un bordereau</h3><div id="modal-fields">'
     + '<input id="bd-q" class="bd-q" type="search" placeholder="Rechercher une coopérative ou un n° de connaissement…" value="'+esc(m.payload.q)+'" oninput="bdRecherche(this.value)" autocomplete="off">'
     + '<label class="field" style="margin:8px 0 0">Par traitant / usine<select id="bd-trait" onchange="bdFiltrerTraitant(this.value)">'+optsTrait+'</select></label>'
+    + '<label style="display:flex;gap:8px;align-items:center;margin:8px 0 0;font-size:13px;cursor:pointer"><input type="checkbox" '+(m.payload.sep===false?'':'checked')+' onchange="state.modal.payload.sep=this.checked"> <b>Intercaler une page avec le nom de la coopérative</b> avant ses bordereaux (rangés par coopérative, dans l\'ordre des numéros)</label>'
     + '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0"><span id="bd-compte" style="font-weight:700;flex:1;min-width:150px">'+(n ? n+' bordereau'+(n>1?'x':'')+' sélectionné'+(n>1?'s':'') : 'Aucun bordereau sélectionné')+'</span>'
     + '<button type="button" class="btn btn-compact" onclick="bdToutCocher()">Tout cocher (liste affichée)</button><button type="button" class="btn btn-compact" onclick="bdToutDecocher()">Tout décocher</button></div>'
     + '<div id="bd-liste" style="max-height:48vh;overflow:auto;border:1px solid #d7ded9;border-radius:8px">'+bdListeHtml()+'</div>'
@@ -35333,14 +35340,22 @@ async function bdTelecharger(){
   // On garde l'ordre de la liste : coopérative, puis date décroissante, comme à l'écran.
   const achats = ids.map(id=>(state.achats||[]).find(x=>x.id===id)).filter(Boolean);
   if (!achats.length){ showToast('Livraison introuvable.'); return; }
-  achats.sort((x,y)=> bdCoopNom(x).localeCompare(bdCoopNom(y),'fr') || String(y.date||'').localeCompare(String(x.date||'')) || String(y.connaissement).localeCompare(String(x.connaissement),'fr',{numeric:true}));
-  const bs = [], sans = [];
-  achats.forEach(a=>{ const b = bordereauReceptionData(a); if (b.manque==='prix') sans.push(a.connaissement); else bs.push(b); });
+  // Rangés par coopérative (ordre alphabétique), puis dans l'ordre des numéros de connaissement.
+  achats.sort((x,y)=> bdCoopNom(x).localeCompare(bdCoopNom(y),'fr') || String(x.connaissement).localeCompare(String(y.connaissement),'fr',{numeric:true}));
+  const bs = [], sans = [], bsPages = [];
+  const avecSep = pl.sep!==false && achats.length>1; let coopPrec = null, groupe = null;
+  achats.forEach(a=>{
+    const b = bordereauReceptionData(a); if (b.manque==='prix'){ sans.push(a.connaissement); return; }
+    const nom = bdCoopNom(a);
+    if (avecSep && nom!==coopPrec){ groupe = { separateur:nom, sousTitre:'', _n:0, _min:a.connaissement, _max:a.connaissement }; bsPages.push(groupe); coopPrec = nom; }
+    if (groupe){ groupe._n++; groupe._max = a.connaissement; groupe.sousTitre = groupe._n+' bordereau'+(groupe._n>1?'x':'')+' · du n° '+groupe._min+(groupe._n>1 ? ' au n° '+groupe._max : '')+(pl.trait ? ' · '+pl.trait : ''); }
+    bs.push(b); bsPages.push(b);
+  });
   if (!bs.length){ showToast('Renseigne d\'abord le prix d\'entrée usine de la campagne (paramètres de paiement).'); return; }
   const btn = document.getElementById('bd-ok'), txt = btn ? btn.textContent : '';
   if (btn){ btn.disabled = true; btn.textContent = 'Préparation du PDF…'; }
   try{
-    const blob = await bdPdfBlob(bs, (i,n)=>{ if (btn && n>1) btn.textContent = 'Page '+i+' / '+n+'…'; });
+    const blob = await bdPdfBlob(bsPages, (i,n)=>{ if (btn && n>1) btn.textContent = 'Page '+i+' / '+n+'…'; });
     let nom;
     if (bs.length===1){ const a = achats[0]; nom = 'Bordereau '+String(a.connaissement).replace(/[\\\/:*?"<>|]/g,'-')+' '+bdCoopNom(a).replace(/[\\\/:*?"<>|]/g,'-')+'.pdf'; }
     else {
