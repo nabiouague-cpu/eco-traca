@@ -10634,30 +10634,85 @@ function finEtatTraitantFeuilles(wb, d){
   ws.mergeCells('B'+r+':C'+r); ws.getCell('B'+r).value = viaTraitant ? 'Payable au traitant (hors prime RA, voir plus bas)' : 'Payable au traitant (hors prime RA et hors entrée usine — payée directement aux coopératives)'; ws.getCell('D'+r).value = { formula: viaTraitant ? ('D'+P.prix_entree_usine_fcfa_kg+'+D'+P.commission_traitant_fcfa_kg) : ('D'+P.commission_traitant_fcfa_kg) }; const rT = r; r++;
   ws.mergeCells('B'+r+':C'+r); ws.getCell('B'+r).value = 'Prix total (traitant + prestataire)'; ws.getCell('D'+r).value = { formula:'D'+rT+'+D'+P.frais_usinage_fcfa_kg+'+D'+P.frais_divers_fcfa_kg }; const rTot = r; r++;
   [rT, rTot].forEach(x=>['B','C','D'].forEach(l=>{ const q = ws.getCell(l+x); q.border = cadre; q.font = F({ bold:true }); q.fill = { type:'pattern', pattern:'solid', fgColor:{ argb:JAUNE } }; if (l==='D') q.numFmt = NB3; }));
+  // Vagues de paiement de 500 t (comme pour Bobby Vo) : une vague est close dès que le cumul des lots atteint 500 t (20 lots de ~25 t = un contrat de 500 t).
+  // Chaque vague a son sous-total ; la synthèse (bloc C) donne, par vague, ce qui est dû au traitant (entrée usine + commission) et au prestataire d'usinage.
+  const TAILLE_VAGUE = 500000, vagueDe = new Map(); let nvg = 1, cumVg = 0;
+  lots.forEach(l=>{ vagueDe.set(l.id, nvg); cumVg += finLotPoidsSortie(l); if (cumVg>=TAILLE_VAGUE){ nvg++; cumVg = 0; } });
+  const nomVague = n=>(n===1 ? '1re' : n+'e')+' vague';
+  // Reconstitution camions → lots (ordre de pesée, comme le dossier RDUE) : sert à rattacher chaque camion à sa vague
+  const reconAch = {}, reconLot = {};
+  Array.from(codes).forEach(code=>{ let R = null; try{ R = rdueCalcul(code); }catch(e){ R = null; } if (!R) return;
+    R.lots.forEach(l=>{ const w = vagueDe.get(l.id), P = R.parLot[l.id]; if (!w || !P) return;
+      (reconLot[l.id] = reconLot[l.id] || { kg:0, conn:[] });
+      P.comp.forEach(x=>{ const id = x.c.a.id; (reconAch[id] = reconAch[id] || []).push({ w, kg:x.kg, lot:String(l.numero) }); reconLot[l.id].kg += x.kg; const cn = x.c.a.connaissement || ''; if (cn && reconLot[l.id].conn.indexOf(cn)<0) reconLot[l.id].conn.push(cn); }); }); });
+  const primeVague = {}; achatsT.forEach(a=>{ if (a.type_cacao!=='RA' || a.refoulee) return; (reconAch[a.id]||[]).forEach(x=>{ primeVague[x.w] = (primeVague[x.w]||0) + Math.round(x.kg*tauxRA); }); });
   // Bloc B : lots (entrée usine, commission, usinage, frais divers — jamais la prime RA : voir Bloc C)
   r += 1;
   const H = ['N°','N° LOT','TYPE','CLIENT','POIDS SORTI USINE (kg)','ENTRÉE USINE (FCFA)','COMMISSION TRAITANT (FCFA)','PAYABLE AU TRAITANT (FCFA)','USINAGE (FCFA)','FRAIS DIVERS (FCFA)','TOTAL LOT (FCFA)','DATE TRANSFERT','ÉCHÉANCE (J+7 ouvrés)'];
-  ent(r, H); const hdr = r; r++; const r1 = r;
+  ent(r, H); const hdr = r; r++;
   const pe = viaTraitant ? ('$D$'+P.prix_entree_usine_fcfa_kg) : '0', pc = '$D$'+P.commission_traitant_fcfa_kg, pu = '$D$'+P.frais_usinage_fcfa_kg, pd = '$D$'+P.frais_divers_fcfa_kg;
-  lots.forEach((l,i)=>{
-    const row = ws.getRow(r);
-    const v = [i+1, String(l.numero||''), l.type_cacao||'', l.client||'', finLotPoidsSortie(l)||null,
-      { formula:'ROUND(F'+r+'*'+pe+',0)' }, { formula:'ROUND(F'+r+'*'+pc+',0)' }, { formula:'G'+r+'+H'+r },
-      { formula:'ROUND(F'+r+'*'+pu+',0)' }, { formula:'ROUND(F'+r+'*'+pd+',0)' }, { formula:'I'+r+'+J'+r+'+K'+r },
-      l.date_pesee_entrepot ? new Date(l.date_pesee_entrepot) : null, { formula:'IF(M'+r+'="","",WORKDAY(M'+r+',7))' }];
-    v.forEach((x,k)=>{ const q = row.getCell(k+2); q.value = x; q.border = cadre; q.font = F(k===4 || k===11 ? { color:BLEU } : {}); q.alignment = { horizontal: k<=3 ? 'left' : 'right' }; if (k>=4 && k<=10) q.numFmt = NB; if (k>=11) q.numFmt = 'dd/mm/yyyy'; });
-    r++;
-  });
-  const rl = r-1, tot = ws.getRow(r);
+  const SOMMES = ['F','G','H','I','J','K','L'], vagues = []; let numLot = 0;
+  for (let w=1; w<=nvg; w++){
+    const lw = lots.filter(l=>vagueDe.get(l.id)===w); if (!lw.length) continue;
+    ws.mergeCells('B'+r+':N'+r); const bw = ws.getCell('B'+r);
+    bw.value = nomVague(w).toUpperCase()+' — lots '+lw[0].numero+' à '+lw[lw.length-1].numero+' ('+lw.length+' lots)';
+    bw.font = F({ bold:true, color:{ argb:'FFFFFFFF' } }); bw.fill = { type:'pattern', pattern:'solid', fgColor:{ argb:'FF7F6000' } }; bw.alignment = { horizontal:'left', vertical:'middle' }; ws.getRow(r).height = 20; r++;
+    const deb = r;
+    lw.forEach(l=>{
+      numLot++;
+      const row = ws.getRow(r);
+      const v = [numLot, String(l.numero||''), l.type_cacao||'', l.client||'', finLotPoidsSortie(l)||null,
+        { formula:'ROUND(F'+r+'*'+pe+',0)' }, { formula:'ROUND(F'+r+'*'+pc+',0)' }, { formula:'G'+r+'+H'+r },
+        { formula:'ROUND(F'+r+'*'+pu+',0)' }, { formula:'ROUND(F'+r+'*'+pd+',0)' }, { formula:'I'+r+'+J'+r+'+K'+r },
+        l.date_pesee_entrepot ? new Date(l.date_pesee_entrepot) : null, { formula:'IF(M'+r+'="","",WORKDAY(M'+r+',7))' }];
+      v.forEach((x,k)=>{ const q = row.getCell(k+2); q.value = x; q.border = cadre; q.font = F(k===4 || k===11 ? { color:BLEU } : {}); q.alignment = { horizontal: k<=3 ? 'left' : 'right' }; if (k>=4 && k<=10) q.numFmt = NB; if (k>=11) q.numFmt = 'dd/mm/yyyy'; });
+      r++;
+    });
+    const fin = r-1, st = ws.getRow(r);
+    st.getCell(3).value = 'SOUS-TOTAL '+nomVague(w).toUpperCase();
+    SOMMES.forEach(l=>{ st.getCell(l).value = { formula:'SUM('+l+deb+':'+l+fin+')' }; st.getCell(l).numFmt = NB; });
+    for (let k=2;k<=14;k++){ const q = st.getCell(k); q.border = cadre; q.font = F({ bold:true }); q.fill = { type:'pattern', pattern:'solid', fgColor:{ argb:'FFFCE4D6' } }; }
+    vagues.push({ w, n:lw.length, rT:r, premier:lw[0].numero, dernier:lw[lw.length-1].numero }); r += 2;
+  }
+  const tot = ws.getRow(r);
   tot.getCell(3).value = 'TOTAL';
-  ['F','G','H','I','J','K','L'].forEach(l=>{ tot.getCell(l).value = { formula:'SUM('+l+r1+':'+l+rl+')' }; tot.getCell(l).numFmt = NB; });
+  SOMMES.forEach(l=>{ tot.getCell(l).value = { formula: vagues.map(v=>l+v.rT).join('+') }; tot.getCell(l).numFmt = NB; });
   for (let k=2;k<=14;k++){ const q = tot.getCell(k); q.border = cadre; q.font = F({ bold:true }); q.fill = { type:'pattern', pattern:'solid', fgColor:{ argb:JAUNE } }; }
   const rTl = r; r += 2;
-  // Bloc C : synthèse — la prime RA est à part, sur le poids net payé (après réfaction) des coopératives (jamais sur les lots)
+  // Bloc C : synthèse PAR VAGUE — ce qui est dû au traitant (entrée usine + commission) et au prestataire d'usinage ; la prime RA est à part (poids net payé des coopératives)
   const c2 = finCampagneId(), paye = (state.paiementsPartenaires||[]).filter(x=>x.traitant===traitant && (!c2 || (x.campagne_id||'')===c2)).reduce((s,x)=>s+(Number(x.montant_fcfa)||0),0);
-  const rSyn = r;
-  const syn = [['Payable au traitant '+traitant, { formula:'I'+rTl }], ['Payable au prestataire d\'usinage'+(f.prestataire_usinage ? ' '+f.prestataire_usinage : ''), { formula:'J'+rTl+'+K'+rTl }], ['Total (lots produits)', { formula:'L'+rTl }], ['Prime Rainforest Alliance due — poids net payé (après réfaction) des coopératives (FCFA)', primeTotal], ['Déjà payé au traitant (ORIGEN)', paye], ['Reste à payer au traitant', { formula:'E'+rSyn+'-E'+(rSyn+4) }]];
-  syn.forEach(([lib,val],i)=>{ ws.mergeCells('B'+r+':D'+r); ws.getCell('B'+r).value = lib; ws.getCell('E'+r).value = val; ws.getCell('E'+r).numFmt = NB; ['B','C','D','E'].forEach(l=>{ const q = ws.getCell(l+r); q.border = cadre; q.font = F({ bold: i===2 || i===5 }); if (i===2 || i===5) q.fill = { type:'pattern', pattern:'solid', fgColor:{ argb:JAUNE } }; }); r++; });
+  const COL = ['E','F','G','H','I'], cTot = COL[vagues.length], usin = f.prestataire_usinage ? ' '+f.prestataire_usinage : '';
+  const hs = ws.getRow(r); [['B','SYNTHÈSE PAR VAGUE'], ...vagues.map((v,i)=>[COL[i], nomVague(v.w).toUpperCase()]), [cTot,'TOTAL']].forEach(([l,x])=>{ const q = hs.getCell(l); q.value = x; q.font = F({ bold:true, color:{ argb:'FFFFFFFF' } }); q.fill = { type:'pattern', pattern:'solid', fgColor:{ argb:ENTETE } }; q.alignment = { horizontal:'center', vertical:'middle', wrapText:true }; });
+  ws.mergeCells('B'+r+':D'+r); ['B','C','D'].forEach(l=>{ hs.getCell(l).fill = { type:'pattern', pattern:'solid', fgColor:{ argb:ENTETE } }; hs.getCell(l).border = cadre; }); [...COL.slice(0,vagues.length), cTot].forEach(l=>{ hs.getCell(l).border = cadre; }); hs.height = 24; r++;
+  const lignes = [
+    ['Poids sorti usine (kg)', v=>'F'+v.rT, true, false],
+    ['Entrée usine — payable à '+traitant+' (FCFA)', v=>'G'+v.rT, true, false],
+    ['Commission du traitant '+traitant+' (FCFA)', v=>'H'+v.rT, true, false],
+    ['PAYABLE AU TRAITANT '+String(traitant).toUpperCase()+' (FCFA)', v=>'I'+v.rT, true, true],
+    ['Usinage — payable au prestataire'+usin+' (FCFA)', v=>'J'+v.rT, true, false]
+  ];
+  if ((Number(prix.frais_divers_fcfa_kg)||0) > 0) lignes.push(['Frais divers et perte de poids — payable au prestataire'+usin+' (FCFA)', v=>'K'+v.rT, true, false]);
+  lignes.push(['TOTAL DES LOTS (FCFA)', v=>'L'+v.rT, true, true]);
+  const rSyn = r, rowDe = {};
+  lignes.forEach(([lib,fn,,gras],i)=>{
+    ws.mergeCells('B'+r+':D'+r); ws.getCell('B'+r).value = lib; rowDe[lib] = r;
+    vagues.forEach((v,k)=>{ ws.getCell(COL[k]+r).value = { formula:fn(v) }; });
+    ws.getCell(cTot+r).value = { formula:'SUM('+COL[0]+r+':'+COL[vagues.length-1]+r+')' };
+    ['B','C','D',...COL.slice(0,vagues.length),cTot].forEach(l=>{ const q = ws.getCell(l+r); q.border = cadre; q.font = F({ bold:gras }); if (l!=='B' && l!=='C' && l!=='D') q.numFmt = NB; if (gras) q.fill = { type:'pattern', pattern:'solid', fgColor:{ argb:JAUNE } }; });
+    r++;
+  });
+  const rPayable = rowDe['PAYABLE AU TRAITANT '+String(traitant).toUpperCase()+' (FCFA)'];
+  // Prime RA : à part, sur le poids net payé des coopératives (camions rattachés à la vague) ; le total est la prime de TOUS les camions déchargés
+  const rPrime = r;
+  ws.mergeCells('B'+r+':D'+r); ws.getCell('B'+r).value = 'Prime Rainforest Alliance due — poids net payé (après réfaction) des camions de la vague (FCFA)';
+  vagues.forEach((v,k)=>{ ws.getCell(COL[k]+r).value = primeVague[v.w]||0; }); ws.getCell(cTot+r).value = primeTotal;
+  ['B','C','D',...COL.slice(0,vagues.length),cTot].forEach(l=>{ const q = ws.getCell(l+r); q.border = cadre; q.font = F(); if (l!=='B' && l!=='C' && l!=='D') q.numFmt = NB; }); r++;
+  ws.mergeCells('B'+r+':D'+r); ws.getCell('B'+r).value = 'dont camions déchargés pas encore rattachés à un lot (FCFA)'; ws.getCell(cTot+r).value = { formula: cTot+rPrime+'-SUM('+COL[0]+rPrime+':'+COL[vagues.length-1]+rPrime+')' };
+  ['B','C','D',...COL.slice(0,vagues.length),cTot].forEach(l=>{ const q = ws.getCell(l+r); q.border = cadre; q.font = F({ italic:true }); if (l!=='B' && l!=='C' && l!=='D') q.numFmt = NB; }); r++;
+  ws.mergeCells('B'+r+':D'+r); ws.getCell('B'+r).value = 'Déjà payé au traitant (ORIGEN)'; ws.getCell(cTot+r).value = paye; const rPaye = r;
+  ['B','C','D',...COL.slice(0,vagues.length),cTot].forEach(l=>{ const q = ws.getCell(l+r); q.border = cadre; q.font = F(); if (l!=='B' && l!=='C' && l!=='D') q.numFmt = NB; }); r++;
+  ws.mergeCells('B'+r+':D'+r); ws.getCell('B'+r).value = 'Reste à payer au traitant (FCFA)'; ws.getCell(cTot+r).value = { formula: cTot+rPayable+'-'+cTot+rPaye };
+  ['B','C','D',...COL.slice(0,vagues.length),cTot].forEach(l=>{ const q = ws.getCell(l+r); q.border = cadre; q.font = F({ bold:true }); if (l!=='B' && l!=='C' && l!=='D') q.numFmt = NB; q.fill = { type:'pattern', pattern:'solid', fgColor:{ argb:JAUNE } }; }); r++;
   ws.views = [{ state:'frozen', ySplit:hdr }];
   ws.pageSetup = { orientation:'landscape', fitToPage:true, fitToWidth:1, fitToHeight:0 };
   // Feuille 2 : paiement coopératives (prix cacao + prime RA, sur le poids net payé (après réfaction)) + rapprochement déchargé ↔ lots produits
@@ -10672,20 +10727,39 @@ function finEtatTraitantFeuilles(wb, d){
   const bloc = [['Poids net payé aux coopératives (après réfaction, kg)', kgDecharge], ['Prix cacao payé aux coopératives (FCFA)', cacaoTotal], ['Prime Rainforest Alliance due (FCFA)', primeTotal], ['Total payé aux coopératives (FCFA)', { formula:'D5+D6' }], ['Poids sorti usine en lots (kg)', { formula:'\'Paiement traitant\'!F'+rTl }], ['Écart : en cours d\'usinage + freinte (kg)', { formula:'D4-D8' }], ['Écart (%)', { formula:'IF(D4>0,D9/D4,"")' }], ['Nombre de connaissements déchargés', achatsT.length], ['Nombre de lots produits', lots.length], ['Lots rattachés à leurs connaissements', liens.length ? new Set(liens.map(x=>x.lot_id)).size : 0]];
   bloc.forEach(([lib,val],i)=>{ w2.mergeCells('B'+q+':C'+q); w2.getCell('B'+q).value = lib; w2.getCell('D'+q).value = val; w2.getCell('D'+q).numFmt = i===6 ? '0.0%' : NB; ['B','C','D'].forEach(l=>{ const x = w2.getCell(l+q); x.border = cadre; x.font = F({ bold: i===3 || i===5 }); if (i===3 || i===5) x.fill = { type:'pattern', pattern:'solid', fgColor:{ argb:JAUNE } }; }); q++; });
   q += 1;
-  ent2(q, ['N°','COOPÉRATIVE','CONNAISSEMENTS','POIDS NET PAYÉ (après réfaction, kg)','PRIX CACAO (FCFA)','PRIME RA DUE (FCFA)','TOTAL PAYÉ À LA COOPÉRATIVE (FCFA)','POIDS EN LOTS (kg)','ÉCART (kg)','LOTS RATTACHÉS']); q++;
-  const parCoop = {}; achatsT.forEach(a=>{ const k = a.cooperative_id; (parCoop[k] = parCoop[k] || { n:0, kg:0, kgLots:0, lots:new Set(), prime:0, cacao:0 }); parCoop[k].n++; parCoop[k].kg += Number(a.poids_net_produit)||0; parCoop[k].prime += finPrimeDue(a, tauxRA); parCoop[k].cacao += finCacaoDu(a); liens.filter(x=>x.achat_id===a.id).forEach(x=>{ parCoop[k].kgLots += Number(x.poids_kg)||0; const l = lots.find(y=>y.id===x.lot_id); if (l) parCoop[k].lots.add(String(l.numero)); }); });
-  const q1 = q;
-  Object.keys(parCoop).map(k=>({ k, co:coopById(k), d:parCoop[k] })).sort((x,y)=>String(x.co?x.co.nom:'').localeCompare(String(y.co?y.co.nom:''),'fr')).forEach((o,i)=>{
-    const row = w2.getRow(q), v = [i+1, o.co ? o.co.nom : o.k, o.d.n, o.d.kg, o.d.cacao||0, o.d.prime||0, { formula:'F'+q+'+G'+q }, o.d.kgLots||null, { formula:'E'+q+'-I'+q }, Array.from(o.d.lots).sort().join(', ')];
-    v.forEach((x,k)=>{ const c = row.getCell(k+2); c.value = x; c.border = cadre; c.font = F(k===6 ? { bold:true } : {}); c.alignment = { horizontal: k===1 || k===9 ? 'left' : 'right' }; if (k>=2 && k<=8) c.numFmt = NB; }); q++;
+  // Coopératives par vague : un camion est rangé dans la vague qui contient le plus de son poids (reconstitution par ordre de pesée) ; hors lot = déchargé après le dernier lot.
+  const grpDe = a=>{ const t = reconAch[a.id] || []; if (!t.length) return 0; const kw = {}; t.forEach(x=>{ kw[x.w] = (kw[x.w]||0)+x.kg; }); return Number(Object.entries(kw).sort((p,q2)=>q2[1]-p[1])[0][0]); };
+  const grpAchats = {}; achatsT.forEach(a=>{ const g = grpDe(a); (grpAchats[g] = grpAchats[g] || []).push(a); });
+  const grpOrdre = vagues.map(v=>v.w).concat(grpAchats[0] ? [0] : []);
+  const LIB2 = ['N°','COOPÉRATIVE','CONNAISSEMENTS','POIDS NET PAYÉ (après réfaction, kg)','PRIX CACAO (FCFA)','PRIME RA DUE (FCFA)','TOTAL PAYÉ À LA COOPÉRATIVE (FCFA)','POIDS EN LOTS (kg)','ÉCART (kg)','LOTS RATTACHÉS'];
+  const rowsSous = [];
+  grpOrdre.forEach(g=>{
+    const ach = grpAchats[g] || [];
+    w2.mergeCells('B'+q+':K'+q); const bg = w2.getCell('B'+q);
+    bg.value = g ? nomVague(g).toUpperCase()+' — coopératives dont les camions sont dans les lots '+(vagues.find(v=>v.w===g)||{}).premier+' à '+(vagues.find(v=>v.w===g)||{}).dernier : 'PAS ENCORE DANS UN LOT — camions déchargés après le dernier lot';
+    bg.font = F({ bold:true, color:{ argb:'FFFFFFFF' } }); bg.fill = { type:'pattern', pattern:'solid', fgColor:{ argb:'FF7F6000' } }; w2.getRow(q).height = 20; q++;
+    ent2(q, LIB2); q++;
+    const parCoop = {}; ach.forEach(a=>{ const k = a.cooperative_id; (parCoop[k] = parCoop[k] || { n:0, kg:0, kgLots:0, lots:new Set(), prime:0, cacao:0 }); parCoop[k].n++; parCoop[k].kg += Number(a.poids_net_produit)||0; parCoop[k].prime += finPrimeDue(a, tauxRA); parCoop[k].cacao += finCacaoDu(a);
+      (reconAch[a.id]||[]).filter(x=>x.w===g).forEach(x=>{ parCoop[k].kgLots += x.kg; parCoop[k].lots.add(x.lot); });
+      if (!(reconAch[a.id]||[]).length) liens.filter(x=>x.achat_id===a.id).forEach(x=>{ parCoop[k].kgLots += Number(x.poids_kg)||0; const l = lots.find(y=>y.id===x.lot_id); if (l) parCoop[k].lots.add(String(l.numero)); }); });
+    const q1 = q;
+    Object.keys(parCoop).map(k=>({ k, co:coopById(k), d:parCoop[k] })).sort((x,y)=>String(x.co?x.co.nom:'').localeCompare(String(y.co?y.co.nom:''),'fr')).forEach((o,i)=>{
+      const row = w2.getRow(q), v = [i+1, o.co ? o.co.nom : o.k, o.d.n, o.d.kg, o.d.cacao||0, o.d.prime||0, { formula:'F'+q+'+G'+q }, o.d.kgLots||null, { formula:'E'+q+'-I'+q }, Array.from(o.d.lots).sort().join(', ')];
+      v.forEach((x,k)=>{ const c = row.getCell(k+2); c.value = x; c.border = cadre; c.font = F(k===6 ? { bold:true } : {}); c.alignment = { horizontal: k===1 || k===9 ? 'left' : 'right' }; if (k>=2 && k<=8) c.numFmt = NB; }); q++;
+    });
+    const ts = w2.getRow(q); ts.getCell(3).value = 'SOUS-TOTAL '+(g ? nomVague(g).toUpperCase() : 'HORS LOT');
+    ['D','E','F','G','H','I','J'].forEach(l=>{ ts.getCell(l).value = { formula: q>q1 ? 'SUM('+l+q1+':'+l+(q-1)+')' : '0' }; ts.getCell(l).numFmt = NB; });
+    for (let k=2;k<=11;k++){ const c = ts.getCell(k); c.border = cadre; c.font = F({ bold:true }); c.fill = { type:'pattern', pattern:'solid', fgColor:{ argb:'FFFCE4D6' } }; }
+    rowsSous.push(q); q += 2;
   });
-  const t2 = w2.getRow(q); t2.getCell(3).value = 'TOTAL'; ['D','E','F','G','H','I','J'].forEach(l=>{ t2.getCell(l).value = { formula:'SUM('+l+q1+':'+l+(q-1)+')' }; t2.getCell(l).numFmt = NB; });
+  const t2 = w2.getRow(q); t2.getCell(3).value = 'TOTAL';
+  ['D','E','F','G','H','I','J'].forEach(l=>{ t2.getCell(l).value = { formula: rowsSous.map(x=>l+x).join('+') }; t2.getCell(l).numFmt = NB; });
   for (let k=2;k<=11;k++){ const c = t2.getCell(k); c.border = cadre; c.font = F({ bold:true }); c.fill = { type:'pattern', pattern:'solid', fgColor:{ argb:JAUNE } }; }
   q += 2;
   ent2(q, ['N°','N° LOT','POIDS SORTI USINE (kg)','POIDS DÉCHARGÉ RATTACHÉ (kg)','FREINTE (kg)','FREINTE (%)','CONNAISSEMENTS RATTACHÉS']); q++;
   lots.forEach((l,i)=>{
-    const li = liens.filter(x=>x.lot_id===l.id), kgIn = li.reduce((s,x)=>s+(Number(x.poids_kg)||0),0);
-    const conn = li.map(x=>{ const a = (state.achats||[]).find(y=>y.id===x.achat_id); return a ? (a.connaissement||'') : ''; }).filter(Boolean).join(', ');
+    const li = liens.filter(x=>x.lot_id===l.id), rc = reconLot[l.id], kgIn = li.length ? li.reduce((s,x)=>s+(Number(x.poids_kg)||0),0) : (rc ? rc.kg : 0);
+    const conn = li.length ? li.map(x=>{ const a = (state.achats||[]).find(y=>y.id===x.achat_id); return a ? (a.connaissement||'') : ''; }).filter(Boolean).join(', ') : (rc ? rc.conn.join(', ') : '');
     const row = w2.getRow(q), v = [i+1, String(l.numero||''), finLotPoidsSortie(l)||null, kgIn||null, { formula:'IF(E'+q+'>0,E'+q+'-D'+q+',"")' }, { formula:'IF(E'+q+'>0,(E'+q+'-D'+q+')/E'+q+',"")' }, conn || '—'];
     v.forEach((x,k)=>{ const c = row.getCell(k+2); c.value = x; c.border = cadre; c.font = F(); c.alignment = { horizontal: k===1 || k===6 ? 'left' : 'right' }; if (k>=2 && k<=4) c.numFmt = NB; if (k===5) c.numFmt = '0.0%'; }); q++;
   });
