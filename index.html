@@ -11301,6 +11301,7 @@ function renderPrefinancementsTab(){
     + prefCampagnes().map(c=>'<option value="'+esc(c.id)+'"'+(c.id===campId?' selected':'')+'>'+esc(c.nom)+'</option>').join('')+'</select></label>'
     + '<input type="file" id="pref-import-input" accept=".xlsx,.xls" style="display:none" onchange="prefImporterExcel(this)">'
     + '<button class="btn" onclick="document.getElementById(\'pref-import-input\').click()" title="Remplit les préfinancements à partir de la fiche de financement des achats (fichier Excel, une feuille par fiche).">📥 Importer une fiche Excel</button>'
+    + '<button class="btn" onclick="pfOuvrirDossiers()" title="Protocole + avenant + convention de plusieurs coopératives dans un seul fichier Word">📄 Dossiers en un seul fichier</button>'
     + '<button class="btn btn-primary" onclick="prefOuvrir()">+ Nouveau préfinancement</button></div></div>'
     + '<div class="cards" style="grid-template-columns:repeat(4,1fr);margin:6px 18px 4px;">'
     + '<div class="card"><div class="label">Total préfinancé</div><div class="value">'+prefFmt(T.A)+' <small>FCFA</small></div></div>'
@@ -11518,6 +11519,7 @@ function prefModalsHtml(){
       + '</div><div class="actions"><button class="btn" onclick="closeModal()">Annuler</button><button class="btn btn-primary" onclick="prefEnregistrer()">Enregistrer</button></div></div></div>';
   }
   if (m.type==='prefDocs') return pfDocsModalHtml(m);
+  if (m.type==='prefDossiers') return pfDossiersModalHtml(m);
   if (m.type==='prefImport'){
     const pl = m.payload;
     const coops = (state.cooperatives||[]).slice().sort((a,b)=>String(a.nom).localeCompare(String(b.nom),'fr',{sensitivity:'base'}));
@@ -11780,6 +11782,190 @@ async function pfEditerDocx(octets, fn){
   zip.file('word/document.xml', new XMLSerializer().serializeToString(dom));
   const blob = await zip.generateAsync({ type:'blob', mimeType:'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
   return { blob, bilan };
+}
+
+// ---- Fusion de plusieurs .docx en un seul fichier ----
+// Chaque document garde sa mise en page (format de page, marges), ses en-tetes / pieds de page, ses styles et sa numerotation :
+// ses styles sont recopies sous un autre nom (suffixe), ses listes renumerotees, ses en-tetes et images copies, et chaque document
+// forme une section qui recommence la pagination a 1. Le DERNIER document de la liste sert de socle au fichier (ses polices, theme, notes).
+async function pfFusionnerDocx(octetsListe){
+  if (octetsListe.length < 2) return octetsListe[0];
+  const W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main', R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+  const RELNS = 'http://schemas.openxmlformats.org/package/2006/relationships', CTNS = 'http://schemas.openxmlformats.org/package/2006/content-types';
+  const T_HDR = R+'/header', T_FTR = R+'/footer', T_IMG = R+'/image';
+  const zips = await Promise.all(octetsListe.map(o=>JSZip.loadAsync(o)));
+  const base = zips[zips.length-1], sources = zips.slice(0, -1);
+  const lire = async (z, chemin)=> z.file(chemin) ? new DOMParser().parseFromString(await z.file(chemin).async('string'), 'application/xml') : null;
+  const ser = d=>new XMLSerializer().serializeToString(d);
+  const els = (n, nom)=>Array.from(n.getElementsByTagNameNS(W, nom));
+  const enfants = (n, nom)=>Array.from(n.childNodes).filter(c=>c.nodeType===1 && c.namespaceURI===W && (!nom || c.localName===nom));
+  const creer = (d, nom, attrs)=>{ const e = d.createElementNS(W, 'w:'+nom); Object.keys(attrs||{}).forEach(k=>e.setAttributeNS(W, 'w:'+k, attrs[k])); return e; };
+  const val = (e, k)=>e.getAttributeNS(W, k);
+  const baseDoc = await lire(base, 'word/document.xml'), baseStyles = await lire(base, 'word/styles.xml'), baseNum = await lire(base, 'word/numbering.xml');
+  const baseRels = await lire(base, 'word/_rels/document.xml.rels'), baseCT = await lire(base, '[Content_Types].xml');
+  const baseBody = els(baseDoc, 'body')[0];
+  // numero de section : repart a 1 pour chaque document, et « page x / y » compte les pages du document, pas du fichier entier
+  const pgNum = sect=>{
+    let n = enfants(sect, 'pgNumType')[0];
+    if (!n){
+      n = creer(baseDoc, 'pgNumType'); const apres = ['cols','formProt','vAlign','noEndnote','titlePg','textDirection','bidi','rtlGutter','docGrid'];
+      const rep = enfants(sect).find(c=>apres.indexOf(c.localName)>=0); if (rep) sect.insertBefore(n, rep); else sect.appendChild(n);
+    }
+    n.setAttributeNS(W, 'w:start', '1');
+  };
+  const sectionnerFooters = txt=>txt.replace(/NUMPAGES/g, 'SECTIONPAGES');
+  // une section sans en-tete ou sans pied reprendrait celui de la section precedente : on lui donne une piece vide
+  const vides = {};
+  const pieceVide = type=>{
+    if (vides[type]) return vides[type];
+    const nom = (type===T_HDR ? 'header' : 'footer')+'Vide', rid = 'rIdVide'+(type===T_HDR ? 'H' : 'F');
+    base.file('word/'+nom+'.xml', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:'+(type===T_HDR ? 'hdr' : 'ftr')+' xmlns:w="'+W+'"><w:p/></w:'+(type===T_HDR ? 'hdr' : 'ftr')+'>');
+    const ov = baseCT.createElementNS(CTNS, 'Override'); ov.setAttribute('PartName', '/word/'+nom+'.xml');
+    ov.setAttribute('ContentType', 'application/vnd.openxmlformats-officedocument.wordprocessingml.'+(type===T_HDR ? 'header' : 'footer')+'+xml'); baseCT.documentElement.appendChild(ov);
+    const nr = baseRels.createElementNS(RELNS, 'Relationship'); nr.setAttribute('Id', rid); nr.setAttribute('Type', type); nr.setAttribute('Target', nom+'.xml'); baseRels.documentElement.appendChild(nr);
+    return (vides[type] = rid);
+  };
+  const completerSection = sect=>{
+    [['headerReference', T_HDR], ['footerReference', T_FTR]].forEach(([nom, type])=>{
+      if (enfants(sect, nom).some(e=>val(e, 'type')==='default')) return;
+      const e = creer(baseDoc, nom, { type:'default' }); e.setAttributeNS(R, 'r:id', pieceVide(type));
+      sect.insertBefore(e, sect.firstChild);
+    });
+  };
+  let relNum = 0, maxAbs = 0, maxNum = 0, ordre = 0;
+  els(baseNum, 'abstractNum').forEach(a=>{ maxAbs = Math.max(maxAbs, Number(val(a, 'abstractNumId'))||0); });
+  els(baseNum, 'num').forEach(a=>{ maxNum = Math.max(maxNum, Number(val(a, 'numId'))||0); });
+  const defautsBase = els(baseStyles, 'docDefaults')[0];
+  const ct = (ext)=>Array.from(baseCT.documentElement.childNodes).some(c=>c.nodeType===1 && c.localName==='Default' && c.getAttribute('Extension').toLowerCase()===ext);
+  const blocs = [];                                  // contenu de chaque document source, dans l'ordre
+  for (let i=0; i<sources.length; i++){
+    const z = sources[i], tag = 'z'+(i+1);
+    const doc = await lire(z, 'word/document.xml'), styles = await lire(z, 'word/styles.xml'), num = await lire(z, 'word/numbering.xml'), rels = await lire(z, 'word/_rels/document.xml.rels');
+    const parties = [doc];                           // documents XML dont il faut remapper styles et listes (corps + en-tetes + pieds)
+    // 1) rels : en-tetes / pieds / images recopies sous un nouveau nom
+    const mapRid = {};
+    for (const rel of Array.from(rels.documentElement.childNodes).filter(c=>c.nodeType===1)){
+      const type = rel.getAttribute('Type'), id = rel.getAttribute('Id'), cible = rel.getAttribute('Target');
+      if ([T_HDR, T_FTR, T_IMG].indexOf(type) < 0 || rel.getAttribute('TargetMode')==='External') continue;
+      const nouveauNom = cible.replace(/^.*\//, '').replace(/(\.[a-z0-9]+)$/i, '_'+tag+'$1');
+      const nid = 'rId'+tag+'n'+(++relNum), chemin = 'word/'+cible.replace(/^\.?\//, '');
+      if (!z.file(chemin)) continue;
+      mapRid[id] = nid;
+      if (type===T_IMG){
+        const dossier = chemin.replace(/[^\/]+$/, ''); base.file(dossier+nouveauNom, await z.file(chemin).async('uint8array'));
+        const ext = (nouveauNom.match(/\.([a-z0-9]+)$/i)||[])[1].toLowerCase();
+        if (!ct(ext)){ const d = baseCT.createElementNS(CTNS, 'Default'); d.setAttribute('Extension', ext); d.setAttribute('ContentType', ext==='png' ? 'image/png' : ext==='jpg'||ext==='jpeg' ? 'image/jpeg' : 'image/'+ext); baseCT.documentElement.appendChild(d); }
+      } else {
+        const piece = await lire(z, chemin); parties.push(piece);
+        const relsPiece = 'word/_rels/'+chemin.replace(/^word\//, '')+'.rels', cheminNeuf = chemin.replace(/[^\/]+$/, '')+nouveauNom;
+        if (z.file(relsPiece)){                      // images de l'en-tete
+          const rp = await lire(z, relsPiece);
+          for (const r2 of Array.from(rp.documentElement.childNodes).filter(c=>c.nodeType===1)){
+            if (r2.getAttribute('TargetMode')==='External') continue;
+            const c2 = r2.getAttribute('Target'), cheminImg = chemin.replace(/[^\/]+$/, '')+c2.replace(/^\.?\//, '');
+            if (!z.file(cheminImg)) continue;
+            const nn = c2.replace(/^.*\//, '').replace(/(\.[a-z0-9]+)$/i, '_'+tag+'$1');
+            base.file(cheminImg.replace(/[^\/]+$/, '')+nn, await z.file(cheminImg).async('uint8array'));
+            r2.setAttribute('Target', c2.replace(/[^\/]+$/, '')+nn);
+            const ext = (nn.match(/\.([a-z0-9]+)$/i)||[])[1].toLowerCase();
+            if (!ct(ext)){ const d = baseCT.createElementNS(CTNS, 'Default'); d.setAttribute('Extension', ext); d.setAttribute('ContentType', ext==='png' ? 'image/png' : ext==='jpg'||ext==='jpeg' ? 'image/jpeg' : 'image/'+ext); baseCT.documentElement.appendChild(d); }
+          }
+          base.file('word/_rels/'+cheminNeuf.replace(/^word\//, '')+'.rels', ser(rp));
+        }
+        piece.__chemin = cheminNeuf;
+        const ov = baseCT.createElementNS(CTNS, 'Override'); ov.setAttribute('PartName', '/'+cheminNeuf);
+        ov.setAttribute('ContentType', 'application/vnd.openxmlformats-officedocument.wordprocessingml.'+(type===T_HDR ? 'header' : 'footer')+'+xml'); baseCT.documentElement.appendChild(ov);
+      }
+      const nr = baseRels.createElementNS(RELNS, 'Relationship'); nr.setAttribute('Id', nid); nr.setAttribute('Type', type);
+      nr.setAttribute('Target', (type===T_IMG ? cible.replace(/[^\/]+$/, '') : '')+nouveauNom); baseRels.documentElement.appendChild(nr);
+    }
+    // 2) styles : recopies sous un autre nom ; les reglages par defaut du document source deviennent un style de base
+    const sdefs = els(styles, 'docDefaults')[0], idDef = 'ZDefaut'+tag;
+    const stDef = creer(baseStyles, 'style', { type:'paragraph', styleId:idDef }); stDef.appendChild(creer(baseStyles, 'name', { val:'Defaut '+tag }));
+    stDef.appendChild(creer(baseStyles, 'uiPriority', { val:'99' }));
+    const pP = sdefs && els(sdefs, 'pPrDefault')[0], rP = sdefs && els(sdefs, 'rPrDefault')[0];
+    const pPr = creer(baseStyles, 'pPr'); if (pP) enfants(els(pP, 'pPr')[0]||pP).forEach(c=>pPr.appendChild(baseStyles.importNode(c, true)));
+    if (!enfants(pPr, 'spacing').length) pPr.appendChild(creer(baseStyles, 'spacing', { after:'0', line:'240', lineRule:'auto' }));   // neutralise l'interligne du socle
+    stDef.appendChild(pPr);
+    if (rP){ const rPr = creer(baseStyles, 'rPr'); enfants(els(rP, 'rPr')[0]||rP).forEach(c=>rPr.appendChild(baseStyles.importNode(c, true))); stDef.appendChild(rPr); }
+    baseStyles.documentElement.appendChild(stDef);
+    const defs = {};                                  // style par defaut de chaque type dans le document source
+    els(styles, 'style').forEach(s=>{ if (val(s, 'default')==='1') defs[val(s, 'type')] = val(s, 'styleId'); });
+    const renomme = id=>id ? id+'_'+tag : id;
+    els(styles, 'style').forEach(s=>{
+      const c = baseStyles.importNode(s, true); c.removeAttributeNS(W, 'default');
+      c.setAttributeNS(W, 'w:styleId', renomme(val(s, 'styleId')));
+      enfants(c, 'name').forEach(e=>e.setAttributeNS(W, 'w:val', val(e, 'val')+' '+tag));      // le nom aussi : certains logiciels fusionnent les styles de meme nom
+      enfants(c, 'aliases').forEach(e=>c.removeChild(e));
+      ['basedOn','next','link'].forEach(k=>enfants(c, k).forEach(e=>e.setAttributeNS(W, 'w:val', renomme(val(e, 'val')))));
+      if (val(c, 'type')==='paragraph' && !enfants(c, 'basedOn').length){
+        const b = creer(baseStyles, 'basedOn', { val:idDef }), nom = enfants(c, 'name')[0];
+        if (nom && nom.nextSibling) c.insertBefore(b, nom.nextSibling); else c.appendChild(b);
+      }
+      baseStyles.documentElement.appendChild(c);
+    });
+    // 3) listes : nouveaux numeros, sans identifiant de liste partage (nsid / tmpl) pour qu'elles ne se confondent pas avec celles du socle
+    const mapAbs = {}, mapNum = {};
+    if (num){
+      const premierNum = els(baseNum, 'num')[0];
+      els(num, 'abstractNum').forEach(a=>{
+        const nid = ++maxAbs; mapAbs[val(a, 'abstractNumId')] = nid;
+        const c = baseNum.importNode(a, true); c.setAttributeNS(W, 'w:abstractNumId', String(nid));
+        enfants(c, 'nsid').concat(enfants(c, 'tmpl')).forEach(e=>c.removeChild(e));
+        if (premierNum) baseNum.documentElement.insertBefore(c, premierNum); else baseNum.documentElement.appendChild(c);
+      });
+      els(num, 'num').forEach(n=>{
+        const nid = ++maxNum; mapNum[val(n, 'numId')] = nid;
+        const c = baseNum.importNode(n, true); c.setAttributeNS(W, 'w:numId', String(nid));
+        enfants(c, 'abstractNumId').forEach(e=>e.setAttributeNS(W, 'w:val', String(mapAbs[val(e, 'val')])));
+        baseNum.documentElement.appendChild(c);
+      });
+      els(baseStyles, 'numId').forEach(e=>{ /* styles recopies : remapper uniquement ceux du document source (suffixe) */
+        let p = e.parentNode; while (p && p.localName!=='style') p = p.parentNode;
+        if (p && /_z\d+$/.test(val(p, 'styleId')) && val(p, 'styleId').endsWith('_'+tag) && mapNum[val(e, 'val')]) e.setAttributeNS(W, 'w:val', String(mapNum[val(e, 'val')]));
+      });
+    }
+    // 4) corps, en-tetes et pieds : styles et listes remappes
+    parties.forEach(d=>{
+      els(d, 'pStyle').concat(els(d, 'rStyle'), els(d, 'tblStyle')).forEach(e=>e.setAttributeNS(W, 'w:val', renomme(val(e, 'val'))));
+      els(d, 'p').forEach(p=>{
+        if (enfants(p, 'pPr')[0] && enfants(enfants(p, 'pPr')[0], 'pStyle').length) return;
+        let pp = enfants(p, 'pPr')[0]; if (!pp){ pp = creer(d, 'pPr'); p.insertBefore(pp, p.firstChild); }
+        if (defs.paragraph) pp.insertBefore(creer(d, 'pStyle', { val:renomme(defs.paragraph) }), pp.firstChild);
+      });
+      els(d, 'tbl').forEach(t=>{
+        const tp = enfants(t, 'tblPr')[0]; if (!tp || enfants(tp, 'tblStyle').length || !defs.table) return;
+        tp.insertBefore(creer(d, 'tblStyle', { val:renomme(defs.table) }), tp.firstChild);
+      });
+      els(d, 'numId').forEach(e=>{ if (mapNum[val(e, 'val')]) e.setAttributeNS(W, 'w:val', String(mapNum[val(e, 'val')])); });
+    });
+    // 5) corps du document : fin de section portee par le dernier paragraphe (ou un paragraphe vide apres un tableau)
+    const corps = els(doc, 'body')[0], sect = enfants(corps, 'sectPr').pop();
+    if (sect){
+      enfants(sect, 'headerReference').concat(enfants(sect, 'footerReference')).forEach(e=>{
+        const k = e.getAttributeNS(R, 'id'); if (mapRid[k]) e.setAttributeNS(R, 'r:id', mapRid[k]);
+      });
+      pgNum(sect); completerSection(sect);
+      corps.removeChild(sect);
+    }
+    const contenu = enfants(corps).filter(c=>c.localName!=='sectPr');
+    let dernier = contenu[contenu.length-1];
+    if (!dernier || dernier.localName!=='p'){ dernier = creer(doc, 'p'); contenu.push(dernier); }
+    let pf = enfants(dernier, 'pPr')[0]; if (!pf){ pf = creer(doc, 'pPr'); dernier.insertBefore(pf, dernier.firstChild); }
+    if (sect){ const sc = baseDoc.importNode(sect, true); pf.appendChild(sc); }
+    blocs.push(contenu);
+    // pieds : numero de page du document et non du fichier
+    parties.slice(1).forEach(p=>{ base.file(p.__chemin, sectionnerFooters(ser(p))); });
+  }
+  // 6) assemblage : les documents sources viennent AVANT le socle, dans l'ordre de la liste
+  let ref = baseBody.firstChild;
+  blocs.forEach(contenu=>contenu.forEach(n=>baseBody.insertBefore(baseDoc.importNode(n, true), ref)));
+  const sBase = enfants(baseBody, 'sectPr').pop(); if (sBase){ pgNum(sBase); completerSection(sBase); }
+  // pieds du socle : meme numerotation par document
+  for (const nom of Object.keys(base.files).filter(n=>/^word\/footer[^\/]*\.xml$/.test(n))) base.file(nom, sectionnerFooters(await base.file(nom).async('string')));
+  base.file('word/document.xml', ser(baseDoc)); base.file('word/styles.xml', ser(baseStyles)); base.file('word/numbering.xml', ser(baseNum));
+  base.file('word/_rels/document.xml.rels', ser(baseRels)); base.file('[Content_Types].xml', ser(baseCT));
+  return await base.generateAsync({ type:'uint8array', mimeType:'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
 }
 
 // ---- Contexte d'un financement : tout ce qu'il faut pour remplir les documents ----
@@ -12054,6 +12240,64 @@ async function pfTelechargerPack(id, btn){
   }catch(e){ showToast('Échec : '+(e && e.message ? e.message : e)); }
   finally{ if (btn){ btn.disabled = false; btn.textContent = txt; } }
 }
+// Un seul fichier Word pour un ou plusieurs financements : pour chacun, le protocole, l'avenant et la convention de cautionnement, dans cet ordre.
+// (La fiche de financement est un tableau Excel : elle reste un fichier a part.)
+async function pfGenererDossierUnique(ids){
+  const liste = [];
+  for (const id of ids) for (const t of ['protocole','avenant','caution']){ const r = await pfGenererDoc(t, id); liste.push(await r.blob.arrayBuffer()); }
+  const octets = await pfFusionnerDocx(liste);
+  return new Blob([octets], { type:'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
+}
+async function pfTelechargerDossierUnique(id, btn){
+  const txt = btn ? btn.textContent : ''; if (btn){ btn.disabled = true; btn.textContent = 'Génération…'; }
+  try{
+    if (typeof JSZip==='undefined') throw new Error('la bibliothèque de compression n\'a pas pu se charger (connexion internet requise)');
+    const x = pfContexte(id); if (!x) throw new Error('financement introuvable');
+    const blob = await pfGenererDossierUnique([id]);
+    const nom = assainirNomFichier('Dossier_financement_'+x.nomAff.replace(/\s+/g,'_')+'_'+String(x.p.numero||x.rang).replace(/[^a-z0-9]+/gi,'_')+'.docx');
+    telechargerBlob(blob, nom); showToast('Dossier en un seul fichier téléchargé : '+nom, 'success');
+  }catch(e){ showToast('Échec : '+(e && e.message ? e.message : e)); }
+  finally{ if (btn){ btn.disabled = false; btn.textContent = txt; } }
+}
+// Choix des financements a mettre dans un seul fichier (par defaut : ceux de la derniere date de financement de la campagne)
+function pfFinsCampagne(){
+  const campId = prefCampagneActive();
+  return (state.prefinancements||[]).filter(p=>!campId || p.campagne_id===campId).map(p=>({ p, coop:coopById(p.cooperative_id) })).filter(l=>l.coop)
+    .sort((a,b)=>String(a.p.date_financement||'').localeCompare(String(b.p.date_financement||'')) || String(a.coop.nom).localeCompare(String(b.coop.nom),'fr',{sensitivity:'base'}));
+}
+function pfOuvrirDossiers(){
+  const fins = pfFinsCampagne(); if (!fins.length){ showToast('Aucun préfinancement à regrouper.'); return; }
+  const derniere = fins.reduce((m,l)=>String(l.p.date_financement||'')>m ? String(l.p.date_financement||'') : m, '');
+  state.pfSel = {}; fins.forEach(l=>{ if (String(l.p.date_financement||'')===derniere) state.pfSel[l.p.id] = true; });
+  state.modal = { type:'prefDossiers', payload:{} }; render();
+}
+function pfSelBasculer(id, on){ state.pfSel = state.pfSel || {}; if (on) state.pfSel[id] = true; else delete state.pfSel[id]; const b = document.getElementById('pf-sel-nb'); if (b) b.textContent = Object.keys(state.pfSel).length; }
+function pfSelTout(on){ state.pfSel = {}; if (on) pfFinsCampagne().forEach(l=>{ state.pfSel[l.p.id] = true; }); render(); }
+function pfDossiersModalHtml(m){
+  const fins = pfFinsCampagne(), sel = state.pfSel || {};
+  return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal wide"><h3>Dossiers de financement en un seul fichier</h3>'
+    + '<p class="hint">Coche les financements : le fichier Word contiendra, pour chacun, le protocole, l\'avenant et la convention de cautionnement, les uns à la suite des autres (chaque document garde sa mise en page et repart à la page 1). La fiche Excel reste un fichier à part.</p>'
+    + '<p class="hint" style="margin:0 0 8px"><a href="#" onclick="pfSelTout(true);return false;">Tout cocher</a> · <a href="#" onclick="pfSelTout(false);return false;">Tout décocher</a></p>'
+    + '<div style="max-height:56vh;overflow:auto;">'
+    + fins.map(l=>'<label style="display:flex;align-items:center;gap:10px;border:1px solid var(--border);border-radius:10px;padding:9px 12px;margin-bottom:6px;cursor:pointer;">'
+      + '<input type="checkbox" '+(sel[l.p.id]?'checked ':'')+'onchange="pfSelBasculer(\''+escJs(l.p.id)+'\',this.checked)">'
+      + '<span style="flex:1;"><b>'+esc(l.coop.nom)+'</b><span class="hint" style="display:block;margin:1px 0 0">'+(l.p.numero?'N° '+esc(l.p.numero)+' · ':'')+prefFmtDate(l.p.date_financement)+' · '+prefFmt(l.p.montant)+' FCFA</span></span></label>').join('')
+    + '</div><div class="actions"><span class="hint" style="margin-right:auto;"><b id="pf-sel-nb">'+Object.keys(sel).length+'</b> financement(s) choisi(s)</span><button class="btn" onclick="closeModal()">Fermer</button>'
+    + '<button class="btn btn-primary" onclick="pfTelechargerDossiersChoisis(this)">📄 Générer le fichier unique</button></div></div></div>';
+}
+async function pfTelechargerDossiersChoisis(btn){
+  const ids = pfFinsCampagne().filter(l=>(state.pfSel||{})[l.p.id]).map(l=>l.p.id);
+  if (!ids.length){ showToast('Coche au moins un financement.'); return; }
+  const txt = btn ? btn.textContent : ''; if (btn){ btn.disabled = true; btn.textContent = 'Génération…'; }
+  try{
+    if (typeof JSZip==='undefined') throw new Error('la bibliothèque de compression n\'a pas pu se charger (connexion internet requise)');
+    const blob = await pfGenererDossierUnique(ids);
+    const camp = (state.campagnes||[]).find(c=>c.id===prefCampagneActive());
+    const nom = assainirNomFichier('Dossiers_financement_'+(camp?camp.nom+'_':'')+new Date().toISOString().slice(0,10)+'_'+ids.length+'_cooperative'+(ids.length>1?'s':'')+'.docx');
+    telechargerBlob(blob, nom); showToast('Fichier unique téléchargé : '+nom, 'success');
+  }catch(e){ showToast('Échec : '+(e && e.message ? e.message : e)); }
+  finally{ if (btn){ btn.disabled = false; btn.textContent = txt; } }
+}
 function pfOuvrirDocs(id){ state.modal = { type:'prefDocs', payload:{ id } }; render(); }
 function pfDocsModalHtml(m){
   const x = pfContexte(m.payload.id); if (!x) return '';
@@ -12068,7 +12312,7 @@ function pfDocsModalHtml(m){
       + '</div>').join('')
     + '</div><div class="actions">'
     + (manque ? '<button class="btn" onclick="prefOuvrir(\''+escJs(x.coop.id)+'\',\''+escJs(x.p.id)+'\')">Compléter les informations</button>' : '')
-    + '<button class="btn" onclick="pfVoirDossier(\''+escJs(x.coop.id)+'\')">Voir le dossier Préfinancement</button><button class="btn" onclick="pfRangerDepuisModal(\''+escJs(x.p.id)+'\',this)">🗂 Ranger dans le dossier</button><button class="btn" onclick="closeModal()">Fermer</button><button class="btn btn-primary" onclick="pfTelechargerPack(\''+escJs(x.p.id)+'\',this)">📦 Tout télécharger (ZIP)</button></div></div></div>';
+    + '<button class="btn" onclick="pfVoirDossier(\''+escJs(x.coop.id)+'\')">Voir le dossier Préfinancement</button><button class="btn" onclick="pfRangerDepuisModal(\''+escJs(x.p.id)+'\',this)">🗂 Ranger dans le dossier</button><button class="btn" onclick="closeModal()">Fermer</button><button class="btn" onclick="pfTelechargerDossierUnique(\''+escJs(x.p.id)+'\',this)" title="Protocole + avenant + convention dans un seul fichier Word (la fiche Excel reste à part)">📄 Un seul fichier (Word)</button><button class="btn btn-primary" onclick="pfTelechargerPack(\''+escJs(x.p.id)+'\',this)">📦 Tout télécharger (ZIP)</button></div></div></div>';
 }
 
 // ---- Champs d'identite (formulaire d'un financement et suivi de la cooperative) ----
