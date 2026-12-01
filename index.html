@@ -11614,7 +11614,7 @@ async function prefFichePdf(id, btn){
 //  - Caution : le représentant légal se porte caution, plafond = total des financements à cette date.
 //  - Fiche Excel : une par financement, reprise telle quelle du modèle ECORIGINE.
 // Les références suivent l'année et le nombre de financements de la coopérative :
-//  protocole ECO-<année>-PAP-<n°>, avenant « Avenant N°<rang-1> », caution ECO-<année>-<COOP> <rang>.
+//  protocole ECO-<campagne>-<COOP>-PAP, avenant ECO-<campagne>-<COOP>-APA-<rang>, convention ECO-<campagne>-<COOP>-CCS-<rang> (ex. ECO-2627-SAMATOU-PAP).
 // =====================================================================================================================
 const PF_W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
 const PF_TRAIT = '…………………';          // champ laissé à compléter à la main quand l'information manque
@@ -11709,6 +11709,21 @@ async function pfEditerDocx(octets, fn){
 }
 
 // ---- Contexte d'un financement : tout ce qu'il faut pour remplir les documents ----
+// Numérotation des documents (décision de Nabi, 01/12/2026) : la campagne remplace l'année du financement (2026-2027 -> « 2627 », collé, sans tiret),
+// le nom de la coopérative est son nom court (sans SCOOPS / COOP-CA : « SCOOPS SAMATOU » -> SAMATOU), et le type de document
+// se lit dans les lettres : PAP = protocole d'accord, APA = avenant au protocole, CCS = convention de cautionnement solidaire.
+function pfCodeCampagne(camp, dateIso){
+  const m = String((camp&&camp.nom)||'').match(/(\d{4}).*?(\d{4})/);
+  if (m) return m[1].slice(2)+m[2].slice(2);
+  const d = String(dateIso||'').match(/^(\d{4})-(\d{2})/); if (!d) return '';      // sans nom de campagne : la campagne cacao commence en octobre
+  const y = Number(d[1]), a = Number(d[2])>=10 ? y : y-1; return String(a).slice(2)+String(a+1).slice(2);
+}
+const PF_MOTS_STATUT = { SCOOPS:1, SCOOP:1, SCCOOPS:1, SCCOPS:1, SCOPS:1, COOP:1, CA:1, COOPCA:1 };   // forme juridique : jamais dans le nom court
+function pfNomCourt(nom){
+  const brut = pfSansAccent(nom).toUpperCase();
+  const mots = brut.split(/[^A-Z0-9]+/).filter(Boolean).filter(w=>!PF_MOTS_STATUT[w]);
+  return (mots.length ? mots : brut.split(/[^A-Z0-9]+/).filter(Boolean)).join('-');
+}
 function pfAnneeCampagne(camp){ const m = String((camp&&camp.nom)||'').match(/(\d{4}).*?(\d{4})/); return m ? [m[1], m[2]] : ['', '']; }
 function pfFonctionDefaut(coop){ return fonctionRepresentantFor(coop && coop.nom); }
 function pfSignataire(coop, info){
@@ -11741,7 +11756,7 @@ function pfContexteDe(p, D){
   const sig = pfSignataire(coop, D.info);
   const benef = pfBeneficiaire(p, sig);
   const nomAff = nomAfficheContrat(coop.nom);
-  const codeNom = pfSansAccent(nomAff).toUpperCase().replace(/[^A-Z0-9]+/g,'-').replace(/^-|-$/g,'');
+  const nomCourt = pfNomCourt(coop.nom), codeCamp = pfCodeCampagne(camp, dateProto);
   const sommeAvant = avant.reduce((t,x)=>t+(Number(x.montant)||0),0);
   const livAvant = (D.livraisons||[]).filter(l=>l.date && l.date<=p.date_financement).reduce((t,l)=>t+(l.net||0),0);
   const solde = Math.max(0, Math.round(sommeAvant - livAvant));
@@ -11751,9 +11766,9 @@ function pfContexteDe(p, D){
   const cumul = jusque.reduce((t,x)=>t+(Number(x.montant)||0),0);
   return {
     p, coop, camp, info:D.info||{}, rang, nbFinancements:liste.length, annee, a1, a2,
-    refProto: 'ECO-'+annee+'-PAP-'+String(ordre).padStart(3,'0'), dateProto,
-    refAvenant: 'ECO-'+annee+'-PAP-'+String(ordre).padStart(3,'0'), numAvenant: String(rang).padStart(2,'0'),
-    refCaution: 'ECO-'+annee+'-'+codeNom+' '+String(rang).padStart(2,'0'),
+    refProto: 'ECO-'+codeCamp+'-'+nomCourt+'-PAP', dateProto, codeCamp, nomCourt,
+    refAvenant: 'ECO-'+codeCamp+'-'+nomCourt+'-APA-'+String(rang).padStart(2,'0'), numAvenant: String(rang).padStart(2,'0'),
+    refCaution: 'ECO-'+codeCamp+'-'+nomCourt+'-CCS-'+String(rang).padStart(2,'0'),
     sig, benef, nomAff, nomComplet: coop.nom_complet ? String(coop.nom_complet).trim() : '',
     siege: coop.siege_social || coop.ville || '',
     montant, sommeAvant, solde, soldeMandat, soldeRevolving: solde-soldeMandat, soldeMiseEnCompte: 0, totalDette: solde+montant, plafondCaution: Math.round(cumul),
@@ -11803,7 +11818,9 @@ function pfRemplirAvenant(dom, x){
   const bilan = { introuvables:[] };
   const essai = (n, nom)=>{ if (!n) bilan.introuvables.push(nom); };
   const s = x.sig, b = x.benef;
-  essai(pfRemplacerTout(dom, 'ECO-2025-PAP-001', x.refAvenant), 'référence');
+  // le modèle porte deux fois « ECO-2025-PAP-001 » : la référence de l'avenant (en-tête) et celle du protocole (clauses inchangées)
+  pfRemplacerDans(dom, 'Toutes les clauses', 'ECO-2025-PAP-001', x.refProto);       // d'abord la référence du protocole dans les clauses inchangées…
+  essai(pfRemplacerTout(dom, 'ECO-2025-PAP-001', x.refAvenant), 'référence');          // …puis celle de l'avenant (en-tête)
   essai(pfRemplacerTout(dom, 'N°01', 'N°'+x.numAvenant), 'numéro d\'avenant');
   essai(pfRemplacerTout(dom, 'PAP-2425-REV-001', x.refProto), 'référence du protocole');
   essai(pfRemplacerDans(dom, 'liées au protocole', '04/11/2024', pfDateFr(x.dateProto)), 'date du protocole');
@@ -11936,7 +11953,7 @@ async function pfGenererDoc(type, id){
   }
   const cfg = {
     protocole:{ url:'modeles/protocole_accord_prefinancement.docx', fn:pfRemplirProtocole, nom:'Protocole_accord_'+nomC+'_'+x.refProto+'.docx' },
-    avenant:{ url:'modeles/avenant_protocole_accord.docx', fn:pfRemplirAvenant, nom:'Avenant_'+x.numAvenant+'_'+nomC+'.docx' },
+    avenant:{ url:'modeles/avenant_protocole_accord.docx', fn:pfRemplirAvenant, nom:'Avenant_'+x.refAvenant+'.docx' },
     caution:{ url:'modeles/convention_cautionnement.docx', fn:pfRemplirCaution, nom:'Convention_cautionnement_'+nomC+'_'+x.refCaution.replace(/\s+/g,'_')+'.docx' }
   }[type];
   const r = await pfEditerDocx(await pfChargerModele(cfg.url), dom=>cfg.fn(dom, x));
