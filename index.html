@@ -5773,7 +5773,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-11-29-722';
+const APP_VERSION = '2026-12-02-723';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -36809,6 +36809,59 @@ function declRapportCsv(){
   const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['﻿'+rows.map(r=>r.map(q).join(';')).join('\r\n')],{type:'text/csv;charset=utf-8'}));
   a.download = 'Analyse_rapport_declarations_'+new Date().toISOString().slice(0,10)+'.csv'; document.body.appendChild(a); a.click(); a.remove();
 }
+// Rapport (.xlsx, pas un CSV) à envoyer tel quel à chaque coopérative : une feuille par coopérative, une ligne par motif de rejet,
+// regroupée (fusion de cellules) sous le numéro de la déclaration concernée. Seules les déclarations encore « A confirmer » dont
+// au moins une anomalie est à corriger par la coopérative (acteur==='coop') y figurent ; demande de Nabi (01/12/2026).
+function declRapportCoopGroupes(R){
+  const par = {};
+  R.T.filter(t=>t.statut==='A confirmer').forEach(t=>{
+    const lignes = t.reelles.filter(a=>a.acteur==='coop'); if (!lignes.length) return;
+    (par[t.coop] = par[t.coop]||[]).push({ t, lignes });
+  });
+  return Object.keys(par).sort((a,b)=>a.localeCompare(b,'fr')).map(nom=>({ nom, decls:par[nom] }));
+}
+async function declRapportCoopXlsx(){
+  const R = state.declRapport; if (!R) return;
+  const groupes = declRapportCoopGroupes(R);
+  if (!groupes.length){ showToast('Aucune déclaration à corriger par une coopérative dans ce rapport.'); return; }
+  let ExcelJS; try{ ExcelJS = await qcChargerExcelJS(); }catch(e){ showToast('Impossible de préparer le classeur : '+e.message, 'error'); return; }
+  const wb = new ExcelJS.Workbook(); wb.creator = 'ORIGEN · ECORIGINE'; wb.created = new Date();
+  const dateJour = dateFr(aujourdhuiIso());
+  const sm = wb.addWorksheet('Sommaire', { views:[{ state:'frozen', ySplit:3 }] });
+  qcBandeauTitre(sm, 3, 'ECORIGINE — Déclarations RA à corriger', 'Rapport Elijah '+R.nom+' · analysé le '+dateJour+' · '+groupes.length+' coopérative(s) concernée(s), avant validation sur RACP');
+  ['Coopérative','Déclarations à corriger','Anomalies à corriger'].forEach((h,i)=>{ const c = sm.getCell(3,i+1); qcStyleCellule(c, { fill:QC_XL.accent, couleur:QC_XL.blanc, gras:true, h:'center' }); c.value = h; });
+  sm.columns = [{ width:42 },{ width:24 },{ width:22 }];
+  const noms = {};
+  groupes.forEach((g,i)=>{
+    const nbAno = g.decls.reduce((s,d)=>s+d.lignes.length,0), r = 4+i;
+    [g.nom, g.decls.length, nbAno].forEach((v,ci)=>{ const c = sm.getCell(r,ci+1); qcStyleCellule(c, { h: ci===0?'left':'center', fill: i%2?QC_XL.zebre:QC_XL.blanc }); c.value = v; });
+  });
+  groupes.forEach(g=>{
+    let base = g.nom.replace(/[\\\/\?\*\[\]:]/g,' ').trim().slice(0,31) || 'Coopérative', nom = base, n = 2;
+    while (noms[nom]){ nom = base.slice(0,28)+' ('+n+')'; n++; } noms[nom] = true;
+    const ws = wb.addWorksheet(nom, { views:[{ state:'frozen', ySplit:3 }] });
+    qcBandeauTitre(ws, 5, 'Corrections à apporter à vos déclarations RACP — '+g.nom, 'Rainforest Alliance · merci de corriger ces déclarations sur RACP avant que nous puissions les confirmer · '+dateJour);
+    ['N° transaction','Connaissement','Volume déclaré (kg)','Anomalie constatée (motif de rejet)','Correction à apporter'].forEach((h,i)=>{ const c = ws.getCell(3,i+1); qcStyleCellule(c, { fill:QC_XL.accent, couleur:QC_XL.blanc, gras:true, h:'center', retour:true }); c.value = h; });
+    ws.getRow(3).height = 26; ws.columns = [{ width:16 },{ width:20 },{ width:18 },{ width:46 },{ width:52 }];
+    const bordEpais = { style:'medium', color:{ argb:QC_XL.teal } };
+    let r = 4;
+    g.decls.forEach((d,gi)=>{
+      const debut = r;
+      d.lignes.forEach((a,li)=>{
+        if (li===0){ ws.getCell(r,1).value = d.t.id; ws.getCell(r,2).value = d.t.conn; if (d.t.volume!=null) ws.getCell(r,3).value = d.t.volume; }
+        ws.getCell(r,4).value = a.titre; ws.getCell(r,5).value = a.correction||'';
+        [1,2,3,4,5].forEach(ci=>{ const c = ws.getCell(r,ci); qcStyleCellule(c, { fill: gi%2?QC_XL.zebre:QC_XL.blanc, retour: ci>=4, h: ci===3?'right':'left' }); });
+        ws.getCell(r,3).numFmt = '#,##0'; r++;
+      });
+      const fin = r-1;
+      if (fin>debut) [1,2,3].forEach(ci=>ws.mergeCells(debut,ci,fin,ci));
+      for (let rr=debut; rr<=fin; rr++) for (let ci=1; ci<=5; ci++){ const c = ws.getCell(rr,ci), b = Object.assign({}, c.border); if (rr===debut) b.top = bordEpais; if (rr===fin) b.bottom = bordEpais; if (ci===1) b.left = bordEpais; if (ci===5) b.right = bordEpais; c.border = b; }
+    });
+    ws.mergeCells(r,1,r,5); const note = ws.getCell(r,1); note.value = 'Merci de corriger ces déclarations sur RACP puis de nous prévenir.'; qcStyleCellule(note, { italique:true, couleur:QC_XL.grisTxt, bordure:false });
+  });
+  await qcTelechargerClasseur(wb, 'Declarations_RA_a_corriger_'+new Date().toISOString().slice(0,10)+'.xlsx');
+  showToast('Rapport Excel prêt : '+groupes.length+' coopérative(s), une feuille chacune.', 'success');
+}
 function declRapportHtml(){
   const R = state.declRapport; if (!R) return '';
   const aConf = R.T.filter(t=>t.statut==='A confirmer'), deja = R.T.filter(t=>t.statut!=='A confirmer');
@@ -36817,7 +36870,7 @@ function declRapportHtml(){
   const ligne = (t, a)=>'<div style="padding:3px 0;border-top:1px solid var(--border)"><b>'+esc(t.conn)+'</b> <span class="hint" style="margin:0">· n° '+esc(t.id)+' · '+fmtNum(t.volume||0)+' kg</span><br>'+esc(a)+'</div>';
   let h = '<div style="border:1.5px solid var(--accent);border-radius:14px;padding:14px 16px;margin-bottom:14px;background:var(--surface-2)">'
     + '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:8px"><h4 style="margin:0;flex:1">Analyse du rapport <small style="font-weight:600;color:var(--ink-faint)">'+esc(R.nom)+'</small></h4>'
-    + '<button class="btn" onclick="declRapportCsv()">⬇ Télécharger l\'analyse (Excel)</button><button class="btn" onclick="declRapportFermer()">Fermer</button></div>'
+    + '<button class="btn btn-primary" onclick="declRapportCoopXlsx()" title="Un fichier .xlsx propre, une feuille par coopérative, à envoyer telle quelle pour qu\'elle corrige ses déclarations avant validation">📊 Rapport à envoyer aux coopératives (Excel)</button><button class="btn" onclick="declRapportCsv()">⬇ Télécharger l\'analyse (CSV)</button><button class="btn" onclick="declRapportFermer()">Fermer</button></div>'
     + '<p style="margin:0 0 10px">'+fmtNum(R.nbLignes)+' anomalies sur '+fmtNum(R.T.length)+' transactions. <b>À confirmer : '+aConf.length+'</b> — '
     + fmtNum(nCoop.length)+' à corriger par la coopérative, '+fmtNum(nOri.length)+' à vérifier côté ORIGEN, '+fmtNum(nEx.length)+' à examiner, '+fmtNum(nOk.length)+' sans anomalie réelle. <b>Déjà confirmées : '+deja.length+'</b>'+(R.T.some(t=>t.horsCampagne) ? ' (dont '+R.T.filter(t=>t.horsCampagne).length+' d\'une campagne précédente)' : '')+'.</p>';
   // coopératives : un bloc par coopérative avec le message à envoyer
