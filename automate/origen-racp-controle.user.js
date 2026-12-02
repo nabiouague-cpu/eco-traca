@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Elijah — contrôle des déclarations RACP (ORIGEN)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.5.1
+// @version      0.5.2
 // @description  Fait des tours réguliers sur MultiTrace (RACP), envoie ses verdicts à ORIGEN (onglet Déclaration) et confirme sur RACP uniquement les lignes que Nabi a demandées. Lit les transactions affichées dans MultiTrace (RACP), ouvre leur détail et les compare avec ORIGEN selon le guide de déclaration (poids net payé, prime, code RA, camion/remorque, dates, pièces jointes, doublons) et dit quelles lignes valider. Lecture seule : ne clique jamais sur Confirmer/Rejeter.
 // @author       ECORIGINE — ORIGEN
 // @match        https://portal.ra.org/*
@@ -18,7 +18,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.5.1';
+  const VERSION = '0.5.2';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/multitrace-controle';
   const API2 = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/racp-declarations';   // tours, ordres de validation
   const PHRASE_PRIME = 'Prime utilisée pour la déclaration : 121,06 USD/t (= 70 FCFA/kg), au taux du 1er octobre 2026 : 1 USD = 578,248 FCFA.';  // doit figurer dans le commentaire de la déclaration (demande de Nabi, 30/11)
@@ -240,12 +240,20 @@
   // Décision de Nabi (02/12) : Elijah ne lit plus les déclarations déjà confirmées. Sur RACP le filtre Statut est une rangée de cases à cocher
   // (Confirmé, A confirmer, Rejeté, Retiré, Annulation demandée, Annulé, Annulation rejetée, Tous). On ne laisse cochée que « A confirmer », puis « Rechercher ».
   const EST_A_CONFIRMER = /^\s*(a|à)\s*confirmer\s*$/i;
+  const NOMS_STATUT = /^(confirm[ée]|a confirmer|à confirmer|rejet[ée]|retir[ée]|annulation demand[ée]e|annul[ée]|annulation rejet[ée]e|tous)$/i;
+  // v0.5.2 : le libellé d'une case peut être dans un <label for>, un <label> parent, un texte voisin ou un élément voisin : on prend le premier candidat qui est un nom de statut connu.
   function casesStatut() {
     return [...document.querySelectorAll('input[type=checkbox]')].map((el) => {
-      let txt = ''; const lab = el.id ? document.querySelector('label[for="' + el.id.replace(/"/g, '') + '"]') : null;
-      if (lab) txt = lab.textContent; else if (el.nextSibling && el.nextSibling.textContent && el.nextSibling.textContent.trim()) txt = el.nextSibling.textContent; else if (el.nextElementSibling) txt = el.nextElementSibling.textContent; else if (el.parentElement) txt = el.parentElement.textContent;
-      return { el, txt: VIDE(txt) };
-    }).filter((c) => c.txt && c.txt.length < 40);
+      const cands = [];
+      if (el.id) { const lab = document.querySelector('label[for="' + el.id.replace(/"/g, '') + '"]'); if (lab) cands.push(lab.textContent); }
+      const lp = el.closest ? el.closest('label') : null; if (lp) cands.push(lp.textContent);
+      if (el.nextSibling) cands.push(el.nextSibling.textContent);
+      if (el.nextElementSibling) cands.push(el.nextElementSibling.textContent);
+      if (el.parentElement) { cands.push(el.parentElement.textContent); if (el.parentElement.nextElementSibling) cands.push(el.parentElement.nextElementSibling.textContent); }
+      if (el.parentElement && el.parentElement.parentElement) cands.push(el.parentElement.parentElement.textContent);
+      const bon = cands.map(VIDE).find((t) => NOMS_STATUT.test(t));
+      return { el, txt: bon || '' };
+    }).filter((c) => c.txt);
   }
   function etatFiltre() {
     const cs = casesStatut(); const cible = cs.find((c) => EST_A_CONFIRMER.test(c.txt));
@@ -517,7 +525,7 @@
     // La liste est « filtrée A confirmer » seulement si le filtre est réglé, que toutes les lignes lues sont bien « A confirmer » et que la liste est lue en entier :
     // ORIGEN peut alors considérer qu'une ligne « A confirmer » absente de la liste n'y est plus (confirmée ou retirée sur RACP).
     const filtreSur = filtreStatut && infoListe.complete && dc.lignes.length > 0 && dc.lignes.every((l) => l.statut === 'A confirmer');
-    messageRobot = (filtreSur ? 'Filtre « A confirmer » actif · ' : filtreStatut ? 'Filtre réglé mais liste incomplète ou mélangée · ' : 'Filtre « A confirmer » introuvable : lecture de tout l’historique · ') + messageRobot;
+    messageRobot = (filtreSur ? 'Filtre « A confirmer » actif · ' : filtreStatut ? 'Filtre réglé mais liste incomplète ou mélangée · ' : 'Filtre « A confirmer » introuvable (' + document.querySelectorAll('input[type=checkbox]').length + ' case(s) à cocher sur la page, ' + casesStatut().length + ' reconnue(s)) : lecture de tout l’historique · ') + messageRobot;
     await appeler('scan', { lignes, version: VERSION, essai: essaiActif(), message: messageRobot, filtre: filtreSur ? 'A confirmer' : '' }, API2);
     return lignes.length;
   }
