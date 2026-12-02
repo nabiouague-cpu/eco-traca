@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Elijah — contrôle des déclarations RACP (ORIGEN)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.4.9
+// @version      0.5.0
 // @description  Fait des tours réguliers sur MultiTrace (RACP), envoie ses verdicts à ORIGEN (onglet Déclaration) et confirme sur RACP uniquement les lignes que Nabi a demandées. Lit les transactions affichées dans MultiTrace (RACP), ouvre leur détail et les compare avec ORIGEN selon le guide de déclaration (poids net payé, prime, code RA, camion/remorque, dates, pièces jointes, doublons) et dit quelles lignes valider. Lecture seule : ne clique jamais sur Confirmer/Rejeter.
 // @author       ECORIGINE — ORIGEN
 // @match        https://portal.ra.org/*
@@ -18,7 +18,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.4.9';
+  const VERSION = '0.5.0';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/multitrace-controle';
   const API2 = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/racp-declarations';   // tours, ordres de validation
   const PHRASE_PRIME = 'Prime utilisée pour la déclaration : 121,06 USD/t (= 70 FCFA/kg), au taux du 1er octobre 2026 : 1 USD = 578,248 FCFA.';  // doit figurer dans le commentaire de la déclaration (demande de Nabi, 30/11)
@@ -236,19 +236,38 @@
     });
     return cands[0] || null;
   }
+  // ---------- FILTRE « A CONFIRMER » (v0.5.0) ----------
+  // Décision de Nabi (02/12) : Elijah ne lit plus les déclarations déjà confirmées. Il règle le filtre Statut de RACP sur « A confirmer » avant de lire.
+  // Constat : en lisant tout l'historique (360 lignes, 12 pages) il ratait CTW-34, déclaré le 01/12. Si le filtre est introuvable, il lit comme avant et le dit.
+  const EST_A_CONFIRMER = /^\s*(a|à)\s*confirmer\s*$/i;
+  function selectStatut() { return [...document.querySelectorAll('select')].find((x) => [...x.options].some((o) => EST_A_CONFIRMER.test(o.text))) || null; }
+  let filtreStatut = false;
+  async function reglerFiltre() {
+    filtreStatut = false;
+    let sel = selectStatut(); if (!sel) return false;
+    const cible = [...sel.options].find((o) => EST_A_CONFIRMER.test(o.text)); if (!cible) return false;
+    if (sel.value !== cible.value) {
+      sel.value = cible.value; sel.dispatchEvent(new Event('change', { bubbles: true })); await attendre(1500);
+      sel = selectStatut(); if (!sel) return false;
+      if (sel.value !== cible.value) { sel.value = cible.value; }
+      await rafraichirListe();
+    } else { await rafraichirListe(); }
+    sel = selectStatut(); filtreStatut = !!sel && [...sel.options].some((o) => o.value === sel.value && EST_A_CONFIRMER.test(o.text));
+    return filtreStatut;
+  }
   let infoListe = { lues: 0, total: null, pages: 1, complete: true };
   async function lireLignesPages() {
     await reglerTaillePage();
     const total = totalAnnonce(); const tous = []; const vus = {}; let pages = 1;
     const ajouter = () => lireLignes().forEach((l) => { if (!vus[l.id]) { vus[l.id] = true; tous.push(l); } });
-    ajouter();
+    ajouter(); let fin = false;
     while (pages < 25 && (total == null || tous.length < total)) {
-      const suiv = lienPageSuivante(); if (!suiv) break;
+      const suiv = lienPageSuivante(); if (!suiv) { fin = true; break; }
       const avantT = tableau(), avantId = premierId(), n0 = tous.length;
       suiv.click(); if (!(await attendreChangement(avantT, avantId))) break;
       pages++; ajouter(); if (tous.length === n0) break;
     }
-    infoListe = { lues: tous.length, total, pages, complete: total == null ? pages > 1 || tous.length < 100 : tous.length >= total };
+    infoListe = { lues: tous.length, total, pages, complete: total == null ? fin : tous.length >= total };
     return tous;
   }
 
@@ -368,7 +387,8 @@
     try { await controlerCorps(); } finally { occupe = false; }
   }
   async function controlerCorps() {
-    dire('Lecture de la liste RACP (toutes les pages)…');
+    dire('Réglage du filtre « A confirmer » puis lecture de la liste RACP…');
+    try { await reglerFiltre(); } catch (e) { filtreStatut = false; }
     const lignes = await lireLignesPages();
     if (!lignes.length) { dire('<b style="color:#b3261e">Aucune transaction trouvée sur cette page.</b> Ouvre MultiTrace › onglet Transaction, puis lance une recherche.'); return; }
     dire('Lecture de ' + lignes.length + ' ligne(s) et comparaison avec ORIGEN…');
@@ -482,7 +502,11 @@
     messageRobot = 'Tour : ' + lignes.length + ' ligne(s), ' + (n('ok') + n('arrondi')) + ' à valider, ' + n('examiner') + ' à examiner, ' + n('erreur') + ' erreur(s)'
       + (infoListe.total != null ? ' · RACP annonce ' + infoListe.total + ' enregistrement(s), ' + infoListe.lues + ' lu(s) sur ' + infoListe.pages + ' page(s)' : ' · total RACP non lisible, ' + infoListe.pages + ' page(s) lue(s)')
       + (infoListe.complete ? '' : ' · LISTE INCOMPLÈTE : ' + (infoListe.total != null ? (infoListe.total - infoListe.lues) + ' ligne(s) non lue(s)' : 'pagination non reconnue'));
-    await appeler('scan', { lignes, version: VERSION, essai: essaiActif(), message: messageRobot }, API2);
+    // La liste est « filtrée A confirmer » seulement si le filtre est réglé, que toutes les lignes lues sont bien « A confirmer » et que la liste est lue en entier :
+    // ORIGEN peut alors considérer qu'une ligne « A confirmer » absente de la liste n'y est plus (confirmée ou retirée sur RACP).
+    const filtreSur = filtreStatut && infoListe.complete && dc.lignes.length > 0 && dc.lignes.every((l) => l.statut === 'A confirmer');
+    messageRobot = (filtreSur ? 'Filtre « A confirmer » actif · ' : filtreStatut ? 'Filtre réglé mais liste incomplète ou mélangée · ' : 'Filtre « A confirmer » introuvable : lecture de tout l’historique · ') + messageRobot;
+    await appeler('scan', { lignes, version: VERSION, essai: essaiActif(), message: messageRobot, filtre: filtreSur ? 'A confirmer' : '' }, API2);
     return lignes.length;
   }
 
