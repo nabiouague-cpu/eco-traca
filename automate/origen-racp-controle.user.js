@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Elijah — contrôle des déclarations RACP (ORIGEN)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.4.7
+// @version      0.4.8
 // @description  Fait des tours réguliers sur MultiTrace (RACP), envoie ses verdicts à ORIGEN (onglet Déclaration) et confirme sur RACP uniquement les lignes que Nabi a demandées. Lit les transactions affichées dans MultiTrace (RACP), ouvre leur détail et les compare avec ORIGEN selon le guide de déclaration (poids net payé, prime, code RA, camion/remorque, dates, pièces jointes, doublons) et dit quelles lignes valider. Lecture seule : ne clique jamais sur Confirmer/Rejeter.
 // @author       ECORIGINE — ORIGEN
 // @match        https://portal.ra.org/*
@@ -18,7 +18,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.4.4';
+  const VERSION = '0.4.8';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/multitrace-controle';
   const API2 = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/racp-declarations';   // tours, ordres de validation
   const PHRASE_PRIME = 'Prime utilisée pour la déclaration : 121,06 USD/t (= 70 FCFA/kg), au taux du 1er octobre 2026 : 1 USD = 578,248 FCFA.';  // doit figurer dans le commentaire de la déclaration (demande de Nabi, 30/11)
@@ -57,6 +57,10 @@
     lignes.forEach((l) => {
       const v = (verdicts[l.id] = { niveau: 'hors', raisons: [], usd: null });
       const estCamion = EST_CONNAISSEMENT.test(l.refVendeur || '');
+      if (!estCamion && /^Vendre$/i.test(l.activite) && l.statut === 'A confirmer' && /ECORIGINE/i.test(l.vers || '') && !/ECORIGINE/i.test(l.de || '')) {
+        v.niveau = 'erreur'; v.raisons.push('Déclaration d’une coopérative vers ECORIGINE sans numéro de connaissement valide : référence vendeur « ' + (l.refVendeur || '(vide)') + ' » (attendu : SCxxxxxx-2026-2-n). La coopérative doit corriger la référence.');
+        return;
+      }
       if (!estCamion) { v.raisons.push(/Remboursement/i.test(l.activite) ? 'Remboursement de volume : hors contrôle des camions' : 'Pas un camion de coopérative (vente de lot à un client ?) : hors contrôle'); return; }
       if (/Annuler la Transaction/i.test(l.activite)) { v.raisons.push(l.statut === 'Annulé' ? 'Annulation passée (comptée dans le net du connaissement)' : 'Annulation « ' + l.statut + ' » : sans effet'); v.niveau = 'clos'; return; }
       if (!/^Vendre$/i.test(l.activite)) { v.raisons.push('Activité « ' + l.activite + ' » : hors contrôle'); return; }
@@ -194,9 +198,56 @@
       const div = (x) => { const d = x.querySelector('div'); return d ? d.textContent.trim() : ''; };
       const nomSans = (x) => { const d = div(x); return txt(x).replace(d, '').trim(); };
       const id = txt(c[1]); if (!/^\d+$/.test(id)) return;
-      out.push({ tr: r, href: (c[1].querySelector('a') || {}).href || '', id, activite: txt(c[2]), statut: txt(c[3]), de: nomSans(c[4]), refVendeur: div(c[4]), vers: nomSans(c[5]), refAcheteur: div(c[5]), rapportePar: txt(c[6]), sousProduit: txt(c[8]), volume: num(txt(c[10])), date: txt(c[12]) });
+      out.push({ tr: r, confHref: hrefConfirmerRow(r), href: (c[1].querySelector('a') || {}).href || '', id, activite: txt(c[2]), statut: txt(c[3]), de: nomSans(c[4]), refVendeur: div(c[4]), vers: nomSans(c[5]), refAcheteur: div(c[5]), rapportePar: txt(c[6]), sousProduit: txt(c[8]), volume: num(txt(c[10])), date: txt(c[12]) });
     });
     return out;
+  }
+
+  // ---------- LECTURE DE TOUTES LES PAGES DE LA LISTE (v0.4.8) ----------
+  // Constat du 02/12 : Elijah ne lisait que la 1re page de RACP (16 lignes) et ratait des déclarations (ex. CTW-34). Il règle maintenant « 100 lignes par page »,
+  // compare le nombre de lignes lues au total annoncé par RACP (« N enregistrements ») et tourne les pages ; s'il ne peut pas tout lire, il le dit à ORIGEN.
+  const VIDE = (x) => String(x || '').replace(/[\s ]+/g, ' ').trim();
+  function totalAnnonce() {
+    const feuilles = [...document.querySelectorAll('span,div,td,p,label')].filter((e) => !e.children.length);
+    for (const e of feuilles) { const m = /^(\d[\d\s ]*)\s+(?:enregistrements?|records?)$/i.exec(VIDE(e.textContent)); if (m) return parseInt(m[1].replace(/\D/g, ''), 10); }
+    return null;
+  }
+  function selectTaille() {
+    return [...document.querySelectorAll('select')].find((x) => [...x.options].some((o) => /^\s*100\s*$/.test(o.text) || o.value === '100')) || null;
+  }
+  function premierId() { const t = tableau(); const l = t ? lireLignes() : []; return l.length ? l[0].id : ''; }
+  async function attendreChangement(avantTable, avantId) {
+    for (let i = 0; i < 40; i++) { await attendre(400); const t = tableau(); if (t && (t !== avantTable || premierId() !== avantId) && t.rows.length > 1) { await attendre(500); return true; } }
+    return false;
+  }
+  async function reglerTaillePage() {
+    const sel = selectTaille(); if (!sel) return false;
+    const cible = [...sel.options].find((o) => /^\s*100\s*$/.test(o.text) || o.value === '100'); if (!cible || sel.value === cible.value) return false;
+    const avantT = tableau(), avantId = premierId();
+    sel.value = cible.value; sel.dispatchEvent(new Event('change', { bubbles: true }));
+    return attendreChangement(avantT, avantId);
+  }
+  function lienPageSuivante() {
+    const cands = [...document.querySelectorAll('a,input[type=button],input[type=submit],button')].filter((e) => {
+      const t = VIDE((e.textContent || '') + ' ' + (e.value || '') + ' ' + (e.title || '') + ' ' + (e.getAttribute('aria-label') || '') + ' ' + (e.className || ''));
+      return /(^|\s)(suivant|next|›|»|>)(\s|$)|ListNavigation[_-]?Next|NextPage|btnNext/i.test(t) && !/precedent|previous|prev/i.test(t) && !e.disabled && !/disabled/i.test(e.className || '');
+    });
+    return cands[0] || null;
+  }
+  let infoListe = { lues: 0, total: null, pages: 1, complete: true };
+  async function lireLignesPages() {
+    await reglerTaillePage();
+    const total = totalAnnonce(); const tous = []; const vus = {}; let pages = 1;
+    const ajouter = () => lireLignes().forEach((l) => { if (!vus[l.id]) { vus[l.id] = true; tous.push(l); } });
+    ajouter();
+    while (pages < 25 && (total == null || tous.length < total)) {
+      const suiv = lienPageSuivante(); if (!suiv) break;
+      const avantT = tableau(), avantId = premierId(), n0 = tous.length;
+      suiv.click(); if (!(await attendreChangement(avantT, avantId))) break;
+      pages++; ajouter(); if (tous.length === n0) break;
+    }
+    infoListe = { lues: tous.length, total, pages, complete: total == null ? pages > 1 || tous.length < 100 : tous.length >= total };
+    return tous;
   }
 
   // ---------- LECTURE D'UN DÉTAIL DE TRANSACTION (champs en lecture seule, lus dans l'ordre de la page) ----------
@@ -315,7 +366,8 @@
     try { await controlerCorps(); } finally { occupe = false; }
   }
   async function controlerCorps() {
-    const lignes = lireLignes();
+    dire('Lecture de la liste RACP (toutes les pages)…');
+    const lignes = await lireLignesPages();
     if (!lignes.length) { dire('<b style="color:#b3261e">Aucune transaction trouvée sur cette page.</b> Ouvre MultiTrace › onglet Transaction, puis lance une recherche.'); return; }
     dire('Lecture de ' + lignes.length + ' ligne(s) et comparaison avec ORIGEN…');
     let r; try { r = await appeler('camions', { connaissements: [...new Set(lignes.map((l) => l.refVendeur).filter((x) => EST_CONNAISSEMENT.test(x)))] }); } catch (e) { dire('<b style="color:#b3261e">' + esc(e.message) + '</b>'); panneau().querySelector('#or-token').style.display = ''; return; }
@@ -422,7 +474,9 @@
       return v && ['ok', 'arrondi', 'examiner', 'erreur'].indexOf(v.niveau) >= 0 ? { id: l.id, connaissement: l.refVendeur, cooperative: l.de, acheteur: l.vers, volume: l.volume, prime: usd(l.volume), statut: l.statut, niveau: v.niveau, raisons: v.raisons } : null;
     }).filter(Boolean).slice(0, 500);
     const n = (x) => lignes.filter((l) => l.niveau === x && l.statut === 'A confirmer').length;
-    messageRobot = 'Tour : ' + lignes.length + ' ligne(s), ' + (n('ok') + n('arrondi')) + ' à valider, ' + n('examiner') + ' à examiner, ' + n('erreur') + ' erreur(s)';
+    messageRobot = 'Tour : ' + lignes.length + ' ligne(s), ' + (n('ok') + n('arrondi')) + ' à valider, ' + n('examiner') + ' à examiner, ' + n('erreur') + ' erreur(s)'
+      + (infoListe.total != null ? ' · RACP annonce ' + infoListe.total + ' enregistrement(s), ' + infoListe.lues + ' lu(s) sur ' + infoListe.pages + ' page(s)' : ' · total RACP non lisible, ' + infoListe.pages + ' page(s) lue(s)')
+      + (infoListe.complete ? '' : ' · LISTE INCOMPLÈTE : ' + (infoListe.total != null ? (infoListe.total - infoListe.lues) + ' ligne(s) non lue(s)' : 'pagination non reconnue'));
     await appeler('scan', { lignes, version: VERSION, essai: essaiActif(), message: messageRobot }, API2);
     return lignes.length;
   }
@@ -434,10 +488,11 @@
     for (let i = 0; i < 30; i++) { await attendre(400); const t = tableau(); if (t && t !== avant && t.rows.length > 1) { await attendre(600); return true; } }
     return false;
   }
-  function hrefConfirmer(l) {
-    const b = [...l.tr.cells[0].querySelectorAll('input')].find((i) => (i.value || '').trim() === 'Confirm');
+  function hrefConfirmerRow(tr) {
+    const b = [...tr.cells[0].querySelectorAll('input')].find((i) => (i.value || '').trim() === 'Confirm');
     const m = b && /href='([^']+)'/.exec(b.getAttribute('onclick') || ''); return m && /ConfirmTrade\.aspx/i.test(m[1]) ? new URL(m[1], location.href).href : '';
   }
+  function hrefConfirmer(l) { return l.confHref || hrefConfirmerRow(l.tr); }
   async function resultat(id, etat, message) { try { await appeler('resultat', { id, etat, message }, API2); } catch (e) { /* ORIGEN sera remis à jour au prochain tour */ } }
 
   // Ouvre la page « Confirmer la transaction » dans un onglet en arrière-plan : cet onglet (même script) la vérifie puis clique « Confirmer ».

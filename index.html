@@ -5773,7 +5773,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-02-723';
+const APP_VERSION = '2026-12-02-724';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -11493,6 +11493,22 @@ function prefOuvrir(coopId, id){
   state.modal = { type:'prefinancement', payload: p ? Object.assign({}, p) : { cooperative_id: coopId||'', campagne_id: campId, date_financement: aujourdhuiIso(), type_avance:'revolving', terme:'OD', mode_remboursement:'Valeur total du poids net livré', mode_reglement:'cheque', montant:'' } };
   render();
 }
+// Tonnage estimatif AUTOMATIQUE : montant préfinancé ÷ prix de référence (prix barème coopératif 1 300 + transport 15 = 1 315 F/kg).
+// Il se recalcule tout seul quand on saisit ou modifie le montant, tant que le tonnage n'a pas été tapé à la main (effacer le champ remet l'automatique).
+function prefPrixRef(){ return Number(state.settings && state.settings.pref_prix_ref)>0 ? Number(state.settings.pref_prix_ref) : PREF_PRIX_REF; }
+function prefTonnageDe(montant){ const m = Number(montant)||0; return m>0 ? Math.round(m/prefPrixRef()/1000*10)/10 : null; }   // tonnes, 1 décimale
+function prefTonnageEstManuel(pl){ const t = Number(pl && pl.tonnage_estimatif)||0; return t>0 && Math.abs(t-(prefTonnageDe(pl.montant)||0))>0.05; }
+function prefTonnageInitial(pl){ const t = Number(pl && pl.tonnage_estimatif)||0; if (t>0) return t; const a = prefTonnageDe(pl && pl.montant); return a==null ? '' : a; }
+function prefTonnageInfo(montant){
+  const t = prefTonnageDe(montant);
+  return 'Repris dans l\'avenant. Tonnage automatique = montant ÷ '+prefFmt(prefPrixRef())+' F/kg (prix barème + transport)'+(t!=null?' : <b>'+prefFmt(Number(montant))+' F → '+String(t).replace('.',',')+' tonnes</b>':'')+'. Livraison laissée vide = date du financement + 10 jours (délai du protocole).';
+}
+function prefTonnageAuto(){
+  const m = document.querySelector('#modal-fields [name="pf_montant"]'), t = document.querySelector('#modal-fields [name="pf_tonnage"]'), i = document.getElementById('pf_tonnage_info');
+  if (!m || !t) return;
+  if (!t.dataset.manuel){ const a = prefTonnageDe(m.value); t.value = a==null ? '' : a; }
+  if (i) i.innerHTML = prefTonnageInfo(m.value);
+}
 function prefModalsHtml(){
   const m = state.modal; if (!m) return '';
   if (m.type==='prefinancement'){
@@ -11502,14 +11518,14 @@ function prefModalsHtml(){
       + '<label class="field">Coopérative'+ocSelectRechercheHtml()+'<select name="pf_coop" onchange="prefFormCoop(this.value)">'+'<option value="">— choisir —</option>'+coops.map(c=>'<option value="'+esc(c.id)+'"'+(c.id===pl.cooperative_id?' selected':'')+'>'+esc(c.nom)+'</option>').join('')+'</select></label>'
       + '<label class="field">Campagne<select name="pf_campagne">'+prefCampagnes().map(c=>'<option value="'+esc(c.id)+'"'+(c.id===pl.campagne_id?' selected':'')+'>'+esc(c.nom)+'</option>').join('')+'</select></label>'
       + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;"><label class="field">Date du financement<input type="date" name="pf_date" value="'+esc(pl.date_financement||'')+'"></label>'
-      + '<label class="field">Montant (FCFA)<input type="number" min="0" step="1" name="pf_montant" value="'+esc(pl.montant)+'"></label></div>'
+      + '<label class="field">Montant (FCFA)<input type="number" min="0" step="1" name="pf_montant" value="'+esc(pl.montant)+'" oninput="prefTonnageAuto()"></label></div>'
       + (function(){ if (pl.id || !pl.cooperative_id) return ''; const sit = prefSituation(pl.cooperative_id, pl.campagne_id); return sit.A>0 ? '<div class="hint" style="margin:-4px 0 10px;">Marge de nouveau financement de cette coopérative : <b>'+prefFmt(sit.marge)+' FCFA</b> (livraisons à '+prefFmt(PREF_PRIX_REF)+' F/kg − déjà préfinancé). '+(sit.marge>0?'<button type="button" class="lien-param" onclick="remplirChampPaiement(\'pf_montant\','+sit.marge+')">Utiliser ce montant</button>':'Rien à ajouter pour l\'instant.')+'</div>' : ''; })()
       + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;"><label class="field">Type d\'avance<select name="pf_type">'+Object.keys(PREF_TYPES).map(k=>'<option value="'+k+'"'+(k===pl.type_avance?' selected':'')+'>'+PREF_TYPES[k]+'</option>').join('')+'</select></label>'
       + '<label class="field">Terme (période)<input type="text" name="pf_terme" value="'+esc(pl.terme||'')+'"></label></div>'
       + '<label class="field">Mode de remboursement<input type="text" name="pf_remb" value="'+esc(pl.mode_remboursement||'')+'"></label>'
-      + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;"><label class="field">Tonnage estimatif (tonnes)<input type="number" min="0" step="0.5" name="pf_tonnage" value="'+esc(pl.tonnage_estimatif==null?'':pl.tonnage_estimatif)+'" placeholder="auto : montant ÷ '+prefFmt(PREF_PRIX_REF)+' F/kg"></label>'
+      + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;"><label class="field">Tonnage estimatif (tonnes)<input type="number" min="0" step="0.1" name="pf_tonnage" value="'+esc(prefTonnageInitial(pl))+'" data-manuel="'+(prefTonnageEstManuel(pl)?'1':'')+'" oninput="this.dataset.manuel=(this.value===\'\'?\'\':\'1\');prefTonnageAuto()" placeholder="auto : montant ÷ '+prefFmt(prefPrixRef())+' F/kg"></label>'
       + '<label class="field">Date de livraison (au plus tard)<input type="date" name="pf_livraison" value="'+esc(pl.date_livraison||'')+'"></label></div>'
-      + '<div class="hint" style="margin:-4px 0 10px;">Repris dans l\'avenant. Laissés vides : tonnage = montant ÷ '+prefFmt(PREF_PRIX_REF)+' F/kg, livraison = date du financement + 10 jours (délai du protocole).</div>'
+      + '<div class="hint" id="pf_tonnage_info" style="margin:-4px 0 10px;">'+prefTonnageInfo(pl.montant)+'</div>'
       + '<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;"><label class="field">Banque<input type="text" name="pf_banque" value="'+esc(pl.banque||'')+'"></label>'
       + '<label class="field">Règlement<select name="pf_mode"><option value="cheque"'+(pl.mode_reglement!=='virement'?' selected':'')+'>Chèque</option><option value="virement"'+(pl.mode_reglement==='virement'?' selected':'')+'>Virement</option></select></label>'
       + '<label class="field">N° chèque / référence<input type="text" name="pf_ref" value="'+esc(pl.reference||'')+'"></label></div>'
@@ -34301,7 +34317,7 @@ function prefRembParDefaut(a){
   const ctx = prefRembContexte(a); if (!ctx || !(ctx.reste>0)) return false;
   return prefsPourAchat(a).some(p=>p.type_avance==='revolving' && /total/i.test(p.mode_remboursement||'total'));
 }
-function remplirChampPaiement(nom, valeur){ const e = document.querySelector('[name="'+nom+'"]'); if (e && !e.readOnly){ e.value = valeur; majNotePaiement(); if (nom==='pa_montant_a_payer') majRembPaiement(); } }
+function remplirChampPaiement(nom, valeur){ const e = document.querySelector('[name="'+nom+'"]'); if (e && !e.readOnly){ e.value = valeur; majNotePaiement(); if (nom==='pa_montant_a_payer') majRembPaiement(); if (nom==='pf_montant') prefTonnageAuto(); } }
 function payerLeResteChamp(){
   const n = document.getElementById('pa-note'), deja = Number(n && n.getAttribute('data-deja'))||0, ap = Math.round(Number((document.querySelector('[name="pa_montant_a_payer"]')||{}).value)||0);
   if (!(ap>0)){ showToast('Indique d\'abord le montant à payer.'); return; }
@@ -34925,7 +34941,7 @@ function celluleDeclarationHtml(a, avecNom){
     const d = dateDeclaration(a,k), p = PLATEFORMES_DECLARATION[k], parCoop = a['declaration_'+k+'_par']==='cooperative';
     const attente = !d && !pese;   // non declare ET pas encore pese : la declaration est impossible pour le moment
     const ech = echeanceEnCours(a,k), retard = !!ech && ech.jours<0;
-    const titre = d ? 'Déclaré '+p.sur+' le '+(dateFr(d)||d)+(parCoop?' (saisi par la coopérative)':'')+' — cliquer pour modifier'
+    const titre = d ? 'Déclaré '+p.sur+' le '+(dateFr(d)||d)+(parCoop?' (saisi par la coopérative)':a['declaration_'+k+'_par']==='racp'?' (validé sur RACP)':'')+' — cliquer pour modifier'
       : attente ? 'Non déclaré — la déclaration n\'est possible qu\'après la pesée à l\'usine (poids net payé)'
       : 'Non déclaré '+p.sur+(ech ? ' — échéance '+dateFr(ech.echeance)+' ('+libelleResteDeclaration(ech.jours)+')' : '')+' — cliquer pour le marquer comme déclaré';
     return '<div class="decl-bloc">'+(avecNom ? '<div class="decl-nom '+k+'">'+esc(p.nom)+'</div>' : '')
@@ -35195,7 +35211,7 @@ function detailAchatHtml(a, etat){
   const base = poidsBaseForPrime(a);
   const declarations = plateformesDeclaration(a).map(k=>{
     const d = dateDeclaration(a,k), p = PLATEFORMES_DECLARATION[k], par = a['declaration_'+k+'_par'];
-    const ligne = dl('Déclaration '+esc(p.nom), d ? 'Déclaré le '+esc(dateFr(d)||d)+(par==='cooperative' ? ' (par la coopérative)' : par==='admin' ? ' (par ECORIGINE)' : '') : (declarable(a) ? 'Non déclaré' : 'Non déclaré <span class="vide">(possible après la pesée)</span>'));
+    const ligne = dl('Déclaration '+esc(p.nom), d ? 'Déclaré le '+esc(dateFr(d)||d)+(par==='cooperative' ? ' (par la coopérative)' : par==='admin' ? ' (par ECORIGINE)' : par==='racp' ? ' (validé sur RACP)' : '') : (declarable(a) ? 'Non déclaré' : 'Non déclaré <span class="vide">(possible après la pesée)</span>'));
     const ech = (k==='ra' && !d) ? echeanceDeclaration(a.date) : null;
     return ligne + (ech ? dl('Échéance '+esc(p.nom), esc(dateFr(ech.echeance)||ech.echeance)+' · <span class="'+(ech.jours<0 && declarable(a) ? 'ecart neg' : '')+'">'+esc(libelleResteDeclaration(ech.jours))+'</span>'+(declarable(a) ? '' : ' <span class="vide">(après la pesée)</span>')) : '');
   }).join('');
@@ -36666,9 +36682,69 @@ async function declCharger(silencieux){
     const [a,b] = await Promise.all([ supabaseClient.from('racp_scan').select('*').order('scan_le',{ascending:false}).limit(1500), supabaseClient.from('racp_robot').select('*').eq('id',1).maybeSingle() ]);
     if (a.error) throw a.error;
     state.declLignes = a.data||[]; state.declRobot = (b && b.data) || null; state.declErreur = null;
+    declSynchroValidees();
   }catch(e){ console.warn('racp_scan', e); state.declErreur = (e && e.message) || String(e); state.declLignes = state.declLignes || []; }
   state.declCharge = true; state.declChargeLe = Date.now();
   if (!silencieux || state.tab==='saisieobc') render();
+}
+// ===== Lien « validée sur RACP » → camion ORIGEN + prime (02/12/2026) =====
+const DECL_RE_CONN = /^SC\d{5,7}-\d{4}-\d+-\d+$/i;
+function declCamionOrigen(conn){ return (state.achats||[]).find(a=>a.connaissement===conn && Number(a.poids_net_produit)>0) || null; }
+// Déclarations « Confirmé » sur RACP qui correspondent à un camion ORIGEN pesé (campagne en cours) : c'est la base des primes.
+function declValidees(){
+  return (state.declLignes||[]).filter(l=>l.statut_racp==='Confirmé' && DECL_RE_CONN.test(l.connaissement||'') && declCamionOrigen(l.connaissement));
+}
+function declTauxPrime(){ return Number(state.settings && state.settings.prime_ra)>0 ? Number(state.settings.prime_ra) : 70; }   // FCFA/kg
+// Dès qu'une ligne est « Confirmé » sur RACP (par Elijah sur ordre de Nabi, ou à la main), le camion ORIGEN correspondant passe en « déclaré RA » : plus de rappel à la coopérative, pesée verrouillée.
+async function declSynchroValidees(){
+  if (state.declSynchroEnCours) return;
+  const lignes = declValidees(); if (!lignes.length) return;
+  const aFaire = [], ecarts = [];
+  lignes.forEach(l=>{
+    const a = declCamionOrigen(l.connaissement); if (!a || plateformesDeclaration(a).indexOf('ra')<0 || dateDeclaration(a,'ra') || !declarable(a)) return;
+    if (Math.abs((Number(l.volume_kg)||0)-(Number(a.poids_net_produit)||0))>1){ ecarts.push(l.connaissement); return; }   // volume RACP ≠ poids net payé : on ne marque pas, à examiner
+    if (!aFaire.some(x=>x.a.id===a.id)) aFaire.push({ a, l });
+  });
+  state.declEcartsValidees = ecarts;
+  if (!aFaire.length) return;
+  state.declSynchroEnCours = true;
+  try{
+    let n = 0;
+    for (const {a,l} of aFaire){
+      const date = String(l.ordre_fin_le||l.scan_le||'').slice(0,10) || new Date().toISOString().slice(0,10);
+      const patch = { declaration_ra_le: date, declaration_ra_par: 'racp' };
+      const { error } = await supabaseClient.from('achats').update(patch).eq('id', a.id).is('declaration_ra_le', null);
+      if (error){ console.warn('declSynchroValidees', error); continue; }
+      Object.assign(a, patch); n++;
+    }
+    if (n){ showToast(n+' déclaration'+(n>1?'s':'')+' validée'+(n>1?'s':'')+' sur RACP reportée'+(n>1?'s':'')+' dans ORIGEN (camion déclaré RA).', 'success'); render(); }
+  } finally { state.declSynchroEnCours = false; }
+}
+// Camions RA pesés de la campagne, non déclarés dans ORIGEN et que ni Elijah ni RACP n'ont jamais remontés : à chercher sur RACP (la coopérative ne les a pas encore déclarés, ou la liste lue par Elijah est incomplète).
+function declCamionsNonVus(){
+  const vus = {}; (state.declLignes||[]).forEach(l=>{ vus[l.connaissement] = true; });
+  return (state.achats||[]).filter(a=>a.connaissement && Number(a.poids_net_produit)>0 && !a.refoulee && String(a.date||'')>='2026-09-01' && plateformesDeclaration(a).indexOf('ra')>=0 && !dateDeclaration(a,'ra') && declarable(a) && !vus[a.connaissement])
+    .sort((x,y)=>String(y.date).localeCompare(String(x.date)));
+}
+function declNonVusHtml(){
+  const L = declCamionsNonVus(); if (!L.length) return '';
+  const coopNom = a=>{ const c = coopById(a.cooperative_id); return c ? c.nom : ''; };
+  return '<details class="ls-vide warn" style="margin-bottom:12px;text-align:left"><summary style="cursor:pointer"><b>'+fmtNum(L.length)+' camion'+(L.length>1?'s':'')+' RA pesé'+(L.length>1?'s':'')+', non déclaré'+(L.length>1?'s':'')+' dans ORIGEN, jamais lu'+(L.length>1?'s':'')+' par Elijah</b> — la coopérative ne l\'a pas encore déclaré sur RACP, ou Elijah n\'a pas vu la ligne</summary>'
+    + '<div class="ls-scroll"><table class="ls-tb"><thead><tr><th>Connaissement</th><th>Coopérative</th><th>Date</th><th style="text-align:right">Poids net payé (kg)</th></tr></thead><tbody>'
+    + L.slice(0,60).map(a=>'<tr><td><b>'+esc(a.connaissement)+'</b></td><td>'+esc(coopNom(a))+'</td><td>'+esc(dateFr(a.date)||a.date||'')+'</td><td style="text-align:right">'+fmtNum(a.poids_net_produit)+'</td></tr>').join('')
+    + '</tbody></table></div>'+(L.length>60?'<div class="hint">… et '+(L.length-60)+' autres.</div>':'')+'</details>';
+}
+// Vue « Validées & prime » : par coopérative, volumes validés sur RACP et prime correspondante (base du futur onglet Prime et des attestations de paiement).
+function declValideesHtml(){
+  const L = declValidees(); const taux = declTauxPrime();
+  if (!L.length) return '<div class="ls-vide">Aucune déclaration validée sur RACP liée à un camion ORIGEN pour le moment.</div>';
+  const par = {}; L.forEach(l=>{ const a = declCamionOrigen(l.connaissement); const c = coopById(a && a.cooperative_id); const k = c ? c.nom : (l.cooperative||'?'); const g = (par[k] = par[k] || { nom:k, n:0, kg:0, usd:0 }); g.n++; g.kg += Number(l.volume_kg)||0; g.usd += Number(l.prime_usd)||0; });
+  const G = Object.values(par).sort((a,b)=>b.kg-a.kg); const T = G.reduce((t,g)=>({ n:t.n+g.n, kg:t.kg+g.kg, usd:t.usd+g.usd }), { n:0, kg:0, usd:0 });
+  let h = '<div class="ls-scroll"><table class="ls-tb"><thead><tr><th>Coopérative</th><th style="text-align:right">Camions</th><th style="text-align:right">Volume validé (kg)</th><th style="text-align:right">Prime (USD)</th><th style="text-align:right">Prime (FCFA)</th></tr></thead><tbody>';
+  G.forEach(g=>{ h += '<tr><td>'+esc(g.nom)+'</td><td style="text-align:right">'+fmtNum(g.n)+'</td><td style="text-align:right">'+fmtNum(g.kg)+'</td><td style="text-align:right">'+declUsd(g.usd)+'</td><td style="text-align:right"><b>'+fmtNum(Math.round(g.kg*taux))+'</b></td></tr>'; });
+  h += '<tr style="font-weight:700;background:var(--surface-2)"><td>Total</td><td style="text-align:right">'+fmtNum(T.n)+'</td><td style="text-align:right">'+fmtNum(T.kg)+'</td><td style="text-align:right">'+declUsd(T.usd)+'</td><td style="text-align:right">'+fmtNum(Math.round(T.kg*taux))+'</td></tr></tbody></table></div>';
+  h += '<div class="hint" style="margin-top:8px">Prime = volume déclaré validé × '+declUsd(121.06)+' USD/t (= '+fmtNum(taux)+' FCFA/kg, taux du 1er octobre 2026). Seules les validations liées à un camion ORIGEN pesé sont comptées.'+((state.declEcartsValidees||[]).length?' <b>À examiner :</b> volume RACP ≠ poids net payé ORIGEN pour '+state.declEcartsValidees.map(esc).join(', ')+' (non reporté).':'')+'</div>';
+  return h;
 }
 function declMinutes(iso){ if (!iso) return null; const t = Date.parse(iso); return isNaN(t) ? null : Math.max(0, Math.round((Date.now()-t)/60000)); }
 function declDepuis(iso){ const m = declMinutes(iso); if (m==null) return 'jamais'; if (m<1) return 'à l\'instant'; if (m<60) return 'il y a '+m+' min'; if (m<1440) return 'il y a '+Math.round(m/60)+' h'; return 'il y a '+Math.round(m/1440)+' j'; }
@@ -36681,6 +36757,7 @@ function declLignesVue(vue){
   if (vue==='valider') r = L.filter(l=>enAttente(l) && (l.niveau==='ok'||l.niveau==='arrondi') && !demande(l));
   else if (vue==='bloques') r = L.filter(l=>enAttente(l) && (l.niveau==='examiner'||l.niveau==='erreur'));
   else if (vue==='ordres') r = L.filter(l=>l.ordre_statut && (demande(l) || l.ordre_statut==='essai_ok' || l.ordre_statut==='echec' || l.ordre_statut==='fait'));
+  else if (vue==='validees') r = declValidees();
   else r = L.slice();
   if (q) r = r.filter(l=>[l.connaissement,l.cooperative,l.transaction_id,l.acheteur].join(' ').toLowerCase().indexOf(q)>=0);
   return r;
@@ -36901,6 +36978,7 @@ function renderDeclarationTab(){
   const L = state.declLignes||[], rb = state.declRobot;
   const nV = declLignesVue('valider').length, nB = declLignesVue('bloques').length, nO = (state.declLignes||[]).filter(l=>l.ordre_statut==='demande'||l.ordre_statut==='en_cours').length;
   const kgV = declLignesVue('valider').reduce((s,l)=>s+(Number(l.volume_kg)||0),0), usdV = declLignesVue('valider').reduce((s,l)=>s+(Number(l.prime_usd)||0),0);
+  const VAL = declValidees(), nVal = VAL.length, kgVal = VAL.reduce((t,l)=>t+(Number(l.volume_kg)||0),0);
   const min = rb ? declMinutes(rb.vu_le) : null; const vivant = min!=null && min<=20;
   const nCoche = Object.keys(state.declCoches||{}).length;
   let h = '<div class="ls">';
@@ -36909,6 +36987,8 @@ function renderDeclarationTab(){
   h += '<div class="ls-vide '+(vivant?'':'warn')+'" style="margin-bottom:12px;text-align:left">'+(vivant ? '🟢 <b>Elijah est actif</b> — dernier passage '+declDepuis(rb.vu_le)+(rb.nb_lignes!=null?' · '+fmtNum(rb.nb_lignes)+' ligne(s) lue(s)':'')+(rb.version?' · v'+esc(rb.version):'') : '🔴 <b>Elijah n\'est pas ouvert.</b> '+(rb?'Dernier passage '+declDepuis(rb.vu_le)+'. ':'Il n\'est encore jamais passé. ')+'Ouvre MultiTrace › Transaction dans Chrome (avec le script Elijah installé) et laisse l\'onglet ouvert : il reprend ses tours tout seul.')
     + (rb && rb.essai!==false ? '<br>🧪 <b>Essai à blanc</b> : Elijah vérifie chaque ligne demandée mais ne clique pas « Confirmer ». Il se désactive dans son panneau.' : (rb ? '<br>⚠ <b>Mode réel</b> : Elijah clique « Confirmer » sur RACP pour les lignes que tu demandes.' : ''))
     + (rb && rb.message ? '<br><span class="hint">'+esc(rb.message)+'</span>' : '')+'</div>';
+  if (rb && /INCOMPL/i.test(rb.message||'')) h += '<div class="ls-vide bad" style="margin-bottom:12px;text-align:left">⚠ <b>Elijah n\'a pas pu lire toute la liste RACP</b> : '+esc(rb.message)+'<br>Des déclarations de coopératives peuvent manquer ici. Sur MultiTrace, mets « 100 lignes » par page.</div>';
+  h += declNonVusHtml();
   h += declRapportHtml();
   if (state.declErreur) h += '<div class="ls-vide bad" style="margin-bottom:12px">Lecture impossible : '+esc(state.declErreur)+'</div>';
   const tuile = (cls,k,v,s,vv)=>'<div class="ls-k '+cls+' clic'+(vue===vv?' sel':'')+'" onclick="state.declVue=\''+vv+'\';render()" title="Clique pour afficher cette liste"><div class="k">'+k+'</div><div class="v">'+v+'</div><div class="s">'+s+'</div></div>';
@@ -36916,12 +36996,13 @@ function renderDeclarationTab(){
     + tuile(nV?'ok':'','Prêtes à valider',fmtNum(nV),nV?fmtNum(kgV)+' kg · '+declUsd(usdV)+' USD de prime':'rien en attente','valider')
     + tuile(nB?'warn':'ok','Bloquées',fmtNum(nB),nB?'à examiner ou à corriger':'aucune','bloques')
     + tuile(nO?'warn':'','Validations demandées',fmtNum(nO),nO?'Elijah les exécute à son prochain passage':'aucune en attente','ordres')
+    + tuile(nVal?'ok':'','Validées sur RACP',fmtNum(nVal),nVal?fmtNum(kgVal)+' kg · prime '+fmtNum(Math.round(kgVal*declTauxPrime()))+' FCFA':'aucune liée à ORIGEN','validees')
     + tuile('','Toutes les lignes lues',fmtNum(L.length),'depuis le début des tours','tout')
     + '</div>';
   h += '<div style="display:flex;flex-direction:row;gap:10px;align-items:center;flex-wrap:wrap;margin:6px 0 12px"><input id="declQ" type="search" placeholder="Chercher un connaissement, une coopérative, une transaction…" value="'+esc(state.declRecherche||'')+'" oninput="declRecherche(this.value)" style="flex:1;min-width:240px;padding:8px 12px;border:1px solid var(--border);border-radius:8px;font:inherit">'
     + (vue==='valider' ? '<button class="btn" onclick="declToutCocher(true)">Tout cocher</button><button class="btn" onclick="declToutCocher(false)">Tout décocher</button><button class="btn btn-primary" '+(nCoche?'':'disabled')+' onclick="declDemander()" title="Demande à Elijah de valider les lignes cochées sur RACP">Demander la validation'+(nCoche?' ('+nCoche+')':'')+'</button>' : '')
     + '</div>';
-  h += declTableau(declLignesVue(vue), vue);
+  h += vue==='validees' ? declValideesHtml() : declTableau(declLignesVue(vue), vue);
   return h + '</div>';
 }
 function renderObcSection(){
