@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Elijah — contrôle des déclarations RACP (ORIGEN)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.5.0
+// @version      0.5.1
 // @description  Fait des tours réguliers sur MultiTrace (RACP), envoie ses verdicts à ORIGEN (onglet Déclaration) et confirme sur RACP uniquement les lignes que Nabi a demandées. Lit les transactions affichées dans MultiTrace (RACP), ouvre leur détail et les compare avec ORIGEN selon le guide de déclaration (poids net payé, prime, code RA, camion/remorque, dates, pièces jointes, doublons) et dit quelles lignes valider. Lecture seule : ne clique jamais sur Confirmer/Rejeter.
 // @author       ECORIGINE — ORIGEN
 // @match        https://portal.ra.org/*
@@ -18,7 +18,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.5.0';
+  const VERSION = '0.5.1';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/multitrace-controle';
   const API2 = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/racp-declarations';   // tours, ordres de validation
   const PHRASE_PRIME = 'Prime utilisée pour la déclaration : 121,06 USD/t (= 70 FCFA/kg), au taux du 1er octobre 2026 : 1 USD = 578,248 FCFA.';  // doit figurer dans le commentaire de la déclaration (demande de Nabi, 30/11)
@@ -194,8 +194,8 @@
   function lireLignes() {
     const t = tableau(); if (!t) return [];
     const out = [];
-    [...t.rows].forEach((r, i) => {
-      if (i < 2 || r.cells.length < 13) return;
+    [...t.rows].forEach((r) => {
+      if (r.cells.length < 13) return;   // v0.5.1 : plus de saut par index (la 1re ligne de données, la plus récente, était ignorée) ; l'en-tête est écarté par le test sur l'ID numérique
       const c = r.cells; const txt = (x) => x.textContent.trim().replace(/\s+/g, ' ');
       const div = (x) => { const d = x.querySelector('div'); return d ? d.textContent.trim() : ''; };
       const nomSans = (x) => { const d = div(x); return txt(x).replace(d, '').trim(); };
@@ -236,23 +236,35 @@
     });
     return cands[0] || null;
   }
-  // ---------- FILTRE « A CONFIRMER » (v0.5.0) ----------
-  // Décision de Nabi (02/12) : Elijah ne lit plus les déclarations déjà confirmées. Il règle le filtre Statut de RACP sur « A confirmer » avant de lire.
-  // Constat : en lisant tout l'historique (360 lignes, 12 pages) il ratait CTW-34, déclaré le 01/12. Si le filtre est introuvable, il lit comme avant et le dit.
+  // ---------- FILTRE « A CONFIRMER » (v0.5.0, cases à cocher depuis la v0.5.1) ----------
+  // Décision de Nabi (02/12) : Elijah ne lit plus les déclarations déjà confirmées. Sur RACP le filtre Statut est une rangée de cases à cocher
+  // (Confirmé, A confirmer, Rejeté, Retiré, Annulation demandée, Annulé, Annulation rejetée, Tous). On ne laisse cochée que « A confirmer », puis « Rechercher ».
   const EST_A_CONFIRMER = /^\s*(a|à)\s*confirmer\s*$/i;
-  function selectStatut() { return [...document.querySelectorAll('select')].find((x) => [...x.options].some((o) => EST_A_CONFIRMER.test(o.text))) || null; }
+  function casesStatut() {
+    return [...document.querySelectorAll('input[type=checkbox]')].map((el) => {
+      let txt = ''; const lab = el.id ? document.querySelector('label[for="' + el.id.replace(/"/g, '') + '"]') : null;
+      if (lab) txt = lab.textContent; else if (el.nextSibling && el.nextSibling.textContent && el.nextSibling.textContent.trim()) txt = el.nextSibling.textContent; else if (el.nextElementSibling) txt = el.nextElementSibling.textContent; else if (el.parentElement) txt = el.parentElement.textContent;
+      return { el, txt: VIDE(txt) };
+    }).filter((c) => c.txt && c.txt.length < 40);
+  }
+  function etatFiltre() {
+    const cs = casesStatut(); const cible = cs.find((c) => EST_A_CONFIRMER.test(c.txt));
+    if (!cible) return { trouve: false, ok: false };
+    const autres = cs.filter((c) => c !== cible && /^(confirm[ée]|rejet[ée]|retir[ée]|annulation demand[ée]e|annul[ée]|annulation rejet[ée]e|tous)$/i.test(c.txt));
+    return { trouve: true, cible, autres, ok: cible.el.checked && autres.length >= 5 && autres.every((c) => !c.el.checked) };
+  }
   let filtreStatut = false;
   async function reglerFiltre() {
     filtreStatut = false;
-    let sel = selectStatut(); if (!sel) return false;
-    const cible = [...sel.options].find((o) => EST_A_CONFIRMER.test(o.text)); if (!cible) return false;
-    if (sel.value !== cible.value) {
-      sel.value = cible.value; sel.dispatchEvent(new Event('change', { bubbles: true })); await attendre(1500);
-      sel = selectStatut(); if (!sel) return false;
-      if (sel.value !== cible.value) { sel.value = cible.value; }
+    let f = etatFiltre(); if (!f.trouve) return false;
+    if (!f.ok) {
+      f.autres.forEach((c) => { if (c.el.checked) c.el.click(); });
+      f = etatFiltre(); if (f.trouve && !f.cible.el.checked) f.cible.el.click();
+      await attendre(400);
+      f = etatFiltre(); if (!f.ok) return false;
       await rafraichirListe();
     } else { await rafraichirListe(); }
-    sel = selectStatut(); filtreStatut = !!sel && [...sel.options].some((o) => o.value === sel.value && EST_A_CONFIRMER.test(o.text));
+    f = etatFiltre(); filtreStatut = f.ok;
     return filtreStatut;
   }
   let infoListe = { lues: 0, total: null, pages: 1, complete: true };
