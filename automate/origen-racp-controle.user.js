@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Elijah — contrôle des déclarations RACP (ORIGEN)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.4.8
+// @version      0.4.9
 // @description  Fait des tours réguliers sur MultiTrace (RACP), envoie ses verdicts à ORIGEN (onglet Déclaration) et confirme sur RACP uniquement les lignes que Nabi a demandées. Lit les transactions affichées dans MultiTrace (RACP), ouvre leur détail et les compare avec ORIGEN selon le guide de déclaration (poids net payé, prime, code RA, camion/remorque, dates, pièces jointes, doublons) et dit quelles lignes valider. Lecture seule : ne clique jamais sur Confirmer/Rejeter.
 // @author       ECORIGINE — ORIGEN
 // @match        https://portal.ra.org/*
@@ -18,7 +18,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.4.8';
+  const VERSION = '0.4.9';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/multitrace-controle';
   const API2 = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/racp-declarations';   // tours, ordres de validation
   const PHRASE_PRIME = 'Prime utilisée pour la déclaration : 121,06 USD/t (= 70 FCFA/kg), au taux du 1er octobre 2026 : 1 USD = 578,248 FCFA.';  // doit figurer dans le commentaire de la déclaration (demande de Nabi, 30/11)
@@ -65,6 +65,8 @@
       if (/Annuler la Transaction/i.test(l.activite)) { v.raisons.push(l.statut === 'Annulé' ? 'Annulation passée (comptée dans le net du connaissement)' : 'Annulation « ' + l.statut + ' » : sans effet'); v.niveau = 'clos'; return; }
       if (!/^Vendre$/i.test(l.activite)) { v.raisons.push('Activité « ' + l.activite + ' » : hors contrôle'); return; }
       if (actifs.indexOf(l.statut) < 0) { v.niveau = 'clos'; v.raisons.push('Ligne « ' + l.statut + ' » : rien à valider'); return; }
+      // Décision de Nabi (02/12) : une ligne déjà validée sur RACP n'est plus contrôlée ; elle compte seulement comme volume validé.
+      if (l.statut === 'Confirmé') { v.niveau = 'ok'; v.raisons.push('Déjà validée sur RACP : plus de contrôle (volume compté comme validé)'); v.usd = usd(l.volume); return; }
 
       const g = groupes[l.refVendeur]; const ori = parConn[l.refVendeur] || [];
       const erreurs = [], examiner = [];
@@ -203,7 +205,7 @@
     return out;
   }
 
-  // ---------- LECTURE DE TOUTES LES PAGES DE LA LISTE (v0.4.8) ----------
+  // ---------- LECTURE DE TOUTES LES PAGES DE LA LISTE (v0.4.9) ----------
   // Constat du 02/12 : Elijah ne lisait que la 1re page de RACP (16 lignes) et ratait des déclarations (ex. CTW-34). Il règle maintenant « 100 lignes par page »,
   // compare le nombre de lignes lues au total annoncé par RACP (« N enregistrements ») et tourne les pages ; s'il ne peut pas tout lire, il le dit à ORIGEN.
   const VIDE = (x) => String(x || '').replace(/[\s ]+/g, ' ').trim();
@@ -382,7 +384,10 @@
       dire('Détail des transactions : ' + (++fait) + ' / ' + aVerifier.length + '…');
       const v = ev.verdicts[l.id];
       try {
-        const res = controleDetail(await chargerDetail(l.href), l, parConn[l.refVendeur]);
+        let det = await chargerDetail(l.href);
+        for (let t = 0; t < 2 && !(det.activite || det.vendeurRef || det.vendeurNom); t++) { await attendre(1500); det = await chargerDetail(l.href); }
+        if (!(det.activite || det.vendeurRef || det.vendeurNom)) { pannes++; v.niveau = 'examiner'; v.illisible = true; v.raisons = ['Fiche RACP illisible (champs vides) : relue au prochain tour, ne pas valider tant qu\u2019elle n\u2019est pas lue']; continue; }
+        const res = controleDetail(det, l, parConn[l.refVendeur]);
         v.ok = res.OK;
         if (res.E.length) { v.niveau = 'erreur'; const volDetail = res.E.some((e) => /^Volume commercé/.test(e)); v.raisons = res.E.concat(v.raisons.filter((x) => !/^Conforme/.test(x) && !(volDetail && /^(Écart de|Volume :)/.test(x)))); }
         else if (res.X.length || v.niveau !== 'ok') { v.niveau = v.niveau === 'erreur' ? 'erreur' : 'examiner'; v.raisons = v.raisons.filter((x) => !/^Conforme/.test(x)).concat(res.X); }

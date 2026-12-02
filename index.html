@@ -5773,7 +5773,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-02-724';
+const APP_VERSION = '2026-12-02-725';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -36746,6 +36746,42 @@ function declValideesHtml(){
   h += '<div class="hint" style="margin-top:8px">Prime = volume déclaré validé × '+declUsd(121.06)+' USD/t (= '+fmtNum(taux)+' FCFA/kg, taux du 1er octobre 2026). Seules les validations liées à un camion ORIGEN pesé sont comptées.'+((state.declEcartsValidees||[]).length?' <b>À examiner :</b> volume RACP ≠ poids net payé ORIGEN pour '+state.declEcartsValidees.map(esc).join(', ')+' (non reporté).':'')+'</div>';
   return h;
 }
+// Suivi par coopérative (02/12/2026) : camions RA pesés de la campagne = validés sur RACP / déclarés en attente de validation / pas encore déclarés ; reste à valider.
+function declSuiviCoop(){
+  const parConn = {}; (state.declLignes||[]).forEach(l=>{
+    if (!DECL_RE_CONN.test(l.connaissement||'')) return;
+    const p = parConn[l.connaissement];
+    if (l.statut_racp==='Confirmé') parConn[l.connaissement] = 'valide';
+    else if (l.statut_racp==='A confirmer' && p!=='valide') parConn[l.connaissement] = 'attente';
+  });
+  const par = {};
+  (state.achats||[]).forEach(a=>{
+    if (!a.connaissement || !(Number(a.poids_net_produit)>0) || a.refoulee || String(a.date||'')<'2026-09-01' || plateformesDeclaration(a).indexOf('ra')<0 || !declarable(a)) return;
+    const c = coopById(a.cooperative_id); const k = c ? c.nom : '?';
+    const g = (par[k] = par[k] || { nom:k, camions:[], pese:0, valide:0, attente:0, non:0, nV:0, nA:0, nN:0 });
+    let etat = parConn[a.connaissement] || (dateDeclaration(a,'ra') ? 'attente' : 'non');
+    const kg = Number(a.poids_net_produit)||0;
+    g.pese += kg; if (etat==='valide'){ g.valide += kg; g.nV++; } else if (etat==='attente'){ g.attente += kg; g.nA++; } else { g.non += kg; g.nN++; }
+    g.camions.push({ conn:a.connaissement, date:a.date, kg, etat });
+  });
+  return Object.values(par).sort((x,y)=>(y.pese-y.valide)-(x.pese-x.valide));
+}
+function declSuiviCoopHtml(){
+  const G = declSuiviCoop();
+  if (!G.length) return '<div class="ls-vide">Aucun camion RA pesé cette campagne.</div>';
+  const T = G.reduce((t,g)=>({ pese:t.pese+g.pese, valide:t.valide+g.valide, attente:t.attente+g.attente, non:t.non+g.non }), { pese:0, valide:0, attente:0, non:0 });
+  const puce = (t,c,f)=>'<span style="display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;color:'+c+';background:'+f+'">'+t+'</span>';
+  const bad = { valide:puce('validé','#1d6b3a','#d9f2e0'), attente:puce('déclaré, à valider','#8a5a00','#fdebc8'), non:puce('pas encore déclaré','#a02018','#f8d3cf') };
+  let h = '<div class="hint" style="margin-bottom:8px">Camions RA pesés depuis le 1er septembre, en poids net payé. <b>Validé</b> = « Confirmé » sur RACP ; <b>Déclaré</b> = vu « A confirmer » sur RACP (ou déclaré dans ORIGEN) ; <b>Pas encore déclaré</b> = ni vu par Elijah ni déclaré. Reste = pesé − validé. Le tri met les plus gros restes en premier.</div>';
+  h += '<div class="ls-scroll"><table class="ls-tb"><thead><tr><th>Coopérative</th><th style="text-align:right">Pesé (kg)</th><th style="text-align:right">Validé (kg)</th><th style="text-align:right">Déclaré, à valider (kg)</th><th style="text-align:right">Pas encore déclaré (kg)</th><th style="text-align:right">Reste à valider (kg)</th></tr></thead><tbody>';
+  G.forEach(g=>{
+    h += '<tr><td><details><summary style="cursor:pointer"><b>'+esc(g.nom)+'</b> <span class="hint">'+g.camions.length+' camion'+(g.camions.length>1?'s':'')+'</span></summary><table class="ls-tb" style="margin:6px 0"><tbody>'
+      + g.camions.slice().sort((x,y)=>String(x.date).localeCompare(String(y.date))).map(c=>'<tr><td>'+esc(c.conn)+'</td><td>'+esc(dateFr(c.date)||c.date||'')+'</td><td style="text-align:right">'+fmtNum(c.kg)+'</td><td>'+bad[c.etat]+'</td></tr>').join('')
+      + '</tbody></table></details></td><td style="text-align:right">'+fmtNum(g.pese)+'</td><td style="text-align:right">'+fmtNum(g.valide)+' <span class="hint">('+g.nV+')</span></td><td style="text-align:right">'+fmtNum(g.attente)+' <span class="hint">('+g.nA+')</span></td><td style="text-align:right">'+fmtNum(g.non)+' <span class="hint">('+g.nN+')</span></td><td style="text-align:right"><b>'+fmtNum(g.pese-g.valide)+'</b></td></tr>';
+  });
+  h += '<tr style="font-weight:700;background:var(--surface-2)"><td>Total</td><td style="text-align:right">'+fmtNum(T.pese)+'</td><td style="text-align:right">'+fmtNum(T.valide)+'</td><td style="text-align:right">'+fmtNum(T.attente)+'</td><td style="text-align:right">'+fmtNum(T.non)+'</td><td style="text-align:right">'+fmtNum(T.pese-T.valide)+'</td></tr></tbody></table></div>';
+  return h;
+}
 function declMinutes(iso){ if (!iso) return null; const t = Date.parse(iso); return isNaN(t) ? null : Math.max(0, Math.round((Date.now()-t)/60000)); }
 function declDepuis(iso){ const m = declMinutes(iso); if (m==null) return 'jamais'; if (m<1) return 'à l\'instant'; if (m<60) return 'il y a '+m+' min'; if (m<1440) return 'il y a '+Math.round(m/60)+' h'; return 'il y a '+Math.round(m/1440)+' j'; }
 function declUsd(n){ return (Number(n)||0).toLocaleString('fr-FR',{minimumFractionDigits:2,maximumFractionDigits:2}); }
@@ -36997,12 +37033,13 @@ function renderDeclarationTab(){
     + tuile(nB?'warn':'ok','Bloquées',fmtNum(nB),nB?'à examiner ou à corriger':'aucune','bloques')
     + tuile(nO?'warn':'','Validations demandées',fmtNum(nO),nO?'Elijah les exécute à son prochain passage':'aucune en attente','ordres')
     + tuile(nVal?'ok':'','Validées sur RACP',fmtNum(nVal),nVal?fmtNum(kgVal)+' kg · prime '+fmtNum(Math.round(kgVal*declTauxPrime()))+' FCFA':'aucune liée à ORIGEN','validees')
+    + tuile('','Suivi par coopérative',fmtNum(declSuiviCoop().length),'validé · déclaré · reste','suivi')
     + tuile('','Toutes les lignes lues',fmtNum(L.length),'depuis le début des tours','tout')
     + '</div>';
   h += '<div style="display:flex;flex-direction:row;gap:10px;align-items:center;flex-wrap:wrap;margin:6px 0 12px"><input id="declQ" type="search" placeholder="Chercher un connaissement, une coopérative, une transaction…" value="'+esc(state.declRecherche||'')+'" oninput="declRecherche(this.value)" style="flex:1;min-width:240px;padding:8px 12px;border:1px solid var(--border);border-radius:8px;font:inherit">'
     + (vue==='valider' ? '<button class="btn" onclick="declToutCocher(true)">Tout cocher</button><button class="btn" onclick="declToutCocher(false)">Tout décocher</button><button class="btn btn-primary" '+(nCoche?'':'disabled')+' onclick="declDemander()" title="Demande à Elijah de valider les lignes cochées sur RACP">Demander la validation'+(nCoche?' ('+nCoche+')':'')+'</button>' : '')
     + '</div>';
-  h += vue==='validees' ? declValideesHtml() : declTableau(declLignesVue(vue), vue);
+  h += vue==='suivi' ? declSuiviCoopHtml() : vue==='validees' ? declValideesHtml() : declTableau(declLignesVue(vue), vue);
   return h + '</div>';
 }
 function renderObcSection(){
