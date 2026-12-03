@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ORIGEN → OBC (automate de saisie des achats)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.4.66
+// @version      0.4.67
 // @description  Renseigne l'ERP OBC (onpointsunrise.com) à partir d'un lot copié depuis ORIGEN : compte tiers, coopérative, transporteur, producteur, connaissement brousse, données livraison, pesée, bordereau. Cherche avant de créer, remplit chaque écran et s'arrête avant « Enregistrer » pour validation.
 // @author       ECORIGINE — ORIGEN
 // @match        https://onpointsunrise.com/*
@@ -14,7 +14,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.4.66';
+  const VERSION = '0.4.67';
   const CLE = 'origen_obc_etat';
   const ORIGEN_URL = 'https://nabiouague-cpu.github.io/eco-traca/index.html';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/obc-file';   // file d'attente ORIGEN (lecture des lots, retour des résultats)
@@ -246,6 +246,23 @@
     const cand = [...zone.querySelectorAll('button, input[type=submit], input[type=button], a.btn')].filter((b) => b.offsetParent !== null && /enregistrer/i.test(b.textContent || b.value || ''));
     return cand.find((b) => /btn(Create|Save|Add)/i.test(b.id)) || cand[0] || null;
   }
+  // Dit QUELLES cases du formulaire de l'étape k bloquent « Enregistrer » : requises et vides, marquées invalides, ou en lecture seule vides.
+  function champsBloquants(k) {
+    const f = q(FORMS[k - 1]); if (!f) return '';
+    const nomDe = (el) => String(el.id || el.name || '?').replace(/^(txt|lbl)/, '').replace(/Add$/, '');
+    const vides = [], invalides = [], lecture = [];
+    f.querySelectorAll('input, select, textarea').forEach((el) => {
+      if (['submit', 'button', 'checkbox', 'radio'].includes(el.type)) return;
+      const vide = !String(el.value || '').trim();
+      const requis = el.required || el.hasAttribute('data-val-required') || el.getAttribute('aria-required') === 'true';
+      const inv = el.getAttribute('aria-invalid') === 'true' || /input-validation-error|is-invalid|has-error|error/.test(el.className || '');
+      if (el.type === 'hidden') { if (vide && requis) vides.push(nomDe(el) + ' (caché)'); return; }
+      if (inv) invalides.push(nomDe(el) + (vide ? ' (vide)' : ' = ' + String(el.value).slice(0, 20)));
+      else if (vide && requis) vides.push(nomDe(el));
+      else if (vide && (el.readOnly || el.disabled)) lecture.push(nomDe(el));
+    });
+    return [vides.length ? 'Requis et vides : ' + vides.join(', ') : '', invalides.length ? 'Invalides : ' + invalides.join(', ') : '', lecture.length ? 'Verrouillés vides : ' + lecture.join(', ') : ''].filter(Boolean).join(' ; ');
+  }
   function erreurVisible() { return [...document.querySelectorAll('.toast-error .toast-message, .toast-error, .alert-danger, .swal2-html-container, .field-validation-error, .validation-summary-errors, .text-danger, .has-error .help-block, .invalid-feedback, .toast-warning, .toast-info')].filter((x) => x.offsetParent !== null).map((x) => x.textContent.trim()).filter(Boolean).slice(0, 2).join(' | ').slice(0, 220); }
   // Si OBC demande une confirmation après « Enregistrer » (boîte SweetAlert / Bootbox), on l'accepte.
   function confirmerBoite() {
@@ -272,7 +289,12 @@
       await echecLot(e, 'bouton « Enregistrer » introuvable'); return false;
     }
     await attendre(() => !b.disabled, 6000, 300);
-    if (b.disabled) { await echecLot(e, 'bouton « Enregistrer » inactif (champ obligatoire non rempli). ' + erreurVisible()); return false; }
+    if (b.disabled) {
+      // 0.4.67 : on relance les contrôles d'OBC (keyup/blur sur chaque case, validation jQuery) puis on attend encore avant de déclarer l'échec
+      try { const fo = q(FORMS[e.etape - 1]); if (fo) { fo.querySelectorAll('input:not([type=hidden]):not([type=submit]):not([type=button]), select, textarea').forEach((el) => { ['keyup', 'input', 'change', 'blur', 'focusout'].forEach((ev) => el.dispatchEvent(new Event(ev, { bubbles: true }))); }); const jq = window.jQuery || window.$; if (jq && jq.fn && jq.fn.valid) { try { jq(fo).valid(); } catch (er) { /* ignoré */ } } } } catch (er) { /* ignoré */ }
+      await attendre(() => !b.disabled, 4000, 300);
+    }
+    if (b.disabled) { const cb = champsBloquants(e.etape); journal(e, ETAPES[e.etape - 1] + ' : « Enregistrer » inactif. ' + (cb || 'Aucun champ requis vide repéré')); await echecLot(e, 'bouton « Enregistrer » inactif (champ obligatoire non rempli). ' + (cb ? cb + '. ' : '') + erreurVisible()); return false; }
     e.t_save = Date.now(); e.cliques = (e.cliques || 0) + 1; ecrireEtat(e);
     journal(e, ETAPES[e.etape - 1] + ' : enregistrement automatique');
     b.click(); confirmerBoite(); return true;
