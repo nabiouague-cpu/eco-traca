@@ -5773,7 +5773,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-03-729';
+const APP_VERSION = '2026-12-03-730';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -17346,9 +17346,18 @@ function rdueDejaPresentes(client){
   (state.rdueDossiers||[]).forEach(d=>{ if (d.etat==='clos' && d.client===client && Array.isArray(d.lot_ids)) d.lot_ids.forEach(id=>s.add(id)); });
   return s;
 }
+// Un même client peut recevoir du cacao de deux origines de traçabilité. TOUTON : (a) cacao déchargé dans les usines de Touton, dont la traçabilité est gérée par Touton ;
+// (b) cacao d'ECORIGINE produit chez SITAPA puis réaffecté à Touton, dont la traçabilité est gérée par ECORIGINE. Le dossier de conformité les traite à part (décision de Nabi, 03/12/2026) :
+// « TOUTON » (usines de Touton) et « TOUTON · SITAPA » (notre cacao, notre traçabilité). Limité à Touton : les autres clients restent regroupés comme avant.
+function rdueClientDe(l){
+  const c = l && l.client; if (!c || !/^touton\b/i.test(String(c).trim())) return c;
+  const s = l.site_code ? (state.sitesUsinage||[]).find(x=>x.code===l.site_code) : null;
+  if (!s || s.trace_par!=='nous') return c;
+  return c+' · '+String(s.traitant||s.nom||s.code).replace(/\s+/g,' ').trim().toUpperCase();
+}
 function rdueLotsClientDispo(client){
   const dej = rdueDejaPresentes(client);
-  return (state.lotsUsinage||[]).filter(l=>rdueNumLot(l)!=null && l.client===client && !dej.has(l.id));
+  return (state.lotsUsinage||[]).filter(l=>rdueNumLot(l)!=null && rdueClientDe(l)===client && !dej.has(l.id));
 }
 function rdueNumLot(l){ const n = parseInt(String(l.numero).replace(/\D+/g,''),10); return isNaN(n) ? null : n; }
 function rdueDatePesee(a){
@@ -17473,7 +17482,7 @@ function rdueAjouter(){
   const e = rdueEtat(), t = String(e.ajout||'').trim(); if (!t) return;
   const l = (state.lotsUsinage||[]).find(x=>String(x.numero)===t);
   if (!l) e.msg = 'Le lot '+t+' est introuvable.';
-  else if (l.client===e.client) e.msg = 'Le lot '+t+' fait déjà partie des lots du client.';
+  else if (rdueClientDe(l)===e.client) e.msg = 'Le lot '+t+' fait déjà partie des lots du client.';
   else if (e.ajoutes.indexOf(l.id)>=0) e.msg = 'Le lot '+t+' est déjà ajouté.';
   else { e.ajoutes.push(l.id); e.msg = ''; rdueSauvegarder(); }
   e.ajout = ''; render();
@@ -17553,7 +17562,7 @@ function rdueRapport(){
   return Object.assign({ S }, rdueRapportDe(S.coches));
 }
 function rdueRapportClientComplet(client){
-  const lots = (state.lotsUsinage||[]).filter(l=>l.client===client && rdueNumLot(l)!=null).sort(rdueParNum);
+  const lots = (state.lotsUsinage||[]).filter(l=>rdueClientDe(l)===client && rdueNumLot(l)!=null).sort(rdueParNum);
   return rdueRapportDe(lots);
 }
 function rdueImmat(a){ return String(a.immat_vehicule||'').trim() || String(pdVal(a,'Immatriculation')||'').split('/')[0].trim(); }
@@ -17920,11 +17929,11 @@ async function toutonClasseur(R, coopIds, tousTracages){
 // Un camion marqué TOUTON dans le champ saisi est un camion déchargé chez Touton (hors de notre traçabilité) ; le fichier de traçabilité Touton suit les LOTS.
 let _clientsCamionsCache = null;
 function clientsLotsDuCamion(conn){
-  const cle = (state.lotsUsinage||[]).length+'|'+(state.achats||[]).length+'|'+(state.lotsExportUsinage||[]).length;
+  const cle = (state.lotsUsinage||[]).length+'|'+(state.achats||[]).length+'|'+(state.lotsExportUsinage||[]).length+'|'+(state.sitesUsinage||[]).length;
   if (!_clientsCamionsCache || _clientsCamionsCache.cle!==cle){
     const m = new Map();
     if ((state.lotsUsinage||[]).length){
-      try{ toutonPaires(rdueRapportDe((state.lotsUsinage||[]).filter(l=>rdueNumLot(l)!=null).sort(rdueParNum))).forEach(p=>{ const k = String(p.a.connaissement); if (!m.has(k)) m.set(k, new Map()); const c = p.o.l.client||'—'; m.get(k).set(c, (m.get(k).get(c)||0)+p.kg); }); }catch(e){ /* affichage du client saisi seul */ }
+      try{ toutonPaires(rdueRapportDe((state.lotsUsinage||[]).filter(l=>rdueNumLot(l)!=null).sort(rdueParNum))).forEach(p=>{ const k = String(p.a.connaissement); if (!m.has(k)) m.set(k, new Map()); const c = rdueClientDe(p.o.l)||'—'; m.get(k).set(c, (m.get(k).get(c)||0)+p.kg); }); }catch(e){ /* affichage du client saisi seul */ }
     }
     _clientsCamionsCache = { cle, m };
   }
@@ -17940,7 +17949,7 @@ function badgeClientsCamion(a){
   const clientsLots = lots ? Array.from(lots.keys()).filter(c=>c!=='—') : [];
   const lotsTxt = lots ? Array.from(lots.entries()).map(([c,kg])=>c+' '+fmtNum(kg)+' kg').join(' · ') : '';
   // Le client réel est celui des LOTS d'usinage (ex. SITAPA : lots CARGILL et TOUTON, plus ACT) ; le client saisi sur le camion ou déduit du contrat de l'usine n'est qu'un repli, signalé quand il diffère.
-  const diff = clientsLots.length && affiche ? clientsLots.filter(c=>!affiche.toUpperCase().split(/[^A-Z0-9]+/).includes(String(c).toUpperCase())) : [];
+  const diff = clientsLots.length && affiche ? clientsLots.filter(c=>!affiche.toUpperCase().split(/[^A-Z0-9]+/).includes(String(c).split(' · ')[0].toUpperCase())) : [];
   const titre = (clientsLots.length ? 'Client réel d\'après les lots d\'usinage : '+lotsTxt+'. ' : 'Pas encore consommé par un lot d\'usinage : client non confirmé. ')
     +(saisi ? 'Client saisi sur le camion : '+saisi+'. ' : (parUsine ? 'Client déduit du contrat de l\'usine ('+(usine||'—')+') : '+parUsine+'. ' : ''))+(usine ? 'Déchargé à : '+usine+'.' : '')
     +(diff.length ? ' ⚠ Le client saisi/contrat ('+affiche+') ne correspond pas aux lots : se fier aux lots.' : '');
@@ -17961,7 +17970,7 @@ const TOUTON_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml
 // Coopératives qui livrent pour plusieurs clients (lots d'usinage de plusieurs clients) : calculé sur tous les lots numérotés.
 function exportMultiClientsParCoop(){
   const R = rdueRapportDe((state.lotsUsinage||[]).filter(l=>rdueNumLot(l)!=null).sort(rdueParNum)), m = new Map();
-  toutonPaires(R).forEach(p=>{ const id = p.a.cooperative_id; if (!id) return; if (!m.has(id)) m.set(id, new Set()); m.get(id).add(p.o.l.client||'—'); });
+  toutonPaires(R).forEach(p=>{ const id = p.a.cooperative_id; if (!id) return; if (!m.has(id)) m.set(id, new Set()); m.get(id).add(rdueClientDe(p.o.l)||'—'); });
   return m;
 }
 async function exportMultiToutonLancer(){
@@ -18462,7 +18471,7 @@ function renderDossierRdue(){
     if (!state.rdueDossiersChargementLance){ state.rdueDossiersChargementLance = true; chargerRdueDossiers().then(()=>render()); }
     return '<div class="panel"><div class="hint" style="padding:6px 0">Chargement du dossier RDUE en cours…</div></div>';
   }
-  const e = rdueEtat(), clients = Array.from(new Set((state.lotsUsinage||[]).filter(l=>l.client && rdueNumLot(l)!=null).map(l=>l.client))).sort((a,b)=>a.localeCompare(b,'fr'));
+  const e = rdueEtat(), clients = Array.from(new Set((state.lotsUsinage||[]).filter(l=>l.client && rdueNumLot(l)!=null).map(rdueClientDe))).sort((a,b)=>a.localeCompare(b,'fr'));
   if (!e.client && clients.length) e.client = clients.indexOf('CARGILL')>=0 ? 'CARGILL' : clients[0];
   // Portail : client + tonnage à présenter, à confirmer AVANT toute autre étape (géoloc, liasses, rapport,
   // choix des lots, aperçu/téléchargement) — tant que ce n'est pas confirmé, rien d'autre ne s'affiche.
