@@ -5773,7 +5773,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-03-734';
+const APP_VERSION = '2026-12-03-735';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -10978,14 +10978,18 @@ function usiSituation(s){
   const ps = (state.usiPaiements||[]).filter(x=>x.site_code===s.code && (!c || (x.campagne_id||'')===c));
   const somme = (liste, f)=>liste.reduce((t,x)=>t+f(x),0);
   const usinage = somme(cams.filter(x=>x.statut==='usine'), x=>x.montant), refoul = somme(cams.filter(x=>x.statut==='refoule'), x=>x.montant);
-  const du = usinage + refoul, facture = somme(fs, x=>Number(x.montant_fcfa)||0), paye = somme(ps, x=>Number(x.montant_fcfa)||0);
+  const du = usinage + refoul, facture = somme(fs, x=>Number(x.montant_fcfa)||0);
+  // Une facture « Payée » (bouton) compte pour son montant, sauf si des paiements lui sont rattachés : ce sont alors eux qui comptent.
+  const payeDe = f=>{ const l = ps.filter(p=>p.facture_id===f.id); return l.length ? somme(l, x=>Number(x.montant_fcfa)||0) : (f.payee ? (Number(f.montant_fcfa)||0) : 0); };
+  const paye = somme(ps.filter(p=>!fs.some(f=>f.id===p.facture_id)), x=>Number(x.montant_fcfa)||0) + somme(fs, payeDe);
+  const nonPayees = fs.filter(f=>!f.payee && !ps.some(p=>p.facture_id===f.id));
   const natFact = f=>{ const ids = Array.isArray(f.achat_ids) ? f.achat_ids : [], ns = Array.from(new Set(cams.filter(x=>ids.indexOf(x.a.id)>=0).map(x=>x.nature))); return ns.length===1 ? ns[0] : (ns.length>1 ? 'MIXTE' : null); };
   const parNature = USI_NATURES.map(n=>n[0]).concat(['?','MIXTE']).map(k=>{
     const cc = cams.filter(x=>x.nature===k), ff = fs.filter(f=>natFact(f)===k), idsF = ff.map(f=>f.id);
-    const us = somme(cc.filter(x=>x.statut==='usine'), x=>x.montant), rf = somme(cc.filter(x=>x.statut==='refoule'), x=>x.montant), fa = somme(ff, x=>Number(x.montant_fcfa)||0), pa = somme(ps.filter(p=>idsF.indexOf(p.facture_id)>=0), x=>Number(x.montant_fcfa)||0);
+    const us = somme(cc.filter(x=>x.statut==='usine'), x=>x.montant), rf = somme(cc.filter(x=>x.statut==='refoule'), x=>x.montant), fa = somme(ff, x=>Number(x.montant_fcfa)||0), pa = somme(ff, payeDe);
     return { k, label:usiNatureLabel(k), n:cc.length, kg:somme(cc.filter(x=>x.statut==='usine'), x=>x.kg), kgRef:somme(cc.filter(x=>x.statut==='refoule'), x=>x.kg), usinage:us, refoul:rf, du:us+rf, facture:fa, paye:pa, prevision:somme(cc, x=>x.prevision), nFact:ff.length };
   }).filter(r=>r.n>0 || r.nFact>0);
-  return { s, cams, fs, ps, natFact, parNature, kgUsine:somme(cams.filter(x=>x.statut==='usine'), x=>x.kg), kgRefoule:somme(cams.filter(x=>x.statut==='refoule'), x=>x.kg),
+  return { s, cams, fs, ps, natFact, parNature, payeDe, nonPayees, kgUsine:somme(cams.filter(x=>x.statut==='usine'), x=>x.kg), kgRefoule:somme(cams.filter(x=>x.statut==='refoule'), x=>x.kg),
     usinage, refoul, du, facture, paye, prevision:somme(cams, x=>x.prevision), nbAttente:cams.filter(x=>x.statut==='attente').length,
     reste:du-paye, resteFact:facture-paye, aFacturer:du-facture };
 }
@@ -11041,7 +11045,7 @@ function renderFinUsinage(){
       + '<div style="white-space:nowrap"><button class="btn-ghost btn-compact" onclick="usiTarifOuvrir(\''+cd+'\')">Tarifs</button> <button class="btn-ghost btn-compact" onclick="usiFactureOuvrir(\''+cd+'\')">+ Facture reçue</button> <button class="btn btn-primary btn-compact" onclick="usiPaiementOuvrir(\''+cd+'\')">+ Paiement</button></div></div>'
       + '<div style="display:flex;gap:8px;flex-wrap:wrap;margin:12px 0">'
       + usiPuce('Cacao usiné (net avant réfaction)', fmtNum(t.kgUsine)+' kg', '', 'Poids net pesé à l\'usine avant réfaction : c\'est le poids que l\'usinier facture') + usiPuce('Usinage dû', fmtNum(t.usinage)) + usiPuce('Refoulement dû'+(t.kgRefoule?' ('+fmtNum(t.kgRefoule)+' kg)':''), fmtNum(t.refoul))
-      + usiPuce('Total dû', fmtNum(t.du), '', 'Usinage + refoulement sur les camions pesés') + usiPuce('Facturé par l\'usinier', fmtNum(t.facture)) + usiPuce('Payé', fmtNum(t.paye))
+      + usiPuce('Total dû', fmtNum(t.du), '', 'Usinage + refoulement sur les camions pesés') + usiPuce('Facturé par l\'usinier', fmtNum(t.facture)) + usiPuce('Payé', fmtNum(t.paye)) + usiPuce('Factures à payer'+(t.nonPayees.length?' ('+t.nonPayees.length+')':''), fmtNum(t.nonPayees.reduce((a,f)=>a+(Number(f.montant_fcfa)||0),0)), t.nonPayees.length?'txt-danger':'', 'Factures reçues de l\'usinier pas encore marquées payées')
       + usiPuce('Reste à payer', fmtNum(t.reste), t.reste>0?'txt-danger':'', 'Total dû − payé') + usiPuce('Reste à facturer', fmtNum(Math.max(0,t.aFacturer)), '', 'Total dû − déjà facturé')
       + (t.nbAttente ? usiPuce('Prévision ('+t.nbAttente+' camion'+(t.nbAttente>1?'s':'')+' à peser)', fmtNum(t.prevision), '', 'Usinage sur le poids du connaissement, à ajuster après la pesée') : '')
       + '</div>';
@@ -11058,10 +11062,10 @@ function renderFinUsinage(){
             + '<td class="num">'+(x.statut==='attente' ? '<span class="hint" style="margin:0">prév. '+fmtNum(x.prevision)+'</span>' : '<b>'+fmtNum(x.montant)+'</b>')+'</td><td>'+(fac.length?esc(fac.join(', ')):'<span class="hint" style="margin:0">—</span>')+'</td></tr>'; }).join('')
       + '</tbody></table></div>' : '<div class="hint">Aucun camion déchargé dans cette usine pour la campagne.</div>';
     html += '<div style="font-weight:600;margin:12px 0 4px">Factures reçues</div>';
-    html += t.fs.length ? '<table class="tbl-fiches tbl-dense"><thead><tr><th>N°</th><th>Nature</th><th>Date</th><th class="num">Montant facturé</th><th class="num">Camions couverts</th><th class="num">Attendu d\'après les camions</th><th class="num">Écart</th><th>Notes</th><th></th></tr></thead><tbody>'
+    html += t.fs.length ? '<table class="tbl-fiches tbl-dense"><thead><tr><th>N°</th><th>Nature</th><th>Date</th><th class="num">Montant facturé</th><th class="num">Camions couverts</th><th class="num">Attendu d\'après les camions</th><th class="num">Écart</th><th>Paiement</th><th>Notes</th><th></th></tr></thead><tbody>'
       + t.fs.map(f=>{ const n = Array.isArray(f.achat_ids)?f.achat_ids.length:0, att = usiAttenduFacture(t, f), ec = (Number(f.montant_fcfa)||0)-att;
-          return '<tr><td><b>'+esc(f.numero||'—')+'</b></td><td>'+esc(t.natFact(f) ? usiNatureLabel(t.natFact(f)) : '—')+'</td><td>'+esc(dateFr(f.date_facture))+'</td><td class="num">'+fmtNum(f.montant_fcfa)+'</td><td class="num">'+(n||'—')+'</td><td class="num">'+(n?fmtNum(att):'—')+'</td><td class="num">'+(n ? (ec===0 ? '<span class="badge ok">0</span>' : '<b class="txt-danger">'+(ec>0?'+':'')+fmtNum(ec)+'</b>') : '—')+'</td><td>'+esc(f.notes||'')+'</td>'
-            + '<td style="white-space:nowrap"><button class="btn-ghost btn-compact" onclick="usiFactureOuvrir(\''+cd+'\',\''+esc(f.id)+'\')">Modifier</button> <button class="btn-danger-text btn-compact" onclick="usiFactureSupprimer(\''+esc(f.id)+'\')">Retirer</button></td></tr>'; }).join('')
+          return '<tr><td><b>'+esc(f.numero||'—')+'</b></td><td>'+esc(t.natFact(f) ? usiNatureLabel(t.natFact(f)) : '—')+'</td><td>'+esc(dateFr(f.date_facture))+'</td><td class="num">'+fmtNum(f.montant_fcfa)+'</td><td class="num">'+(n||'—')+'</td><td class="num">'+(n?fmtNum(att):'—')+'</td><td class="num">'+(n ? (ec===0 ? '<span class="badge ok">0</span>' : '<b class="txt-danger">'+(ec>0?'+':'')+fmtNum(ec)+'</b>') : '—')+'</td><td>'+(f.payee ? '<span class="badge ok">Payée'+(f.payee_le?' le '+esc(dateFr(f.payee_le)):'')+'</span>' : (t.ps.some(p=>p.facture_id===f.id) ? '<span class="badge warn">Paiement partiel</span>' : '<span class="badge danger">À payer</span>'))+'</td><td>'+esc(f.notes||'')+'</td>'
+            + '<td style="white-space:nowrap"><button class="btn '+(f.payee?'btn-ghost':'btn-primary')+' btn-compact" onclick="usiFacturePayeeBasculer(\''+esc(f.id)+'\')">'+(f.payee?'Marquer non payée':'Marquer payée')+'</button> <button class="btn-ghost btn-compact" onclick="usiFactureOuvrir(\''+cd+'\',\''+esc(f.id)+'\')">Modifier</button> <button class="btn-danger-text btn-compact" onclick="usiFactureSupprimer(\''+esc(f.id)+'\')">Retirer</button></td></tr>'; }).join('')
       + '</tbody></table>' : '<div class="hint">Aucune facture enregistrée. Quand l\'usinier en envoie une, ajoute-la et coche les camions qu\'elle couvre : l\'écart avec le calcul apparaît.</div>';
     html += '<div style="font-weight:600;margin:12px 0 4px">Paiements</div>';
     html += t.ps.length ? '<table class="tbl-fiches tbl-dense"><thead><tr><th>Date</th><th class="num">Montant</th><th>Mode</th><th>Référence</th><th>Banque</th><th>Facture</th><th>Notes</th><th></th></tr></thead><tbody>'
@@ -11106,6 +11110,7 @@ function renderUsiFactureModal(m){
     + '<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:0 12px"><label class="field">N° de facture<input type="text" name="uf_num" value="'+esc(m.payload.numero||'')+'"></label><label class="field">Date<input type="date" name="uf_date" value="'+esc(m.payload.date_facture||'')+'"></label><label class="field">Montant facturé (FCFA)<input type="number" name="uf_montant" min="0" step="1" value="'+esc(m.payload.montant_fcfa===''?'':m.payload.montant_fcfa)+'" oninput="usiFactureRecalc()"></label></div>'
     + '<div style="font-weight:600;margin:6px 0 4px">Camions couverts par cette facture</div><div style="max-height:34vh;overflow:auto;border:1px solid var(--border);border-radius:8px;padding:6px 10px">'+(lignes||'<div class="hint">Aucun camion pesé.</div>')+'</div>'
     + '<div id="uf-ecart" class="hint" style="margin:8px 0"></div><label class="field">Notes<input type="text" name="uf_notes" value="'+esc(m.payload.notes||'')+'"></label>'
+    + '<div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin-top:4px"><label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="uf_payee"'+(m.payload.payee?' checked':'')+'> Facture payée</label><label class="field" style="margin:0">Payée le<input type="date" name="uf_payee_le" value="'+esc(m.payload.payee_le||'')+'"></label></div>'
     + '</div><div class="actions"><button class="btn" onclick="closeModal()">Annuler</button><button class="btn btn-primary" onclick="usiFactureEnregistrer()">Enregistrer</button></div></div></div>';
 }
 function usiFactureCochesIds(){ return Array.from(document.querySelectorAll('#modal-fields input[type=checkbox][name^="uf_c_"]')).filter(e=>e.checked).map(e=>e.name.slice(5)); }
@@ -11119,11 +11124,20 @@ async function usiFactureEnregistrer(){
   const pl = state.modal && state.modal.type==='usiFacture' ? state.modal.payload : null; if (!pl) return;
   const montant = Math.round(Number(fv('uf_montant'))||0); if (!(montant>0)){ showToast('Indique le montant de la facture.'); return; }
   const ligne = { site_code:pl.code, campagne_id:finCampagneId(), numero:fv('uf_num').trim()||null, date_facture:fv('uf_date')||null, montant_fcfa:montant, achat_ids:usiFactureCochesIds(), notes:fv('uf_notes').trim()||null };
+  const cp = document.querySelector('#modal-fields input[name="uf_payee"]'); ligne.payee = !!(cp && cp.checked); ligne.payee_le = ligne.payee ? (fv('uf_payee_le')||aujourdhuiIso()) : null;
   let error;
   if (pl.id){ ({ error } = await supabaseClient.from('factures_usinage').update(ligne).eq('id', pl.id)); }
   else { ligne.id = genId('fus'); ({ error } = await supabaseClient.from('factures_usinage').insert(ligne)); }
   if (error){ showToast('Échec : '+error.message); return; }
   await usiCharger(); closeModal(); render(); showToast('Facture enregistrée.', 'success');
+}
+async function usiFacturePayeeBasculer(id){
+  const f = (state.usiFactures||[]).find(x=>x.id===id); if (!f) return;
+  const payee = !f.payee;
+  if (payee && !confirm('Marquer la facture '+(f.numero||'sans n°')+' ('+fmtNum(f.montant_fcfa)+' FCFA) comme payée ?')) return;
+  const maj = { payee, payee_le: payee ? aujourdhuiIso() : null };
+  const { error } = await supabaseClient.from('factures_usinage').update(maj).eq('id', id); if (error){ showToast('Échec : '+error.message); return; }
+  await usiCharger(); render(); showToast(payee ? 'Facture marquée payée.' : 'Facture remise à payer.', 'success');
 }
 async function usiFactureSupprimer(id){
   if (!confirm('Retirer cette facture ? Les paiements rattachés restent enregistrés.')) return;
