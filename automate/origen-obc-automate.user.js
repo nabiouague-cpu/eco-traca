@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ORIGEN → OBC (automate de saisie des achats)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.4.70
+// @version      0.4.71
 // @description  Renseigne l'ERP OBC (onpointsunrise.com) à partir d'un lot copié depuis ORIGEN : compte tiers, coopérative, transporteur, producteur, connaissement brousse, données livraison, pesée, bordereau. Cherche avant de créer, remplit chaque écran et s'arrête avant « Enregistrer » pour validation.
 // @author       ECORIGINE — ORIGEN
 // @match        https://onpointsunrise.com/*
@@ -14,7 +14,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.4.70';
+  const VERSION = '0.4.71';
   const CLE = 'origen_obc_etat';
   const ORIGEN_URL = 'https://nabiouague-cpu.github.io/eco-traca/index.html';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/obc-file';   // file d'attente ORIGEN (lecture des lots, retour des résultats)
@@ -366,7 +366,9 @@
       if (!f.token) { alert('Colle d\'abord le code de liaison (ORIGEN › Saisie OBC › 🔑 Code de liaison).'); return; }
       f.auto = panneau.querySelector('#oo-auto').checked; f.actif = true; f.pause = false; f.saisis = 0; f.rattrapes = []; f.echecs = nbEchecs(f); f.consecutifs = 0; f.dernier = ''; f.erreurApi = null; ecrireFile(f);
       try { await api('liberer'); } catch (err) { f.actif = false; f.erreurApi = err.message; ecrireFile(f); afficherFile(); return; }
-      afficherFile(); boucle();
+      // « Lancer la file » = repartir de zéro : ORIGEN vient de libérer les lots en cours, donc tout état local resté d'un lot ou d'une correction précédente (planté, en pause, en erreur) est périmé et empêchait la file de démarrer (03/12/2026 : un seul appel au serveur, jamais de « prochain »).
+      effacerEtat(); effacerCorr(); enCours = false;
+      afficherEtat(); afficherFile(); boucle();
     };
     panneau.querySelector('#oo-file-stop').onclick = () => { const f = lireFile(); f.actif = false; ecrireFile(f); afficherFile(); };
     panneau.querySelector('#oo-auto').onchange = (ev) => { const f = lireFile(); f.auto = ev.target.checked; ecrireFile(f); };
