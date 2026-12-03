@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ORIGEN → OBC (automate de saisie des achats)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.4.69
+// @version      0.4.70
 // @description  Renseigne l'ERP OBC (onpointsunrise.com) à partir d'un lot copié depuis ORIGEN : compte tiers, coopérative, transporteur, producteur, connaissement brousse, données livraison, pesée, bordereau. Cherche avant de créer, remplit chaque écran et s'arrête avant « Enregistrer » pour validation.
 // @author       ECORIGINE — ORIGEN
 // @match        https://onpointsunrise.com/*
@@ -14,7 +14,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.4.69';
+  const VERSION = '0.4.70';
   const CLE = 'origen_obc_etat';
   const ORIGEN_URL = 'https://nabiouague-cpu.github.io/eco-traca/index.html';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/obc-file';   // file d'attente ORIGEN (lecture des lots, retour des résultats)
@@ -1326,6 +1326,13 @@
     // Comptabilisation (livraison produit, facturation) : valeurs par défaut d'OBC, on n'y touche JAMAIS.
     await dormir(1200);
     { const m = await reappliquer(f, 800); if (m.length) throw new Error('Liste non prise en compte par OBC : ' + m.join(', ')); }
+    // « Mode de paiement » (DGI) : OBC garde « Enregistrer » INACTIF tant que ce champ est vide (constaté en direct le 03/12/2026 : tous les montants étaient justes, le bouton ne s'activait qu'après le choix d'un mode).
+    // ORIGEN ne connaît pas le mode de paiement des coopératives : valeur par défaut ci-dessous (à changer ici si la comptabilité en veut une autre). Noté dans le journal du camion.
+    { const MODE_PAIEMENT_DEFAUT = 'Virement';
+      const sm = q('#txtmode_paiement_dgiAdd');
+      if (sm && !sm.value) { const o = [...sm.options].find((x) => x.value && x.text.trim().toLowerCase() === MODE_PAIEMENT_DEFAUT.toLowerCase());
+        if (o) { setSelect(sm, o.value); try { const jq = window.jQuery || window.$; if (jq) { try { jq(sm).selectpicker('val', o.value); } catch (_) {} jq(sm).trigger('change'); } } catch (_) {} journal(e, 'Mode de paiement DGI vide dans OBC : « ' + o.text.trim() + ' » choisi par défaut'); await dormir(600); }
+        else journal(e, 'Mode de paiement DGI : « ' + MODE_PAIEMENT_DEFAUT + ' » introuvable dans la liste OBC'); } }
     // Le prix est celui d'ORIGEN (campagne) : on le FORCE, puis on vérifie les calculs d'OBC (montant brut, retenue BIC, net à payer) et on recommence si OBC n'a pas recalculé.
     const lire = (suffixe) => { const el = q('#txtbordereau_reception_' + suffixe + 'Add'), lb = q('#lblbordereau_reception_' + suffixe + 'Add'); const brut = el && el.value !== '' ? el.value : (lb ? lb.textContent : ''); const v = Number(String(brut).replace(/[\s\u00a0\u202f]/g, '').replace(',', '.')); return isFinite(v) ? v : NaN; };
     const netPaye = Number(lot.pesee.poids_net_paye_attendu) || 0, pu = Number(num(b.pu_commodite)) || 0;
