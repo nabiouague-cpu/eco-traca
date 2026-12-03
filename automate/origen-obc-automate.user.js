@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ORIGEN → OBC (automate de saisie des achats)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.4.71
+// @version      0.4.72
 // @description  Renseigne l'ERP OBC (onpointsunrise.com) à partir d'un lot copié depuis ORIGEN : compte tiers, coopérative, transporteur, producteur, connaissement brousse, données livraison, pesée, bordereau. Cherche avant de créer, remplit chaque écran et s'arrête avant « Enregistrer » pour validation.
 // @author       ECORIGINE — ORIGEN
 // @match        https://onpointsunrise.com/*
@@ -14,7 +14,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.4.71';
+  const VERSION = '0.4.72';
   const CLE = 'origen_obc_etat';
   const ORIGEN_URL = 'https://nabiouague-cpu.github.io/eco-traca/index.html';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/obc-file';   // file d'attente ORIGEN (lecture des lots, retour des résultats)
@@ -1572,7 +1572,15 @@
           }
           if (e.erreur) { e.erreur = null; }
           if (res === 'suivant') { e.statut = 'a_faire'; e.note = ''; e.etape++; delete e.t_save; delete e.cliques; delete e.verifErr; ecrireEtat(e); afficherEtat(); continue; }
-          { const ee = lireEtat(); if (ee && ee.erreurBoite) { await echecLot(ee, 'OBC a refusé l\'enregistrement : « ' + ee.erreurBoite + ' »'); return; } }
+          { const ee = lireEtat();
+            // Refus d'OBC propre au COMPTE (workflow des bordereaux : utilisateur non habilité / inactif / en sommeil) : ce n'est pas la faute du camion, et les suivants échoueront pareil.
+            // On arrête la file tout de suite et on remet le camion en attente (au lieu de marquer des échecs en série).
+            if (ee && ee.erreurBoite && /workflow[\s\S]*(habilit|inactif|sommeil)/i.test(ee.erreurBoite)) {
+              const f = lireFile(); f.actif = false; f.erreurApi = 'OBC refuse tout enregistrement de bordereau : « ' + ee.erreurBoite + ' » C\'est un réglage d\'OBC (workflow des bordereaux de réception / habilitation de l\'utilisateur), pas un problème de camion. À faire régler dans OBC par l\'administrateur, puis « Lancer la file ».'; ecrireFile(f);
+              try { await api('liberer'); } catch (er) { /* le prochain « Lancer la file » libère de toute façon */ }
+              effacerEtat(); afficherEtat(); afficherFile(); return;
+            }
+            if (ee && ee.erreurBoite) { await echecLot(ee, 'OBC a refusé l\'enregistrement : « ' + ee.erreurBoite + ' »'); return; } }
           if (e.enFile && e.t_save && lireFile().auto !== false) {
             const ecoule = Date.now() - e.t_save;
             if (ecoule > 90000) { await echecLot(e, 'enregistrement automatique sans effet après 90 s. ' + erreurVisible()); return; }
