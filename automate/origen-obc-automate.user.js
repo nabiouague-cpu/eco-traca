@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ORIGEN → OBC (automate de saisie des achats)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.4.72
+// @version      0.4.73
 // @description  Renseigne l'ERP OBC (onpointsunrise.com) à partir d'un lot copié depuis ORIGEN : compte tiers, coopérative, transporteur, producteur, connaissement brousse, données livraison, pesée, bordereau. Cherche avant de créer, remplit chaque écran et s'arrête avant « Enregistrer » pour validation.
 // @author       ECORIGINE — ORIGEN
 // @match        https://onpointsunrise.com/*
@@ -14,7 +14,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.4.72';
+  const VERSION = '0.4.73';
   const CLE = 'origen_obc_etat';
   const ORIGEN_URL = 'https://nabiouague-cpu.github.io/eco-traca/index.html';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/obc-file';   // file d'attente ORIGEN (lecture des lots, retour des résultats)
@@ -1490,7 +1490,11 @@
     // Bordereau de réception
     const b = lot.bordereau || {}; const bo = await existeBordereau(e);
     if (!bo || bo.illisible) ajout('Bordereau', 10, 'enregistrement', 'présent', 'absent');
-    else { const net = nb(bo.c[bo.c.length - 1]); if (b.net_attendu != null && !(Math.abs(net - Number(b.net_attendu)) < 0.5)) ajout('Bordereau', 10, 'net à payer', b.net_attendu, bo.c[bo.c.length - 1]); }
+    else {
+      // Le net à payer est la colonne 26 de la liste (« MONTANT NET »). Depuis le 02/12/2026 OBC a ajouté 4 colonnes APRÈS lui (Validation, Transmis DGI, Date, N° DGI) : lire la DERNIÈRE colonne donnait une case vide et de faux échecs.
+      const brutNet = bo.c.length > 27 ? bo.c[26] : bo.c[bo.c.length - 1]; const net = nb(brutNet);
+      if (String(brutNet || '').trim() !== '' && b.net_attendu != null && !(Math.abs(net - Number(b.net_attendu)) < 0.5)) ajout('Bordereau', 10, 'net à payer', b.net_attendu, brutNet);
+    }
     // Écart d'arrondi toléré (≤ 1 kg ou 1 sac) sur le net livré / les sacs acceptés / la tare, UNIQUEMENT si le net payé et le bordereau sont exacts :
     // OBC recalcule la tare par sac et peut décaler de 1 ; ce qui est payé (net payé, bordereau) reste identique à ORIGEN.
     const MIN = ['poids net livré', 'sacs acceptés'];
