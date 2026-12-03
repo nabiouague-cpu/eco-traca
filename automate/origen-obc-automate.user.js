@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ORIGEN → OBC (automate de saisie des achats)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.4.74
+// @version      0.4.75
 // @description  Renseigne l'ERP OBC (onpointsunrise.com) à partir d'un lot copié depuis ORIGEN : compte tiers, coopérative, transporteur, producteur, connaissement brousse, données livraison, pesée, bordereau. Cherche avant de créer, remplit chaque écran et s'arrête avant « Enregistrer » pour validation.
 // @author       ECORIGINE — ORIGEN
 // @match        https://onpointsunrise.com/*
@@ -14,7 +14,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.4.74';
+  const VERSION = '0.4.75';
   const CLE = 'origen_obc_etat';
   const ORIGEN_URL = 'https://nabiouague-cpu.github.io/eco-traca/index.html';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/obc-file';   // file d'attente ORIGEN (lecture des lots, retour des résultats)
@@ -115,7 +115,12 @@
   }
   const fileActive = () => !!lireFile().actif;
   const transitoire = (m) => /session OBC expirée|ne répond pas|Délai dépassé|Failed to fetch|NetworkError|HTTP 5\d\d|Connecte-toi|OBC ne reste pas sur/i.test(m || '');
-  const maxEssais = (m) => (/OBC ne reste pas sur/.test(m || '') ? 4 : 30);   // redirection d'OBC vers le menu : quelques nouveaux essais suffisent, pas 10 minutes
+  const maxEssais = (m) => (/OBC ne reste pas sur/.test(m || '') ? 4 : 30);
+  // 0.4.75 : refus passagers d'OBC (HTTP 403/429, listes déroulantes qui ne se chargent pas, pesée brousse absente de la liste) à N'IMPORTE QUELLE étape (8 à 10 comprises).
+  // Rien n'est enregistré avant « Enregistrer » : Noah attend de plus en plus longtemps (45 s, 90 s, 150 s) puis refait la MÊME étape, avant de compter un échec.
+  // Les listes « Origine / Destination » (référentiel d'OBC à compléter à la main) sont exclues : un nouvel essai n'y changerait rien.
+  const incidentOBC = (m) => /HTTP (403|429) sur|Liste non prise en compte par OBC|non reconnu dans la liste OBC(?![\s\S]*référentiel)/i.test(m || '');
+  const DELAIS_INCIDENT = [45000, 90000, 150000];   // redirection d'OBC vers le menu : quelques nouveaux essais suffisent, pas 10 minutes
   async function suivantFile() {
     const f = lireFile(); if (!f.actif || f.pause) return false;
     await viderRapports();
@@ -1641,6 +1646,7 @@
           try { const r = await sousEtapeOrigine(e); if (r === 'navigation') return; continue; }
           catch (err) {
             const msg = err && err.message ? err.message : String(err);
+            if (e.enFile && incidentOBC(msg) && (e.retriesInc || 0) < DELAIS_INCIDENT.length) { const d = DELAIS_INCIDENT[e.retriesInc || 0]; e.retriesInc = (e.retriesInc || 0) + 1; journal(e, 'Refus passager d\'OBC (' + e.retriesInc + '/' + DELAIS_INCIDENT.length + '), même étape reprise dans ' + Math.round(d / 1000) + ' s : ' + msg); dormir(d).then(boucle); return; }
             if (e.enFile) { if (transitoire(msg) && (e.retries || 0) < maxEssais(msg)) { e.retries = (e.retries || 0) + 1; journal(e, 'Erreur passagère, nouvel essai dans 20 s : ' + msg); dormir(20000).then(boucle); return; } e.etape = e.etape; await echecLot(e, (e.sous === 'usine' ? 'usine : ' : 'origine : ') + msg); return; }
             e.erreur = 'Origine : ' + msg; journal(e, 'Erreur : ' + e.erreur); return;
           }
@@ -1652,6 +1658,7 @@
         catch (err) {
           const msg = err && err.message ? err.message : String(err);
           if (e.enFile) {
+            if (incidentOBC(msg) && (e.retriesInc || 0) < DELAIS_INCIDENT.length) { const d = DELAIS_INCIDENT[e.retriesInc || 0]; e.retriesInc = (e.retriesInc || 0) + 1; e.erreur = null; journal(e, ETAPES[e.etape - 1] + ' : refus passager d\'OBC (' + e.retriesInc + '/' + DELAIS_INCIDENT.length + '), même étape reprise dans ' + Math.round(d / 1000) + ' s : ' + msg); dormir(d).then(boucle); return; }
             if (transitoire(msg) && (e.retries || 0) < maxEssais(msg)) { e.retries = (e.retries || 0) + 1; e.erreur = ETAPES[e.etape - 1] + ' : ' + msg; journal(e, 'Erreur passagère, nouvel essai dans 20 s : ' + msg); dormir(20000).then(boucle); return; }
             await echecLot(e, msg); return;
           }
