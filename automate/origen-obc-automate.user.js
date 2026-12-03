@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ORIGEN → OBC (automate de saisie des achats)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.4.65
+// @version      0.4.66
 // @description  Renseigne l'ERP OBC (onpointsunrise.com) à partir d'un lot copié depuis ORIGEN : compte tiers, coopérative, transporteur, producteur, connaissement brousse, données livraison, pesée, bordereau. Cherche avant de créer, remplit chaque écran et s'arrête avant « Enregistrer » pour validation.
 // @author       ECORIGINE — ORIGEN
 // @match        https://onpointsunrise.com/*
@@ -14,7 +14,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.4.65';
+  const VERSION = '0.4.66';
   const CLE = 'origen_obc_etat';
   const ORIGEN_URL = 'https://nabiouague-cpu.github.io/eco-traca/index.html';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/obc-file';   // file d'attente ORIGEN (lecture des lots, retour des résultats)
@@ -225,7 +225,7 @@
     const f = lireFile(); const texte = ETAPES[e.etape - 1] + ' : ' + msg;
     // Incident passager d'OBC (redirection vers le menu, formulaire disparu) avant la pesée : rien de risqué n'est enregistré ;
     // Noah remet lui-même le lot en file (3 fois au plus) après une pause, sans le compter comme échec.
-    if (e.etape <= 7 && /OBC ne reste pas sur|Enregistrer.{0,3} introuvable/.test(msg)) {
+    if (e.etape <= 7 && /OBC ne reste pas sur|Enregistrer.{0,3} introuvable|HTTP (403|429|5\d\d) sur/.test(msg)) {
       f.relances = f.relances || {}; const n = (f.relances[e.lot.achat_id] || 0) + 1; f.relances[e.lot.achat_id] = n;
       if (n <= 3) {
         ecrireFile(f);
@@ -426,7 +426,7 @@
     let derniere = null;
     for (let essai = 0; essai < 3; essai++) {
       const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), 30000);
-      try { const r = await fetch(url, { credentials: 'same-origin', headers: { 'X-Requested-With': 'XMLHttpRequest' }, signal: ctl.signal }); clearTimeout(t); if (r.status >= 500 && essai < 2) { derniere = new Error('HTTP ' + r.status); await dormir(3000); continue; } return r; }
+      try { const r = await fetch(url, { credentials: 'same-origin', headers: { 'X-Requested-With': 'XMLHttpRequest' }, signal: ctl.signal }); clearTimeout(t); if ((r.status >= 500 || r.status === 403 || r.status === 429) && essai < 2) { derniere = new Error('HTTP ' + r.status); await dormir(r.status === 403 ? 6000 : 3000); continue; } return r; }
       catch (err) { clearTimeout(t); derniere = err; await dormir(3000); }
     }
     throw new Error('OBC ne répond pas (' + (derniere && derniere.message ? derniere.message : 'réseau') + ') sur ' + url.split('?')[0] + ' : patiente un instant puis « Continuer »');
@@ -435,7 +435,7 @@
   const lireCorps = (r, mode, url) => { let t; return Promise.race([r[mode](), new Promise((_, rej) => { t = setTimeout(() => rej(new Error('OBC ne répond pas (page trop longue à charger) sur ' + url.split('?')[0])), 40000); })]).finally(() => clearTimeout(t)); };
   async function getJson(url) { const r = await obcFetch(url); if (!r.ok) throw new Error('HTTP ' + r.status + ' sur ' + url.split('?')[0] + (r.status === 403 || r.status === 401 ? ' — session OBC expirée : reconnecte-toi puis « Continuer »' : '')); const j = await lireCorps(r, 'json', url); if (Array.isArray(j)) return j; if (j && typeof j === 'object') { const arr = Object.values(j).find(Array.isArray); if (arr) return arr; } return []; }
   const jsonVal = (x) => x == null ? '' : String(x.Value ?? x.value ?? x.producteur_id ?? x.Id ?? x.id ?? ''); const jsonTxt = (x) => x == null ? '' : String(x.Text ?? x.text ?? x.producteur_nom_long ?? x.Nom ?? x.nom ?? x.Name ?? x.name ?? '');
-  async function getHtml(url) { const r = await obcFetch(url); if (!r.ok) throw new Error('HTTP ' + r.status + ' sur ' + url.split('?')[0]); return new DOMParser().parseFromString(await lireCorps(r, 'text', url), 'text/html'); }
+  async function getHtml(url) { const r = await obcFetch(url); if (!r.ok) throw new Error('HTTP ' + r.status + ' sur ' + url.split('?')[0] + (r.status === 403 || r.status === 401 ? ' — OBC a refusé la lecture (session expirée ou blocage passager)' : '')); return new DOMParser().parseFromString(await lireCorps(r, 'text', url), 'text/html'); }
   const lignesTable = (doc) => [...doc.querySelectorAll('table tbody tr')].map((tr) => ({ tr, c: [...tr.querySelectorAll('td')].map((td) => td.innerText.trim()) })).filter((l) => l.c.length > 3);
   function connecte() { return !/\/Account\/Login/i.test(location.pathname) && !!document.querySelector('#logoutForm'); }
 
@@ -777,7 +777,21 @@
     await attendreOption(q('#txtnumero_poste_comptableAdd0'), new RegExp('^' + poste.Value + '\\b'));
     if (!setSelect(q('#txtnumero_poste_comptableAdd0'), poste.Value)) throw new Error('Poste comptable non sélectionnable');
     setSelect(q('#txttype_prestation_achatAdd0'), '1');
-    { const m = await reappliquer(f); if (m.length) throw new Error('Liste non prise en compte par OBC : ' + m.join(', ')); }
+    { let m = await reappliquer(f);
+      // 2e méthode : OBC se renvoie parfois la réinitialisation entre « gros traitant rattaché » et « poste comptable » (cas SOCAL, 03/12/2026). On pose alors le poste, on attend, puis le gros traitant EN DERNIER.
+      if (m.length) {
+        journal(e, 'Listes non retenues (' + m.join(', ') + ') : 2e méthode, gros traitant réglé après le poste comptable');
+        const selG = q('#txtid_fournisseur_agro_gros_traitantAdd'), selP = q('#txtnumero_poste_comptableAdd0');
+        for (let t = 0; t < 4 && m.length; t++) {
+          if (selP) { await attendreOption(selP, new RegExp('^' + poste.Value + '\\b')).catch(() => null); setSelect(selP, poste.Value); }
+          await dormir(2500 + t * 700);
+          if (selG && selG.dataset.origenVal) { await attendre(() => [...selG.options].some((o) => o.value === selG.dataset.origenVal), 9000, 300); setSelect(selG, selG.dataset.origenVal); }
+          await dormir(3000 + t * 700);
+          m = [...f.querySelectorAll('select[data-origen-val]')].filter((el) => el.value !== el.dataset.origenVal).map((el) => el.id);
+        }
+      }
+      if (m.length) throw new Error('Liste non prise en compte par OBC : ' + m.join(', '));
+    }
     try { if (typeof window.validateCreateFournisseur === 'function') window.validateCreateFournisseur(); } catch (er) { /* ignoré */ }
     { const bs = q('#btnCreateFournisseur'); if (bs && bs.disabled) { const v = champsFournisseurVides(); throw new Error('« Enregistrer » reste grisé dans OBC. ' + (v.length ? 'Champs vides : ' + v.join(', ') + '. Remplis-les à la main, puis « Continuer ».' : 'Aucun champ obligatoire vide détecté : retape une lettre dans « Dénomination sociale » pour relancer le contrôle d\'OBC, puis « Continuer ».')); } }
     e.note = 'Coopérative ' + nomFiche + ' (' + c.ccc + ').' + (lot._fiche_suffixe ? ' Fiche supplémentaire : la coopérative a déjà une fiche rattachée à un autre gros traitant, celle-ci est rattachée à ' + lot._fiche_suffixe + '.' : '') + traitantNote; return 'rempli';
@@ -1155,6 +1169,15 @@
         const nv = (i) => Number(String(ex.c[i] || '').replace(/[\s\u00a0\u202f]/g, '').replace(',', '.'));
         // Correction demandée depuis ORIGEN (lot.reprise_maj) : la pesée d'OBC ne correspond plus à ORIGEN (kilo corrigé dans le SAIGIC). Même procédure que « Refaire depuis la pesée » : bordereau d'abord, puis pesée, vérifiés l'un après l'autre.
         const attMaj = Number(e.lot.pesee.poids_net_paye_attendu);
+        // Pesée enregistrée dans OBC SANS commodité ou SANS type (OBC a effacé la liste avant l'enregistrement) : le bordereau reste alors grisé. Si aucun bordereau ne la suit, on la supprime (elle seule) et on la refait complète.
+        const videP = (i) => { const t = String(ex.c[i] || '').trim(); return !t || t === '--'; };
+        if (videP(11) || videP(12)) {
+          const bor0 = await existeBordereau(e);
+          if (bor0) throw new Error('Pesée ' + e.lot.pesee.code + ' enregistrée dans OBC sans ' + [videP(11) ? 'commodité' : '', videP(12) ? 'type' : ''].filter(Boolean).join(' ni ') + ', et un bordereau existe déjà : rien n\'est supprimé. Utilise « Refaire à partir de la pesée ».');
+          await supprimerLigne('AgroAchatPeseeBrousse', ex); journal(e, 'Pesée incomplète (' + [videP(11) ? 'commodité' : '', videP(12) ? 'type' : ''].filter(Boolean).join(', ') + ' vide) : supprimée dans OBC, refaite complète');
+          if (await existePesee(e)) throw new Error('Pesée incomplète : elle est toujours dans OBC après suppression : arrêt');
+          if (e.fait) { delete e.fait[9]; delete e.fait[10]; }
+        } else
         if (e.lot.reprise_maj && nv(10) > 0 && isFinite(attMaj) && Math.abs(nv(10) - attMaj) >= 0.5) {
           const bor = await existeBordereau(e);
           if (bor && bor.illisible) throw new Error('Correction : OBC plante en affichant le bordereau de ' + e.lot.connaissement.numero + ' : rien n\'a été supprimé. Corrige à la main ou dis-le-moi.');
@@ -1208,18 +1231,20 @@
     { const m = await reappliquer(f); if (m.length) throw new Error('Liste non prise en compte par OBC : ' + m.join(', ')); }
     // Reprises multiples : OBC remet parfois le fournisseur (ou la certification) à vide plusieurs fois de suite même après
     // reappliquer ; une seule reprise (jusqu'à la 0.4.56) ne suffisait pas toujours.
-    { const fo = q('#txtid_fournisseurAdd'), ce = q('#txtcertification_idAdd');
+    { const fo = q('#txtid_fournisseurAdd'), ce = q('#txtcertification_idAdd'), cmx = q('#txtcommodite_idAdd'), tcx = q('#txttype_commodite_idAdd');
       for (let t = 0; t < 3; t++) {
-        const manq = []; if (fo && e.ids.fournisseur_id && fo.value !== String(e.ids.fournisseur_id)) manq.push('fournisseur'); if (ce && c.certification && !ce.value) manq.push('certification');
+        const manq = []; if (fo && e.ids.fournisseur_id && fo.value !== String(e.ids.fournisseur_id)) manq.push('fournisseur'); if (ce && c.certification && !ce.value) manq.push('certification'); if (cmx && !cmx.value) manq.push('commodité'); if (tcx && !tcx.value) manq.push('type');
         if (!manq.length) break;
         await dormir(1500 + t * 700);
         if (fo && e.ids.fournisseur_id && fo.value !== String(e.ids.fournisseur_id)) setSelect(fo, e.ids.fournisseur_id);
         if (ce && c.certification && !ce.value) await setSelectTexte(ce, new RegExp('^' + c.certification, 'i'), 'Certification');
+        if (cmx && !cmx.value) await setSelectTexte(cmx, /^CACAO/i, 'Commodité');
+        if (tcx && !tcx.value) { await dormir(500); await listeStable(tcx); await setSelectTexte(tcx, new RegExp('^' + c.type_commodite, 'i'), 'Type commodité'); }
         await dormir(800 + t * 400);
       }
       const vu = (id) => { const el = q(id); return el ? (((el.selectedOptions[0] || {}).text || el.value || 'vide') + (el.disabled ? ' [verrouillé]' : '') + ' (' + el.options.length + ' choix)') : 'absent'; };
       e.diagPesee = 'commodité=' + vu('#txtcommodite_idAdd') + ' ; type=' + vu('#txttype_commodite_idAdd') + ' ; certification=' + vu('#txtcertification_idAdd') + ' ; fournisseur=' + vu('#txtid_fournisseurAdd') + ' ; origine=' + vu('#txtorigine_idAdd');
-      const manq2 = []; if (fo && e.ids.fournisseur_id && fo.value !== String(e.ids.fournisseur_id)) manq2.push('fournisseur (vu : « ' + ((fo.selectedOptions[0] || {}).text || fo.value || 'vide') + ' », attendu id ' + e.ids.fournisseur_id + ')'); if (ce && c.certification && !ce.value) manq2.push('certification');
+      const manq2 = []; if (fo && e.ids.fournisseur_id && fo.value !== String(e.ids.fournisseur_id)) manq2.push('fournisseur (vu : « ' + ((fo.selectedOptions[0] || {}).text || fo.value || 'vide') + ' », attendu id ' + e.ids.fournisseur_id + ')'); if (ce && c.certification && !ce.value) manq2.push('certification'); if (cmx && !cmx.value) manq2.push('commodité'); if (tcx && !tcx.value) manq2.push('type');
       if (manq2.length) throw new Error('Pesée : OBC n\'a pas retenu ' + manq2.join(' ni ') + ' (rien n\'est enregistré). Vu à l\'écran : ' + e.diagPesee);
       journal(e, 'Pesée, réglage final : ' + e.diagPesee);
     }
@@ -1250,6 +1275,9 @@
     }
     if (exB) { e.fait[10] = 'déjà dans OBC'; journal(e, 'Bordereau déjà saisi'); return 'suivant'; }
     if (e.statut === 'attente_enregistrement' || e.statut === 'verifier') return 'attendre';
+    { const pe = await existePesee(e);
+      if (pe) { const v = (i) => { const t = String(pe.c[i] || '').trim(); return !t || t === '--'; };
+        if (v(11) || v(12)) throw new Error('Pesée ' + lot.pesee.code + ' enregistrée dans OBC sans ' + [v(11) ? 'commodité' : '', v(12) ? 'type' : ''].filter(Boolean).join(' ni ') + ' : le bordereau ne peut pas s\'enregistrer. Relance le camion : Noah supprime cette pesée incomplète et la refait.'); } }
     const f = await ouvrirFormulaire(10); if (!f) return 'navigation';
     fixerCampagne(e);
     await listeStable(q('#txtpesee_brousse_idAdd'));
