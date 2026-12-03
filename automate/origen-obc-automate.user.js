@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ORIGEN → OBC (automate de saisie des achats)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.4.73
+// @version      0.4.74
 // @description  Renseigne l'ERP OBC (onpointsunrise.com) à partir d'un lot copié depuis ORIGEN : compte tiers, coopérative, transporteur, producteur, connaissement brousse, données livraison, pesée, bordereau. Cherche avant de créer, remplit chaque écran et s'arrête avant « Enregistrer » pour validation.
 // @author       ECORIGINE — ORIGEN
 // @match        https://onpointsunrise.com/*
@@ -14,7 +14,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.4.73';
+  const VERSION = '0.4.74';
   const CLE = 'origen_obc_etat';
   const ORIGEN_URL = 'https://nabiouague-cpu.github.io/eco-traca/index.html';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/obc-file';   // file d'attente ORIGEN (lecture des lots, retour des résultats)
@@ -211,14 +211,48 @@
   function noterEchec(f, lot, texte) { f.echecsLots = f.echecsLots || {}; f.echecsLots[lot.achat_id] = { num: lot.connaissement.numero, texte: String(texte || '').slice(0, 160), quand: new Date().toLocaleTimeString('fr-FR') }; f.echecs = Object.keys(f.echecsLots).length; }
   function nbEchecs(f) { return Object.keys(f.echecsLots || {}).length; }
   function noterRattrape(f, lot) { const a = (f.echecsLots || {})[lot.achat_id]; if (!a) return null; delete f.echecsLots[lot.achat_id]; f.echecs = nbEchecs(f); f.rattrapes = (f.rattrapes || []).concat([{ num: a.num, texte: a.texte, quand: new Date().toLocaleTimeString('fr-FR') }]); return a; }
+
+  // Workflow « Bordereau de réception - FNE » (créé dans OBC le 02/12/2026) : chaque bordereau enregistré crée une requête « En attente » que Nabi (Responsable Achats) doit approuver.
+  // À sa demande (03/12/2026 : « Noah ne pourrait pas valider pour moi ? »), Noah approuve avec SON compte, uniquement quand la requête correspond EXACTEMENT au bordereau qu'il vient de saisir
+  // (n° du bordereau ET montant brut d'ORIGEN dans le détail de la requête) et que le contrôle des montants est passé. Au moindre doute : rien n'est approuvé, la ligne le dit.
+  const VALIDER_AUTO = true;
+  async function validerWorkflowBordereau(e) {
+    if (!VALIDER_AUTO) return 'validation automatique désactivée';
+    const b = e.lot.bordereau || {}, num = String(b.numero || '').trim(); if (!num) return 'pas de n° de bordereau';
+    const brut = Math.round((Number(e.lot.pesee && e.lot.pesee.poids_net_paye_attendu) || 0) * (Number(num_(b.pu_commodite)) || 0)); if (!(brut > 0)) return 'montant brut ORIGEN introuvable';
+    const idx = await getHtml('/WorkflowSuivi/Index');
+    const sel = [...idx.querySelectorAll('select')].find((x) => [...x.options].some((o) => /Bordereau de r[ée]ception/i.test(o.text)));
+    const opt = sel && [...sel.options].find((o) => /Bordereau de r[ée]ception/i.test(o.text)); if (!opt) return 'workflow des bordereaux introuvable dans « Suivi »';
+    const liste = await getHtml('/WorkflowSuivi/Details/' + encodeURIComponent(opt.value) + '?anneeX=' + new Date().getFullYear());   // la liste des requêtes (chargée par JavaScript dans la page « Suivi »)
+    const liens = [...liste.querySelectorAll('a[href*="DetailsRequete"]')];
+    for (const a of liens) {
+      const det = await getHtml(a.getAttribute('href'));
+      const lv = [...det.querySelectorAll('a[href*="/WorkflowSuivi/Validate/"]')].find((x) => /attente/i.test(x.textContent)); if (!lv) continue;
+      const vd = await getHtml(lv.getAttribute('href'));
+      const detail = String((vd.getElementById('txtprocess_table_row_detailsAdd2') || {}).value || '');
+      if (!detail.includes(num)) continue;
+      if (!detail.replace(/[\s  ]/g, '').includes(String(brut))) return 'requête de ' + num + ' trouvée mais montant différent (' + detail.slice(-30).trim() + ' ≠ ' + brut + ') : à approuver à la main';
+      const form = vd.getElementById('frmWorkflowSuiviValidate'); const dec = vd.getElementById('txtprocess_reponse_comite_decisionAdd');
+      const o = dec && [...dec.options].find((x) => /^Approuv/i.test(x.text.trim())); if (!form || !o) return 'formulaire de validation illisible : à approuver à la main';
+      const fd = new FormData(form); fd.set(dec.name, o.value);
+      const r = await fetch(lv.getAttribute('href'), { method: 'POST', body: fd, credentials: 'same-origin' });
+      if (!r.ok) return 'OBC a refusé l\'envoi (HTTP ' + r.status + ') : à approuver à la main';
+      const apres = await getHtml(a.getAttribute('href'));
+      const encore = [...apres.querySelectorAll('a[href*="/WorkflowSuivi/Validate/"]')].some((x) => /attente/i.test(x.textContent));
+      return encore ? 'envoyée mais la requête reste « En attente » : à vérifier dans OBC' : 'approuvée dans le workflow';
+    }
+    return 'aucune requête « En attente » trouvée pour ' + num + ' (déjà approuvée ?)';
+  }
+  const num_ = (x) => String(x == null ? '' : x).replace(/[\s  ]/g, '').replace(',', '.');
   async function finLotFile(e) {
     const f = lireFile(); const num = (e.lot.bordereau && e.lot.bordereau.numero) || '';
     let an = []; try { an = await controleLot(e.lot); } catch (er) { an = [{ maillon: 'Lecture OBC', etape: 1, champ: 'erreur', attendu: '', trouve: String(er && er.message || er).slice(0, 120) }]; }
     try { await api('controle', { achat_id: e.lot.achat_id, anomalies: an, mineurs: an.mineurs || [] }); } catch (er) { /* le contrôle sera refait */ }
     if (an.length) { const t = 'Contrôle OBC : ' + an.slice(0, 4).map((a) => a.maillon + ' › ' + a.champ + ' (attendu ' + a.attendu + ', trouvé ' + a.trouve + ')').join(' ; '); await rapporter(e.lot.achat_id, 'echec', t, ''); noterEchec(f, e.lot, t); ecrireFile(f); noterResultat(false, e.lot.connaissement.numero + ' : ' + t); effacerEtat(); afficherEtat(); afficherFile(); dormir(600).then(boucle); return; }
+    let valid = ''; try { valid = await validerWorkflowBordereau(e); journal(e, 'Validation du workflow : ' + valid); } catch (er) { valid = 'impossible (' + (er && er.message || er) + ') : à approuver à la main'; }
     await rapporter(e.lot.achat_id, 'saisi', '', num);
     const ratt = noterRattrape(f, e.lot);
-    f.saisis = (f.saisis || 0) + 1; f.consecutifs = 0; ecrireFile(f); noterResultat(true, e.lot.connaissement.numero + ' : saisi et contrôlé dans OBC (bordereau ' + num + '). Tous les champs concordent avec ORIGEN.' + (ratt ? ' ⚠ La saisie avait échoué (' + ratt.texte + ') : refaite, rattrapée et validée.' : ''));
+    f.saisis = (f.saisis || 0) + 1; f.consecutifs = 0; ecrireFile(f); noterResultat(true, e.lot.connaissement.numero + ' : saisi et contrôlé dans OBC (bordereau ' + num + '). Tous les champs concordent avec ORIGEN. Workflow : ' + valid + '.' + (ratt ? ' ⚠ La saisie avait échoué (' + ratt.texte + ') : refaite, rattrapée et validée.' : ''));
     effacerEtat(); afficherEtat(); afficherFile(); dormir(600).then(boucle);
   }
   async function echecLot(e, msg) {
