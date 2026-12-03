@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ORIGEN → OBC (automate de saisie des achats)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.4.64
+// @version      0.4.65
 // @description  Renseigne l'ERP OBC (onpointsunrise.com) à partir d'un lot copié depuis ORIGEN : compte tiers, coopérative, transporteur, producteur, connaissement brousse, données livraison, pesée, bordereau. Cherche avant de créer, remplit chaque écran et s'arrête avant « Enregistrer » pour validation.
 // @author       ECORIGINE — ORIGEN
 // @match        https://onpointsunrise.com/*
@@ -1122,11 +1122,31 @@
       await setSelectTexte(selU, reU, 'Usine'); }
     // Sacs : « chargé » = ceux du connaissement (traçabilité) ; « réceptionné » = ceux acceptés à l'usine, d'après le ticket de pesée (le ticket fait foi pour la suite). À défaut de ticket dans le lot : ceux du connaissement.
     const sacsTicket = lot.pesee && Number(lot.pesee.sacs_acceptes) > 0 ? Number(lot.pesee.sacs_acceptes) : c.sacs_declares;
+    // Poids : le formulaire a aussi Poids brut réceptionné, Poids net chargé et Poids net réceptionné, à côté de Poids brut chargé — on ne les
+    // remplissait pas, pensant qu'OBC les calculait tout seul. Il recalcule parfois Net chargé (Brut chargé − 1 kg/sac), mais jamais Brut/Net
+    // réceptionné, qui restent à 0 ; comme OBC calcule ensuite Net réceptionné = Brut réceptionné − sacs réceptionnés, ça donne un net négatif
+    // (constaté le 03/12/2026 : SC070437-2026-2-14 → Net réceptionné -472, SC020244-2026-2-1 → Net chargé resté à 0). On les renseigne nous-mêmes,
+    // à partir du ticket de pesée déjà connu dans ORIGEN (entrée − sortie = brut, moins la tare = net) ; à défaut de ticket, on calque sur le déclaré.
+    const nb = (x) => { const v = Number(num(x)); return isFinite(v) ? v : NaN; };
+    const brutDeclare = nb(c.poids_brut_declare) || 0;
+    const netCharge = Math.round((brutDeclare - c.sacs_declares) * 100) / 100;
+    const aTicket = lot.pesee && isFinite(nb(lot.pesee.poids_entree)) && nb(lot.pesee.poids_entree) > 0 && isFinite(nb(lot.pesee.poids_sortie));
+    const brutReceptionne = aTicket ? Math.round((nb(lot.pesee.poids_entree) - nb(lot.pesee.poids_sortie)) * 100) / 100 : brutDeclare;
+    const tareReceptionne = aTicket && Number(lot.pesee.tare_sacs) > 0 ? Number(lot.pesee.tare_sacs) : sacsTicket;
+    const netReceptionne = Math.round((brutReceptionne - tareReceptionne) * 100) / 100;
     setInput(q('#txtconnaissement_usine_nb_sacs_chargeAdd'), c.sacs_declares); setInput(q('#txtconnaissement_usine_nb_sacs_receptionneAdd'), sacsTicket);
     setInput(q('#txtconnaissement_usine_poids_brut_chargeAdd'), c.poids_brut_declare || ''); setInput(q('#txtconnaissement_usine_poids_refactionAdd'), '0');
-    ['nb_sacs_charge', 'poids_brut_charge'].forEach((k) => { const el = q('#txtconnaissement_usine_' + k + 'Add'); if (el) el.dispatchEvent(new Event('focusout', { bubbles: true })); });
+    setInput(q('#txtconnaissement_usine_poids_brut_receptionneAdd'), brutReceptionne || '');
+    setInput(q('#txtconnaissement_usine_poids_net_chargeAdd'), netCharge || '');
+    setInput(q('#txtconnaissement_usine_poids_net_receptionneAdd'), netReceptionne || '');
+    ['nb_sacs_charge', 'poids_brut_charge', 'poids_brut_receptionne', 'poids_net_charge', 'poids_net_receptionne'].forEach((k) => { const el = q('#txtconnaissement_usine_' + k + 'Add'); if (el) el.dispatchEvent(new Event('focusout', { bubbles: true })); });
     { const m = await reappliquer(f); if (m.length) throw new Error('Liste non prise en compte par OBC : ' + m.join(', ')); }
-    e.note = 'Livraison ' + c.numero + ' : ' + c.sacs_declares + ' sacs chargés, ' + sacsTicket + ' réceptionnés (ticket de pesée), brut déclaré ' + (c.poids_brut_declare || '?') + ', TKM ' + c.tkm + ', usine ' + c.usine_code + '.'; return 'rempli';
+    // OBC écrase parfois ces champs tout seul après coup (recalcul déclenché par un autre champ) : on revérifie juste avant « Enregistrer » et on force si besoin.
+    { const forcer = (id, val) => { const el = q('#' + id); if (el && Math.abs((nb(el.value) || 0) - val) > 0.5) setInput(el, val); };
+      forcer('txtconnaissement_usine_poids_brut_receptionneAdd', brutReceptionne);
+      forcer('txtconnaissement_usine_poids_net_chargeAdd', netCharge);
+      forcer('txtconnaissement_usine_poids_net_receptionneAdd', netReceptionne); }
+    e.note = 'Livraison ' + c.numero + ' : ' + c.sacs_declares + ' sacs chargés (brut ' + (c.poids_brut_declare || '?') + ', net ' + netCharge + '), ' + sacsTicket + ' réceptionnés (brut ' + brutReceptionne + ', net ' + netReceptionne + (aTicket ? ' — ticket de pesée' : ' — pas de ticket, calqué sur le déclaré') + '), TKM ' + c.tkm + ', usine ' + c.usine_code + '.'; return 'rempli';
   }
   async function etapePesee(e) {
     const lot = e.lot;
