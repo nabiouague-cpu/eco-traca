@@ -5773,7 +5773,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-03-732';
+const APP_VERSION = '2026-12-03-733';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -10954,7 +10954,13 @@ function usiNature(a){
   const n = String(((a.pesee_detail||{})['Nature']||[''])[0]||'').toUpperCase();
   if (/RAINFOREST|^RA\b/.test(n)) return 'RA';
   if (/FAIR|^FT\b/.test(n)) return 'FT';
-  return n ? 'ORD' : '?';
+  if (n) return 'ORD';
+  // Camion pas encore pesé : la nature du ticket n'existe pas encore, on prend le type de cacao du connaissement (RA, Fairtrade, ordinaire).
+  const t = String(a.type_cacao||'').toUpperCase();
+  if (/RAINFOREST|^RA\b/.test(t)) return 'RA';
+  if (/FAIR|^FT\b/.test(t)) return 'FT';
+  if (/ORDIN|CONVENT/.test(t)) return 'ORD';
+  return '?';
 }
 function usiCamions(s){
   const c = finCampagneId(), code = String(s.code||'').toUpperCase(), tu = Number(s.tarif_usinage_fcfa_kg)||0, tr = Number(s.tarif_refoulement_fcfa_kg)||0;
@@ -10982,6 +10988,40 @@ function usiSituation(s){
     usinage, refoul, du, facture, paye, prevision:somme(cams, x=>x.prevision), nbAttente:cams.filter(x=>x.statut==='attente').length,
     reste:du-paye, resteFact:facture-paye, aFacturer:du-facture };
 }
+// Estimation des frais d'usinage à venir pour les camions déjà arrivés mais pas encore pesés, par nature de cacao, avec les refoulements.
+// Hypothèses (affichées dans l'écran, taux de refoulement modifiable) : un camion refoulé coûte le tarif de refoulement sur son poids déclaré ;
+// un camion accepté coûte le tarif d'usinage sur son poids avant réfaction, estimé = poids déclaré × (poids avant réfaction ÷ poids déclaré observés sur les camions déjà pesés du site).
+function usiEstimation(t){
+  const s = t.s, code = String(s.code), tu = Number(s.tarif_usinage_fcfa_kg)||0, tr = Number(s.tarif_refoulement_fcfa_kg)||0;
+  const pes = t.cams.filter(x=>x.statut==='usine'), ref = t.cams.filter(x=>x.statut==='refoule'), att = t.cams.filter(x=>x.statut==='attente');
+  const declPes = pes.reduce((a,x)=>a+(Number(x.a.quantite_kg)||0),0), declRef = ref.reduce((a,x)=>a+(Number(x.a.quantite_kg)||0),0);
+  const tauxObs = (declPes+declRef)>0 ? declRef/(declPes+declRef) : 0;
+  const saisi = (state.usiTaux||{})[code];
+  const taux = (saisi!=null && saisi!=='' && isFinite(Number(saisi))) ? Math.max(0, Math.min(100, Number(saisi)))/100 : Math.round(tauxObs*1000)/1000;
+  const ratio = declPes>0 ? pes.reduce((a,x)=>a+x.kg,0)/declPes : 1;
+  const lignes = USI_NATURES.map(n=>n[0]).concat(['?']).map(k=>{
+    const cc = att.filter(x=>x.nature===k); if (!cc.length) return null;
+    const decl = cc.reduce((a,x)=>a+(Number(x.a.quantite_kg)||0),0), kgUs = decl*(1-taux)*ratio, kgRf = decl*taux;
+    const us = Math.round(kgUs*tu), rf = Math.round(kgRf*tr);
+    return { k, label:usiNatureLabel(k), n:cc.length, decl, kgUs:Math.round(kgUs), kgRf:Math.round(kgRf), us, rf, tot:us+rf };
+  }).filter(Boolean);
+  const somme = f=>lignes.reduce((a,x)=>a+x[f],0);
+  return { lignes, taux, tauxObs, ratio, nbPes:pes.length, nbRef:ref.length, n:att.length, decl:somme('decl'), us:somme('us'), rf:somme('rf'), tot:somme('tot'), dejaDu:t.du, attendu:t.du+somme('tot') };
+}
+function usiTauxMaj(code, v){ state.usiTaux = Object.assign({}, state.usiTaux||{}, { [code]: v }); render(); }
+function usiEstimationHtml(t){
+  const e = usiEstimation(t), cd = esc(t.s.code);
+  if (!e.n) return '';
+  const pct = x=>(Math.round(x*1000)/10).toString().replace('.', ',')+' %';
+  return '<div style="font-weight:600;margin:8px 0 4px">Estimation des frais à venir <span class="hint" style="margin:0;font-weight:400">— '+e.n+' camion'+(e.n>1?'s':'')+' arrivé'+(e.n>1?'s':'')+', pas encore pesé'+(e.n>1?'s':'')+' ('+fmtNum(e.decl)+' kg déclarés)</span></div>'
+    + '<div class="hint" style="margin:0 0 6px">Taux de refoulement retenu : <input type="number" min="0" max="100" step="0.5" value="'+String(Math.round(e.taux*1000)/10)+'" style="width:72px" onchange="usiTauxMaj(\''+cd+'\', this.value)"> % '
+    + '<span style="margin-left:6px">(observé sur ce site : '+pct(e.tauxObs)+' du poids déclaré, '+e.nbRef+' camion refoulé sur '+(e.nbRef+e.nbPes)+') · poids avant réfaction ÷ poids déclaré observé : '+(Math.round(e.ratio*1000)/1000).toString().replace('.', ',')+'</span></div>'
+    + '<div class="achats-defile"><table class="tbl-fiches tbl-dense"><thead><tr><th>Nature</th><th class="num">Camions</th><th class="num">Déclaré (kg)</th><th class="num">Usiné estimé (kg)</th><th class="num">Refoulé estimé (kg)</th><th class="num">Usinage estimé</th><th class="num">Refoulement estimé</th><th class="num">Total estimé</th></tr></thead><tbody>'
+    + e.lignes.map(r=>'<tr><td><b>'+esc(r.label)+'</b></td><td class="num">'+r.n+'</td><td class="num">'+fmtNum(r.decl)+'</td><td class="num">'+fmtNum(r.kgUs)+'</td><td class="num">'+fmtNum(r.kgRf)+'</td><td class="num">'+fmtNum(r.us)+'</td><td class="num">'+fmtNum(r.rf)+'</td><td class="num"><b>'+fmtNum(r.tot)+'</b></td></tr>').join('')
+    + '<tr><td><b>Total à venir</b></td><td class="num">'+e.n+'</td><td class="num">'+fmtNum(e.decl)+'</td><td class="num"></td><td class="num"></td><td class="num">'+fmtNum(e.us)+'</td><td class="num">'+fmtNum(e.rf)+'</td><td class="num"><b>'+fmtNum(e.tot)+'</b></td></tr>'
+    + '</tbody></table></div>'
+    + '<div class="hint" style="margin:6px 0 0">Déjà dû sur les camions pesés : <b>'+fmtNum(e.dejaDu)+'</b> · à venir (estimé) : <b>'+fmtNum(e.tot)+'</b> · <b>coût attendu de la campagne sur ces arrivées : '+fmtNum(e.attendu)+' FCFA</b> · déjà facturé : '+fmtNum(t.facture)+'.</div>';
+}
 function usiFacturesDuCamion(sit, achatId){ return sit.fs.filter(f=>Array.isArray(f.achat_ids) && f.achat_ids.indexOf(achatId)>=0); }
 function usiAttenduFacture(sit, f){ const ids = Array.isArray(f.achat_ids) ? f.achat_ids : []; return sit.cams.filter(x=>ids.indexOf(x.a.id)>=0).reduce((t,x)=>t+x.montant,0); }
 function usiTarifTxt(v){ return Number(v)>0 ? String(Number(v)).replace('.', ',')+' F/kg' : '—'; }
@@ -11004,6 +11044,7 @@ function renderFinUsinage(){
       + usiPuce('Reste à payer', fmtNum(t.reste), t.reste>0?'txt-danger':'', 'Total dû − payé') + usiPuce('Reste à facturer', fmtNum(Math.max(0,t.aFacturer)), '', 'Total dû − déjà facturé')
       + (t.nbAttente ? usiPuce('Prévision ('+t.nbAttente+' camion'+(t.nbAttente>1?'s':'')+' à peser)', fmtNum(t.prevision), '', 'Usinage sur le poids du connaissement, à ajuster après la pesée') : '')
       + '</div>';
+    html += usiEstimationHtml(t);
     html += '<div style="font-weight:600;margin:8px 0 4px">Par nature de cacao <span class="hint" style="margin:0;font-weight:400">— l\'usinier usine et facture chaque nature séparément</span></div>'
       + '<div class="achats-defile"><table class="tbl-fiches tbl-dense"><thead><tr><th>Nature</th><th class="num">Camions</th><th class="num">Usiné (kg)</th><th class="num">Usinage dû</th><th class="num">Refoulement dû</th><th class="num">Total dû</th><th class="num">Facturé</th><th class="num">Payé</th><th class="num">Reste à facturer</th></tr></thead><tbody>'
       + t.parNature.map(r=>'<tr><td><b>'+esc(r.label)+'</b></td><td class="num">'+r.n+'</td><td class="num">'+(r.kg>0?fmtNum(r.kg):'—')+'</td><td class="num">'+fmtNum(r.usinage)+'</td><td class="num">'+(r.refoul?fmtNum(r.refoul)+' <span class="hint" style="margin:0">('+fmtNum(r.kgRef)+' kg)</span>':'—')+'</td><td class="num"><b>'+fmtNum(r.du)+'</b></td><td class="num">'+(r.facture?fmtNum(r.facture):'—')+'</td><td class="num">'+(r.paye?fmtNum(r.paye):'—')+'</td><td class="num">'+(r.k==='MIXTE'?'—':fmtNum(Math.max(0,r.du-r.facture)))+(r.prevision?' <span class="hint" style="margin:0">(+ prév. '+fmtNum(r.prevision)+')</span>':'')+'</td></tr>').join('')
