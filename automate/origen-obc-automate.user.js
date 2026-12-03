@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ORIGEN → OBC (automate de saisie des achats)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.4.67
+// @version      0.4.68
 // @description  Renseigne l'ERP OBC (onpointsunrise.com) à partir d'un lot copié depuis ORIGEN : compte tiers, coopérative, transporteur, producteur, connaissement brousse, données livraison, pesée, bordereau. Cherche avant de créer, remplit chaque écran et s'arrête avant « Enregistrer » pour validation.
 // @author       ECORIGINE — ORIGEN
 // @match        https://onpointsunrise.com/*
@@ -14,7 +14,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.4.67';
+  const VERSION = '0.4.68';
   const CLE = 'origen_obc_etat';
   const ORIGEN_URL = 'https://nabiouague-cpu.github.io/eco-traca/index.html';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/obc-file';   // file d'attente ORIGEN (lecture des lots, retour des résultats)
@@ -261,7 +261,17 @@
       else if (vide && requis) vides.push(nomDe(el));
       else if (vide && (el.readOnly || el.disabled)) lecture.push(nomDe(el));
     });
-    return [vides.length ? 'Requis et vides : ' + vides.join(', ') : '', invalides.length ? 'Invalides : ' + invalides.join(', ') : '', lecture.length ? 'Verrouillés vides : ' + lecture.join(', ') : ''].filter(Boolean).join(' ; ');
+    // 0.4.68 : validité native (type/pas/motif/min/max) et erreurs du validateur jQuery : ce que les contrôles ci-dessus ne voient pas
+    const natifs = []; try { f.querySelectorAll('input, select, textarea').forEach((el) => { if (el.type !== 'hidden' && el.willValidate && !el.validity.valid) natifs.push(nomDe(el) + ' = « ' + String(el.value).slice(0, 18) + ' » (' + (el.validationMessage || 'invalide').slice(0, 50) + ')'); }); } catch (er) { /* ignoré */ }
+    const jqErr = []; try { const jq = window.jQuery || window.$; const v = jq && jq(f).data('validator'); if (v && v.errorList) v.errorList.forEach((x) => jqErr.push(nomDe(x.element) + ' : ' + String(x.message).slice(0, 50))); } catch (er) { /* ignoré */ }
+    return [vides.length ? 'Requis et vides : ' + vides.join(', ') : '', invalides.length ? 'Invalides : ' + invalides.join(', ') : '', lecture.length ? 'Verrouillés vides : ' + lecture.join(', ') : '', natifs.length ? 'Refusés par le navigateur : ' + natifs.join(' ; ') : '', jqErr.length ? 'Validateur OBC : ' + jqErr.join(' ; ') : ''].filter(Boolean).join(' ; ');
+  }
+  // Relevé des cases d'un formulaire (nom = valeur, [lecture seule / verrouillé / requis]) : pour comprendre pourquoi OBC garde « Enregistrer » inactif.
+  function releveForm(k) {
+    const f = q(FORMS[k - 1]); if (!f) return 'formulaire absent';
+    const nomDe = (el) => String(el.id || el.name || '?').replace(/^(txt|lbl)/, '').replace(/Add$/, '');
+    const l = []; f.querySelectorAll('input, select, textarea').forEach((el) => { if (['submit', 'button', 'checkbox', 'radio'].includes(el.type)) return; const fl = (el.readOnly ? 'L' : '') + (el.disabled ? 'D' : '') + (el.required || el.hasAttribute('data-val-required') ? 'R' : ''); const v = el.tagName === 'SELECT' ? ((el.options[el.selectedIndex] || {}).text || '') : el.value; l.push(nomDe(el) + '=' + String(v).replace(/\s+/g, ' ').slice(0, 22) + (fl ? '[' + fl + ']' : '')); });
+    return l.join(' | ');
   }
   function erreurVisible() { return [...document.querySelectorAll('.toast-error .toast-message, .toast-error, .alert-danger, .swal2-html-container, .field-validation-error, .validation-summary-errors, .text-danger, .has-error .help-block, .invalid-feedback, .toast-warning, .toast-info')].filter((x) => x.offsetParent !== null).map((x) => x.textContent.trim()).filter(Boolean).slice(0, 2).join(' | ').slice(0, 220); }
   // Si OBC demande une confirmation après « Enregistrer » (boîte SweetAlert / Bootbox), on l'accepte.
@@ -294,7 +304,7 @@
       try { const fo = q(FORMS[e.etape - 1]); if (fo) { fo.querySelectorAll('input:not([type=hidden]):not([type=submit]):not([type=button]), select, textarea').forEach((el) => { ['keyup', 'input', 'change', 'blur', 'focusout'].forEach((ev) => el.dispatchEvent(new Event(ev, { bubbles: true }))); }); const jq = window.jQuery || window.$; if (jq && jq.fn && jq.fn.valid) { try { jq(fo).valid(); } catch (er) { /* ignoré */ } } } } catch (er) { /* ignoré */ }
       await attendre(() => !b.disabled, 4000, 300);
     }
-    if (b.disabled) { const cb = champsBloquants(e.etape); journal(e, ETAPES[e.etape - 1] + ' : « Enregistrer » inactif. ' + (cb || 'Aucun champ requis vide repéré')); await echecLot(e, 'bouton « Enregistrer » inactif (champ obligatoire non rempli). ' + (cb ? cb + '. ' : '') + erreurVisible()); return false; }
+    if (b.disabled) { const cb = champsBloquants(e.etape); journal(e, ETAPES[e.etape - 1] + ' : « Enregistrer » inactif. ' + (cb || 'Aucun champ requis vide repéré')); try { journal(e, 'Relevé du formulaire (L = lecture seule, D = verrouillé, R = requis) : ' + releveForm(e.etape)); } catch (er) { /* ignoré */ } await echecLot(e, 'bouton « Enregistrer » inactif (champ obligatoire non rempli). ' + (cb ? cb + '. ' : '') + erreurVisible()); return false; }
     e.t_save = Date.now(); e.cliques = (e.cliques || 0) + 1; ecrireEtat(e);
     journal(e, ETAPES[e.etape - 1] + ' : enregistrement automatique');
     b.click(); confirmerBoite(); return true;
@@ -1330,7 +1340,7 @@
     let tentatives = 0;
     for (; tentatives < 4; tentatives++) {
       const puEl = q('#txtbordereau_reception_pu_commoditeAdd'); if (puEl && Number(num(puEl.value)) !== pu) setInput(puEl, num(b.pu_commodite));
-      PUS.forEach((k) => { const el = q('#txtbordereau_reception_' + k + 'Add'); if (el) { el.dispatchEvent(new Event('focusout', { bubbles: true })); try { el.focus(); el.blur(); } catch (er) { /* ignoré */ } } });
+      PUS.forEach((k) => { const el = q('#txtbordereau_reception_' + k + 'Add'); if (el) { ['keydown', 'keyup', 'input', 'change', 'focusout'].forEach((ev) => el.dispatchEvent(new Event(ev, { bubbles: true }))); try { const jq = window.jQuery || window.$; if (jq) { jq(el).trigger('keyup').trigger('change').trigger('blur'); } } catch (er) { /* ignoré */ } try { el.focus(); el.blur(); } catch (er) { /* ignoré */ } } });
       await dormir(700);
       if (toutBon()) break;
     }
