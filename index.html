@@ -5773,7 +5773,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-03-726';
+const APP_VERSION = '2026-12-03-727';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -17866,7 +17866,10 @@ async function toutonConstruire(JSZipLib, buf, D){
   if (zip.file('xl/calcChain.xml')){ zip.remove('xl/calcChain.xml');
     let rl = await lire('xl/_rels/workbook.xml.rels'); rl = rl.replace(/<Relationship [^>]*calcChain[^>]*\/>/, ''); zip.file('xl/_rels/workbook.xml.rels', rl);
     let ct = await lire('[Content_Types].xml'); ct = ct.replace(/<Override [^>]*calcChain[^>]*\/>/, ''); zip.file('[Content_Types].xml', ct); }
-  return await zip.generateAsync({ type:'uint8array', compression:'DEFLATE', compressionOptions:{ level:6 } });
+  // Archive propre : fichiers seuls, sans entrées de dossiers (certaines versions d'Excel proposent une réparation sinon)
+  const propre = new JSZipLib();
+  for (const nom of Object.keys(zip.files)){ const f = zip.files[nom]; if (!f.dir) propre.file(nom, await f.async('uint8array'), { createFolders:false }); }
+  return await propre.generateAsync({ type:'uint8array', compression:'DEFLATE', compressionOptions:{ level:6 } });
 }
 
 // Couples lot × camion d'un rapport R (rdueRapportDe) : poids du camion consommé par chaque lot, d'après le même modèle que le rapport d'usinage.
@@ -17911,6 +17914,31 @@ async function toutonClasseur(R, coopIds, tousTracages){
   if (!D.planteurs.length) throw new Error('aucun camion tracé pour ces coopératives : rien à mettre au format Touton');
   const octets = await toutonConstruire(JSZip, await rep.arrayBuffer(), D);
   return { octets, resume:D.resume };
+}
+// Client de chaque camion, affiché sur sa ligne pour ne pas se tromper de dossier : (1) client SAISI sur le camion (achats.client : ACT, ACT-CARGILL, TOUTON) ;
+// (2) client des LOTS d'usinage qui ont consommé le camion (calcul du rapport d'usinage), avec le poids par client. Un camion partagé en montre plusieurs.
+// Un camion marqué TOUTON dans le champ saisi est un camion déchargé chez Touton (hors de notre traçabilité) ; le fichier de traçabilité Touton suit les LOTS.
+let _clientsCamionsCache = null;
+function clientsLotsDuCamion(conn){
+  const cle = (state.lotsUsinage||[]).length+'|'+(state.achats||[]).length+'|'+(state.lotsExportUsinage||[]).length;
+  if (!_clientsCamionsCache || _clientsCamionsCache.cle!==cle){
+    const m = new Map();
+    if ((state.lotsUsinage||[]).length){
+      try{ toutonPaires(rdueRapportDe((state.lotsUsinage||[]).filter(l=>rdueNumLot(l)!=null).sort(rdueParNum))).forEach(p=>{ const k = String(p.a.connaissement); if (!m.has(k)) m.set(k, new Map()); const c = p.o.l.client||'—'; m.get(k).set(c, (m.get(k).get(c)||0)+p.kg); }); }catch(e){ /* affichage du client saisi seul */ }
+    }
+    _clientsCamionsCache = { cle, m };
+  }
+  return _clientsCamionsCache.m.get(String(conn)) || null;
+}
+function badgeClientsCamion(a){
+  if (a.producteur_id) return '';
+  const saisi = String(a.client||'').trim(), lots = clientsLotsDuCamion(a.connaissement);
+  if (!saisi && !lots) return '';
+  const jetons = saisi.toUpperCase().split(/[^A-Z0-9]+/).filter(Boolean);
+  const lotsTxt = lots ? Array.from(lots.entries()).map(([c,kg])=>c+' '+fmtNum(kg)+' kg').join(' · ') : '';
+  const manque = lots ? Array.from(lots.keys()).filter(c=>c!=='—' && saisi && jetons.indexOf(String(c).toUpperCase())<0) : [];
+  const titre = (saisi ? 'Client saisi sur le camion : '+saisi+'. ' : 'Aucun client saisi sur ce camion. ')+(lots ? 'Lots d\'usinage : '+lotsTxt+'.' : 'Pas encore consommé par un lot d\'usinage.')+(manque.length ? ' Le client saisi ne mentionne pas : '+manque.join(', ')+'.' : '');
+  return ' <span class="badge '+(manque.length ? 'warn' : 'neutral')+'" style="font-size:10.5px;margin-left:4px" title="'+esc(titre)+'">'+esc(lots ? (saisi ? saisi+' · ' : '')+'lots : '+Array.from(lots.keys()).join(' + ') : saisi)+(manque.length ? ' ⚠' : '')+'</span>';
 }
 function toutonResumeTexte(r){
   return r.nbCn+' camion(s), '+r.nbLignes+' ligne(s) de traçage, '+r.nbProd+' producteur(s) au registre, '+r.nbUsinage+' ligne(s) d\'usinage'
@@ -36775,7 +36803,7 @@ function ligneAchatHtml(a, montrerCoop, ouvert, avecNomPlateforme){
   const reception = peseeVerrouillee(a) ? '<span class="vide" title="'+esc(msgVerrouillageAchat(a))+'">—</span>' : '<button type="button" class="'+(etat.cle==='attente'?'btn-primary':'btn-ghost')+' btn-compact" onclick="ouvrirFinalisationPaiement(\''+a.id+'\')">Réception à l\'usine</button>';
   return '<tr class="ligne-achat et-'+etatAchat(a).cle+(ouvert?' ouvert':'')+'" data-id="'+esc(a.id)+'" data-q="'+esc(q)+'"'+(cache?' style="display:none"':'')+'>'
     + '<td class="chev-cell" onclick="toggleAchatDetail(\''+a.id+'\')" title="Afficher le détail"><span class="chev">▸</span></td>'
-    + '<td class="g cliquable" onclick="toggleAchatDetail(\''+a.id+'\')"><div class="num-conn">'+esc(a.connaissement||'(sans numéro)')+(a.obc_saisi_le ? ' <span class="badge-obc" title="Saisi dans OBC le '+esc(dateFr(String(a.obc_saisi_le).slice(0,10)))+(a.obc_bordereau_numero ? ' · bordereau '+esc(a.obc_bordereau_numero) : '')+'">OBC ✓</span>' : '')+'</div>'
+    + '<td class="g cliquable" onclick="toggleAchatDetail(\''+a.id+'\')"><div class="num-conn">'+esc(a.connaissement||'(sans numéro)')+(a.obc_saisi_le ? ' <span class="badge-obc" title="Saisi dans OBC le '+esc(dateFr(String(a.obc_saisi_le).slice(0,10)))+(a.obc_bordereau_numero ? ' · bordereau '+esc(a.obc_bordereau_numero) : '')+'">OBC ✓</span>' : '')+badgeClientsCamion(a)+'</div>'
       + '<div class="sous">'+(!coop && (a.code_fourn||a.fournisseur_saigic) ? '<span class="badge warn" title="Fournisseur SAIGIC : '+esc((a.fournisseur_saigic||'')+' '+(a.code_fourn||''))+'">À identifier : '+esc(a.fournisseur_saigic||a.code_fourn)+'</span> <button type="button" class="btn-ghost btn-compact" onclick="identifierCoopSaigic(\''+escJs(a.id)+'\')">Identifier</button>' : (montrerCoop ? esc(coop?coop.nom:'—') : ''))+(montrerCoop && a.type_cacao ? ' · ' : '')+typeCacaoBadgeHtml(a)+'</div>'
       + achatClientSelectHtml(a)+'</td>'
     + '<td class="n">'+esc(dateFr(a.date)||'—')+'<div class="sous">'+(a.periode ? (a.periode==='principale' ? 'Principale' : 'Intermédiaire') : '')+'</div>'+ageAchatHtml(a, etat)+'</td>'
