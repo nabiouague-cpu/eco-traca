@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ORIGEN → OBC (automate de saisie des achats)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.4.68
+// @version      0.4.69
 // @description  Renseigne l'ERP OBC (onpointsunrise.com) à partir d'un lot copié depuis ORIGEN : compte tiers, coopérative, transporteur, producteur, connaissement brousse, données livraison, pesée, bordereau. Cherche avant de créer, remplit chaque écran et s'arrête avant « Enregistrer » pour validation.
 // @author       ECORIGINE — ORIGEN
 // @match        https://onpointsunrise.com/*
@@ -14,7 +14,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.4.68';
+  const VERSION = '0.4.69';
   const CLE = 'origen_obc_etat';
   const ORIGEN_URL = 'https://nabiouague-cpu.github.io/eco-traca/index.html';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/obc-file';   // file d'attente ORIGEN (lecture des lots, retour des résultats)
@@ -476,7 +476,7 @@
   function optionParTexte(sel, test) { if (!sel) return null; const f = test instanceof RegExp ? (t) => test.test(t) : typeof test === 'function' ? (t) => test(N(t)) : (t) => N(t).includes(N(test)); return [...sel.options].find((o) => o.value !== '' && f(o.text)) || null; }
   const exact = (v) => { const n = N(v); return (t) => t === n; };
   async function attendreOption(sel, test) { return attendre(() => optionParTexte(sel, test), ATTENTE_MAX, 300); }
-  function setInput(el, v) { if (!el) return; el.value = v == null ? '' : String(v); el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); el.dispatchEvent(new Event('focusout', { bubbles: true })); try { if (el.type !== 'hidden' && !el.readOnly && !el.disabled) { el.focus(); el.blur(); } } catch (e) { /* ignoré */ } /* OBC recalcule poids brut, net, sacs manquants… quand on quitte le champ */ }
+  function setInput(el, v) { if (!el) return; el.value = v == null ? '' : String(v); el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); el.dispatchEvent(new Event('focusout', { bubbles: true })); try { if (el.type !== 'hidden' && !el.readOnly && !el.disabled) { el.focus(); el.blur(); el.dispatchEvent(new FocusEvent('focus')); el.dispatchEvent(new FocusEvent('blur')); } } catch (e) { /* ignoré */ } /* OBC recalcule poids brut, net, sacs manquants… quand on quitte le champ */ }
   // Redessine les listes à choix d'OBC (elles remplissent leur valeur sans toujours rafraîchir l'affichage).
   function rafraichirListes(form) { const jq = $(); if (!jq || !jq.fn || !jq.fn.selectpicker || !form) return; [...form.querySelectorAll('select')].forEach((s) => { try { jq(s).selectpicker('refresh'); } catch (e) { /* liste non initialisée */ } }); }
   function setSelect(el, value) {
@@ -1340,7 +1340,7 @@
     let tentatives = 0;
     for (; tentatives < 4; tentatives++) {
       const puEl = q('#txtbordereau_reception_pu_commoditeAdd'); if (puEl && Number(num(puEl.value)) !== pu) setInput(puEl, num(b.pu_commodite));
-      PUS.forEach((k) => { const el = q('#txtbordereau_reception_' + k + 'Add'); if (el) { ['keydown', 'keyup', 'input', 'change', 'focusout'].forEach((ev) => el.dispatchEvent(new Event(ev, { bubbles: true }))); try { const jq = window.jQuery || window.$; if (jq) { jq(el).trigger('keyup').trigger('change').trigger('blur'); } } catch (er) { /* ignoré */ } try { el.focus(); el.blur(); } catch (er) { /* ignoré */ } } });
+      PUS.forEach((k) => { const el = q('#txtbordereau_reception_' + k + 'Add'); if (el) { ['keydown', 'keyup', 'input', 'change', 'focusout'].forEach((ev) => el.dispatchEvent(new Event(ev, { bubbles: true }))); try { const jq = window.jQuery || window.$; if (jq) { jq(el).trigger('keyup').trigger('change').trigger('blur'); } } catch (er) { /* ignoré */ } try { el.focus(); el.blur(); el.dispatchEvent(new FocusEvent('focus')); el.dispatchEvent(new FocusEvent('blur')); } catch (er) { /* ignoré */ } } });
       await dormir(700);
       if (toutBon()) break;
     }
