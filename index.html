@@ -5773,7 +5773,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-03-735';
+const APP_VERSION = '2026-12-03-736';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -34452,7 +34452,8 @@ async function savePrimes(){
 
 // Coop a-t-elle son document BIC dans son dossier ?
 function coopABic(coopId){
-  return (state.docCheck||[]).some(d=>d.cooperative_id===coopId && d.doc==='BIC (si disponible)' && d.disponible);
+  return (state.docCheck||[]).some(d=>d.cooperative_id===coopId && d.doc==='BIC (si disponible)' && d.disponible)
+    || (state.achats||[]).some(x=>x.cooperative_id===coopId && x.bic_restitue);   // déjà exonérée sur un camion (règle du 03/12/2026)
 }
 // REGLE DE NABI (30/11/2026) : document BIC present dans le dossier de la cooperative => la retenue BIC ne s'applique PAS ;
 // document absent => retenue appliquee. (Avant : la retenue s'appliquait toujours, le total etant reverse en fin de campagne.)
@@ -34460,14 +34461,28 @@ function coopABic(coopId){
 // (ou avant le depot du document) a deja ete retenu ; il le reste, et se rend par « Corriger le BIC ».
 const BIC_REGLE_DEPUIS = '2026-11-30T09:30:00';
 function bicDocCoop(coopId){ return (state.docCheck||[]).find(d=>d.cooperative_id===coopId && d.doc==='BIC (si disponible)' && d.disponible) || null; }
+// REGLE DE NABI (03/12/2026) : des qu'une cooperative a ete exoneree une fois (un de ses camions a eu son BIC restitue), elle l'est pour TOUS ses
+// camions de la campagne : ceux qui arrivent ensuite ne sont plus retenus. Seul un camion deja saisi dans OBC AVANT cette premiere exoneration a ete retenu.
+let _bicExoCache = null;
+function bicCoopExonereLe(a){
+  const arr = state.achats || [];
+  if (!_bicExoCache || _bicExoCache.arr !== arr || _bicExoCache.n !== arr.length) {
+    const m = new Map();
+    arr.forEach(x=>{ if (x.bic_restitue && x.cooperative_id && x.bic_restitue_le){ const k = x.cooperative_id+'|'+x.campagne_id, t = String(x.bic_restitue_le).slice(0,19); if (!m.has(k) || t < m.get(k)) m.set(k, t); } });
+    _bicExoCache = { arr, n:arr.length, map:m };
+  }
+  return _bicExoCache.map.get(a.cooperative_id+'|'+a.campagne_id) || '';
+}
 function bicStatut(a){
   const rec = bicDocCoop(a.cooperative_id), present = !!rec;
   if (a.bic_restitue) return { present, exempte:true, dejaRetenu:false, restitue:true, libelle:'BIC restitué — retenue annulée' };
-  if (!present) return { present:false, exempte:false, dejaRetenu:false, restitue:false, libelle:'BIC absent — retenue appliquée' };
-  const depuis = [BIC_REGLE_DEPUIS, String(rec.soumis_le||'').slice(0,19)].sort().pop();
+  const exo = bicCoopExonereLe(a);
+  if (!present && !exo) return { present:false, exempte:false, dejaRetenu:false, restitue:false, libelle:'BIC absent — retenue appliquée' };
+  const depuisDoc = present ? [BIC_REGLE_DEPUIS, String(rec.soumis_le||'').slice(0,19)].sort().pop() : '';
+  const depuis = (depuisDoc && exo) ? [depuisDoc, exo].sort()[0] : (depuisDoc || exo);
   const dejaRetenu = !!a.obc_saisi_le && String(a.obc_saisi_le).slice(0,19) < depuis;
   return dejaRetenu ? { present:true, exempte:false, dejaRetenu:true, restitue:false, libelle:'BIC présent — retenue déjà appliquée (saisi dans OBC avant) : à restituer' }
-                    : { present:true, exempte:true, dejaRetenu:false, restitue:false, libelle:'BIC présent — retenue non appliquée' };
+                    : { present:true, exempte:true, dejaRetenu:false, restitue:false, libelle: present ? 'BIC présent — retenue non appliquée' : 'Coopérative déjà exonérée (BIC restitué sur un autre camion) — retenue non appliquée' };
 }
 
 // Parametres de paiement (prix d'entree usine, retenue BIC) de la campagne et de la periode d'un achat.
@@ -36416,7 +36431,7 @@ async function bicAppliquer(){
     const quand = new Date().toISOString(), lignes = [], ok = [], ignores = [];
     liste.forEach(a=>{
       const montant = bicRetenue(a); const avant = { r:a.bic_restitue, m:a.bic_restitue_montant, l:a.bic_restitue_le, o:a.obc_saisi_le };
-      a.bic_restitue = true; a.bic_restitue_montant = montant; a.bic_restitue_le = quand;
+      a.bic_restitue = true; a.bic_restitue_montant = montant; a.bic_restitue_le = quand; _bicExoCache = null;
       try{
         const lot = obcLot(a), manques = obcManques(lot);
         if (manques.length){ ignores.push(a.connaissement+' ('+manques.join(', ')+')'); a.bic_restitue = avant.r; a.bic_restitue_montant = avant.m; a.bic_restitue_le = avant.l; return; }
@@ -36424,7 +36439,7 @@ async function bicAppliquer(){
         lignes.push({ achat_id:a.id, connaissement:a.connaissement, lot, statut:'attente', message:null, bordereau_numero:null, controle:null, controle_le:null, refaire_depuis:10, envoye_le:quand, maj_le:quand }); ok.push(a);
       }catch(e){ ignores.push(a.connaissement+' (lot illisible)'); a.bic_restitue = avant.r; a.bic_restitue_montant = avant.m; a.bic_restitue_le = avant.l; }
     });
-    const annuler = ()=>{ ok.forEach(a=>{ a.bic_restitue = false; a.bic_restitue_montant = null; a.bic_restitue_le = null; }); };
+    const annuler = ()=>{ ok.forEach(a=>{ a.bic_restitue = false; a.bic_restitue_montant = null; a.bic_restitue_le = null; }); _bicExoCache = null; };
     if (!lignes.length){ showToast('Rien à envoyer : '+ignores.slice(0,3).join(' ; ')); return; }
     const r1 = await supabaseClient.from('obc_file').upsert(lignes, { onConflict:'achat_id' });
     if (r1.error){ annuler(); showToast('Échec de l\'envoi à Noah : '+r1.error.message); return; }
