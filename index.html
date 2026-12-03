@@ -5773,7 +5773,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-03-730';
+const APP_VERSION = '2026-12-03-731';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -12842,6 +12842,48 @@ function clientContactDe(client){
   const m = clientMetaDe(client) || {};
   return { contact_nom: m.contact_nom||'', contact_email: m.contact_email||'', contact_telephone: m.contact_telephone||'' };
 }
+// Spécificités de livraison d'un client (clients_meta.specifs) : nature du contrat / du cacao, type, programme, et autres paramètres libres
+// (libellé + valeur). Nature, type et programme alimentent le fichier de traçabilité du client (modèle Touton) ; les autres sont gardés
+// avec la fiche du client pour ne rien oublier lors des livraisons.
+function clientSpecifsDe(client){
+  const m = clientMetaDe(client) || {}, sp = (m.specifs && typeof m.specifs==='object') ? m.specifs : {};
+  return { nature: String(sp.nature||'').trim(), type: String(sp.type||'').trim(), programme: String(sp.programme||'').trim(),
+    autres: (Array.isArray(sp.autres) ? sp.autres : []).map(x=>({ libelle:String((x&&x.libelle)||'').trim(), valeur:String((x&&x.valeur)||'').trim() })).filter(x=>x.libelle||x.valeur) };
+}
+function ccSpecifsLire(){
+  const pl = state.modal && state.modal.type==='clientSpecifs' ? state.modal.payload : null; if (!pl) return null;
+  const v = n=>{ const e = document.querySelector('#modal-fields [name="'+n+'"]'); return e ? String(e.value||'') : ''; };
+  pl.nature = v('ccs_nature'); pl.type = v('ccs_type'); pl.programme = v('ccs_programme');
+  pl.autres = (pl.autres||[]).map((x,i)=>({ libelle:v('ccs_lib_'+i), valeur:v('ccs_val_'+i) }));
+  return pl;
+}
+function ccSpecifsOuvrir(client){
+  const sp = clientSpecifsDe(client);
+  state.modal = { type:'clientSpecifs', payload: Object.assign({ client }, sp, { autres: sp.autres.length ? sp.autres : [] }) };
+  render();
+}
+function ccSpecifsAjouterLigne(){ const pl = ccSpecifsLire(); if (!pl) return; pl.autres.push({ libelle:'', valeur:'' }); render(); }
+function ccSpecifsRetirerLigne(i){ const pl = ccSpecifsLire(); if (!pl) return; pl.autres.splice(i,1); render(); }
+async function enregistrerClientSpecifs(){
+  const pl = ccSpecifsLire(); if (!pl) return;
+  const specifs = { nature: pl.nature.trim(), type: pl.type.trim(), programme: pl.programme.trim(),
+    autres: pl.autres.map(x=>({ libelle:x.libelle.trim(), valeur:x.valeur.trim() })).filter(x=>x.libelle||x.valeur) };
+  const ligne = { client: pl.client, specifs, updated_at: new Date().toISOString() };
+  const existant = clientMetaDe(pl.client);
+  const nomLigne = existant && existant.client ? existant.client : pl.client;
+  const { error } = existant
+    ? await supabaseClient.from('clients_meta').update(ligne).eq('client', nomLigne)
+    : await supabaseClient.from('clients_meta').insert(ligne);
+  if (error){ showToast('Échec : '+error.message); return; }
+  await chargerLots(); state.modal = null; render();
+  showToast('Spécificités de '+pl.client+' enregistrées.', 'success');
+}
+function ccSpecifsResume(client){
+  const sp = clientSpecifsDe(client), p = [];
+  if (sp.nature) p.push('nature '+sp.nature); if (sp.type) p.push('type '+sp.type); if (sp.programme) p.push('programme '+sp.programme);
+  sp.autres.forEach(x=>p.push((x.libelle ? x.libelle+' : ' : '')+x.valeur));
+  return p.length ? p.join(' · ') : 'aucune renseignée';
+}
 function ccContactOuvrir(client){
   const c = clientContactDe(client);
   state.modal = { type:'clientContact', payload: Object.assign({client}, c) };
@@ -13021,7 +13063,8 @@ function renderContratsClients(){
       + '<div class="cc-client-tete" onclick="ccBasculerClient(\''+escJs(client)+'\')">'
       + ccAvatarHtml(client, 44)
       + '<div class="cc-client-info"><b>'+esc(client)+'</b><span class="hint" style="margin:0">'+resume+'</span>'
-      + '<span class="hint" style="margin:0">Contact : '+esc(contactResume)+' <a href="javascript:void(0)" onclick="event.stopPropagation();ccContactOuvrir(\''+escJs(client)+'\')">Modifier</a></span></div>'
+      + '<span class="hint" style="margin:0">Contact : '+esc(contactResume)+' <a href="javascript:void(0)" onclick="event.stopPropagation();ccContactOuvrir(\''+escJs(client)+'\')">Modifier</a></span>'
+      + '<span class="hint" style="margin:0">Spécificités de livraison : '+esc(ccSpecifsResume(client))+' <a href="javascript:void(0)" onclick="event.stopPropagation();ccSpecifsOuvrir(\''+escJs(client)+'\')">Modifier</a></span></div>'
       + '<span class="cc-chevron'+(ouvert?' ouvert':'')+'">▸</span>'
       + '</div>';
     if (ouvert){
@@ -16535,6 +16578,20 @@ function lotsModalsHtml(){
       + '<label class="field" style="margin-top:10px">Notes<textarea name="cv_notes" rows="2">'+esc(pl.notes||'')+'</textarea></label>'
       + '</div><div class="actions"><button class="btn" onclick="closeModal()">Annuler</button><button class="btn btn-primary" onclick="cvEnregistrer()">Enregistrer</button></div></div></div>';
   }
+  if (m.type==='clientSpecifs'){
+    const pl = m.payload;
+    return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal"><h3>Spécificités de livraison — '+esc(pl.client)+'</h3><div id="modal-fields">'
+      + '<div class="hint" style="margin:0 0 10px">Ce qui est propre aux livraisons de ce client. La nature, le type et le programme sont repris dans son fichier de traçabilité (modèle Touton : colonnes Nature, Type, Programme). Les autres paramètres restent notés sur la fiche du client.</div>'
+      + '<label class="field">Nature du contrat / du cacao<input type="text" name="ccs_nature" value="'+esc(pl.nature||'')+'" placeholder="ex : Rainforest Alliance"></label>'
+      + '<label class="field">Type<input type="text" name="ccs_type" value="'+esc(pl.type||'')+'"></label>'
+      + '<label class="field">Programme<input type="text" name="ccs_programme" value="'+esc(pl.programme||'')+'"></label>'
+      + '<div style="margin:12px 0 4px;font-weight:600;font-size:13px">Autres paramètres</div>'
+      + (pl.autres||[]).map((x,i)=>'<div style="display:flex;gap:8px;align-items:flex-end;margin-bottom:6px"><label class="field" style="flex:1;margin:0">Libellé<input type="text" name="ccs_lib_'+i+'" value="'+esc(x.libelle||'')+'"></label>'
+        +'<label class="field" style="flex:2;margin:0">Valeur<input type="text" name="ccs_val_'+i+'" value="'+esc(x.valeur||'')+'"></label>'
+        +'<button class="btn btn-compact" type="button" title="Retirer" onclick="ccSpecifsRetirerLigne('+i+')">✕</button></div>').join('')
+      + '<button class="btn btn-compact" type="button" style="margin-top:6px" onclick="ccSpecifsAjouterLigne()">+ Ajouter un paramètre</button>'
+      + '</div><div class="actions"><button class="btn" onclick="closeModal()">Annuler</button><button class="btn btn-primary" onclick="enregistrerClientSpecifs()">Enregistrer</button></div></div></div>';
+  }
   if (m.type==='clientContact'){
     const pl = m.payload;
     return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal"><h3>Contact — '+esc(pl.client)+'</h3><div id="modal-fields">'
@@ -17815,7 +17872,7 @@ async function rdueTelechargerSites(sites){
 // estimation du volume de la base ORIGEN), Traçabilité_Planteurs (traçage réel : connaissement × producteur, poids = volume tracé du
 // connaissement) et Traçabilité_Usinage (une ligne par couple lot × camion : kg du camion consommés par CE lot, queue de lot comprise,
 // sacs au prorata, BL et OT du lot d'export). Les formules, validations, tableaux et logos restent ceux de Touton (édition du XML du modèle).
-// Risque de déforestation : 0 (la base ORIGEN ne garde que les parcelles validées). Nature / Type / Programme : laissés vides (facultatifs, aucune source dans ORIGEN).
+// Risque de déforestation : 0 (la base ORIGEN ne garde que les parcelles validées). Nature / Type / Programme : repris des spécificités de livraison du client TOUTON (fiche du client, onglet Contrats clients) ; vides si non renseignés.
 // Remplit le modèle Touton (Template_Touton_Traça_CIV.xlsx) en éditant son XML : formules, validations, tableaux et logos restent ceux de Touton.
 async function toutonConstruire(JSZipLib, buf, D){
   const zip = await JSZipLib.loadAsync(buf);
@@ -17906,13 +17963,14 @@ function toutonDonnees(R, coopIds, tousTracages){
     const g = reg.get(code) || { code, nom:'', surface:0, volume:0, risque:0 };
     g.nom = g.nom || String(p.nom||'').trim(); g.surface += Number(p.surface_ha)||0; g.volume += Number(p.volume_estime_kg)||0; reg.set(code, g); });
   const registre = Array.from(reg.values()).map(g=>({ code:g.code, nom:g.nom, surface:Math.round(g.surface*100)/100, volume:Math.round(g.volume), risque:0 })).sort((a,b)=>a.code.localeCompare(b.code));
+  const sp = clientSpecifsDe('TOUTON');   // spécificités saisies sur la fiche du client TOUTON (nature du contrat / du cacao, type, programme)
   const planteurs = [], inconnus = new Set(), tracesCn = new Set();
   (state.achats||[]).filter(a=>coopIds.has(a.cooperative_id) && a.producteur_id && cns.has(String(a.connaissement))).sort((x,y)=>String(x.date).localeCompare(String(y.date)) || String(x.connaissement).localeCompare(String(y.connaissement))).forEach(a=>{
     const code = parCle.get(a.producteur_id); if (!code){ inconnus.add(a.producteur_id); return; }
     tracesCn.add(String(a.connaissement)); const k = String(a.connaissement)+'|'+code, kg = Math.round(Number(a.quantite_kg)||0), ex = planteurs.find(x=>x._k===k);
-    if (ex) ex.kg += kg; else planteurs.push({ _k:k, connaissement:String(a.connaissement), nature:'', code, kg }); });
+    if (ex) ex.kg += kg; else planteurs.push({ _k:k, connaissement:String(a.connaissement), nature:sp.nature, code, kg }); });
   const usinage = paires.sort((x,y)=>(rdueNumLot(x.o.l)||0)-(rdueNumLot(y.o.l)||0) || String(x.a.connaissement).localeCompare(String(y.a.connaissement))).map(p=>({
-    lot:String(p.o.l.numero), coop:rdueCoopNom(p.a), connaissement:String(p.a.connaissement), sacs:p.sacs, kg:p.kg, bl:(p.o.ex&&p.o.ex.bl_numero)||'', ot:(p.o.ex&&p.o.ex.numero)||'' }));
+    lot:String(p.o.l.numero), coop:rdueCoopNom(p.a), nature:sp.nature, type:sp.type, programme:sp.programme, connaissement:String(p.a.connaissement), sacs:p.sacs, kg:p.kg, bl:(p.o.ex&&p.o.ex.bl_numero)||'', ot:(p.o.ex&&p.o.ex.numero)||'' }));
   return { registre, planteurs, usinage, resume:{ nbProd:registre.length, nbLignes:planteurs.length, nbUsinage:usinage.length, nbCn:cns.size, sansTracage:Array.from(cns).filter(c=>!tracesCn.has(c)), inconnus:Array.from(inconnus) } };
 }
 async function toutonClasseur(R, coopIds, tousTracages){
