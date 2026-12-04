@@ -5841,7 +5841,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-04-759';
+const APP_VERSION = '2026-12-04-760';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -17201,16 +17201,30 @@ function ocArriveeCamion(a){
   const j = d.jour.split('/');
   return { tri:j[2]+j[1]+j[0]+(d.heure||'00:00'), aff:d.jour.slice(0,5)+(d.heure ? ' '+d.heure : ''), usine, refoule:false };
 }
-function ocTvCandidats(coopId){
+// Index construit en UNE seule passe sur les achats (au lieu de 3 passes par coopérative : avec une centaine de coopératives et ~30 000 lignes, la page de traçage mettait plus d'une seconde à réagir à chaque clic).
+function ocTvIndex(){
+  const achats = state.achats||[], idxPesee = {}, tracesParCoop = new Map(), camionsParCoop = new Map();
+  achats.forEach(a=>{
+    if (!a.connaissement) return;
+    if (a.producteur_id){ let t = tracesParCoop.get(a.cooperative_id); if (!t) tracesParCoop.set(a.cooperative_id, t = new Set()); t.add(String(a.connaissement)); }
+    else { if (!idxPesee[a.connaissement]) idxPesee[a.connaissement] = a; let l = camionsParCoop.get(a.cooperative_id); if (!l) camionsParCoop.set(a.cooperative_id, l = []); l.push(a); }
+  });
+  const versB = new Map();
+  (state.transferts||[]).forEach(f=>{ if (!f.origine_coop_id || !f.origine_code) return; let t = versB.get(f.origine_coop_id); if (!t) versB.set(f.origine_coop_id, t = new Set()); t.add(String(f.origine_code)); });
+  const vusParCoop = new Map();
+  (state.saigicATracer||[]).forEach(v=>{ if (saigicVuRejete(v)) return; const k = saigicCoopDeCode(v); if (!k) return; let l = vusParCoop.get(k.id); if (!l) vusParCoop.set(k.id, l = []); l.push(v); });
+  return { idxPesee, tracesParCoop, camionsParCoop, versB, vusParCoop };
+}
+function ocTvCandidats(coopId, ix){
   if (!coopId) return [];
-  const res = [], codes = new Set();
-  const idxPesee = {}; (state.achats||[]).forEach(a=>{ if (!a.producteur_id && a.connaissement && !idxPesee[a.connaissement]) idxPesee[a.connaissement] = a; });
-  (state.saigicATracer||[]).forEach(v=>{ if (saigicVuRejete(v)) return; const k = saigicCoopDeCode(v); if (k && k.id===coopId){
-    codes.add(String(v.code_connaissement||'')); res.push({ cle:'vu:'+v.id, code:v.code_connaissement, kg:Math.round(Number(v.poids_net)||0), sacs:Math.round(Number(v.nb_sacs)||0), iso:saigicDateIso(v.date_connaissement), vu:v, achat:null, arr:ocArriveeCamion(idxPesee[v.code_connaissement]) }); } });
-  const traces = new Set((state.achats||[]).filter(a=>a.producteur_id && a.cooperative_id===coopId && a.connaissement).map(a=>String(a.connaissement)));
-  const tracesVersB = new Set((state.transferts||[]).filter(f=>f.origine_coop_id===coopId && f.origine_code).map(f=>String(f.origine_code)));   // camions de cette coopérative déjà tracés vers une autre coopérative
-  (state.achats||[]).forEach(a=>{
-    if (a.cooperative_id!==coopId || a.producteur_id || !a.connaissement || a.refoulee) return;
+  ix = ix || ocTvIndex();
+  const res = [], codes = new Set(), idxPesee = ix.idxPesee;
+  (ix.vusParCoop.get(coopId)||[]).forEach(v=>{
+    codes.add(String(v.code_connaissement||'')); res.push({ cle:'vu:'+v.id, code:v.code_connaissement, kg:Math.round(Number(v.poids_net)||0), sacs:Math.round(Number(v.nb_sacs)||0), iso:saigicDateIso(v.date_connaissement), vu:v, achat:null, arr:ocArriveeCamion(idxPesee[v.code_connaissement]) }); });
+  const traces = ix.tracesParCoop.get(coopId) || new Set();
+  const tracesVersB = ix.versB.get(coopId) || new Set();   // camions de cette coopérative déjà tracés vers une autre coopérative
+  (ix.camionsParCoop.get(coopId)||[]).forEach(a=>{
+    if (a.refoulee) return;
     const code = String(a.connaissement); if (codes.has(code) || traces.has(code) || tracesVersB.has(code)) return;
     codes.add(code);
     res.push({ cle:'achat:'+a.id, code, kg:Math.round(Number(a.quantite_kg)||0), sacs:Math.round(Number(a.nombre_sacs)||0), iso:String(a.date||'').slice(0,10), vu:null, achat:a, arr:ocArriveeCamion(a) });
@@ -17227,16 +17241,21 @@ function ocCompareArrivee(x, y){
 // ====================== CAMIONS À TRACER PAR ORDRE D'ARRIVÉE À L'USINE ======================
 // Tous les camions pas encore tracés, toutes coopératives mélangées, dans l'ordre où ils sont arrivés à l'usine (2e pesée du SAIGIC,
 // sinon la 1re). Sert à tracer vers une autre coopérative dans l'ordre, pour que les connaissements créés suivent cet ordre.
+// Liste gardée en mémoire tant que les données n'ont pas changé (achats, camions SAIGIC, transferts) : cocher une case ne recalcule plus rien.
+let _ocOrdreCache = null;
+function ocOrdreSignature(){ return [(state.achats||[]).length, (state.saigicATracer||[]).length, (state.transferts||[]).length, (state.cooperatives||[]).length, state.transferts===undefined].join('|'); }
 function ocOrdreLignes(){
   if (state.transferts===undefined) ocTransfertsCharger();
-  const idx = {}, traces = new Set();
+  const sig = ocOrdreSignature();
+  if (_ocOrdreCache && _ocOrdreCache.sig===sig && _ocOrdreCache.achats===state.achats && _ocOrdreCache.vus===state.saigicATracer && _ocOrdreCache.tr===state.transferts) return _ocOrdreCache.L;
+  const ix = ocTvIndex(), idx = {}, traces = new Set();
   (state.achats||[]).forEach(a=>{
     if (!a.connaissement) return;
     if (a.producteur_id) traces.add(a.cooperative_id+'|'+String(a.connaissement).trim());
     else if (!idx[a.cooperative_id+'|'+a.connaissement]) idx[a.cooperative_id+'|'+a.connaissement] = a;
   });
   const L = [];
-  (state.cooperatives||[]).forEach(c=>{ ocTvCandidats(c.id).forEach(it=>{
+  (state.cooperatives||[]).forEach(c=>{ ocTvCandidats(c.id, ix).forEach(it=>{
     const a = it.achat || idx[c.id+'|'+it.code];
     if (!a || a.refoulee) return;                                   // pas déchargé chez nous (ou refoulé)
     if (!ocATracerSite(a)) return;                                  // usine dont le traçage est à la charge du partenaire
@@ -17244,10 +17263,11 @@ function ocOrdreLignes(){
     L.push({ coop:c, it });
   }); });
   L.sort((x,y)=>ocCompareArrivee(x.it, y.it));
+  _ocOrdreCache = { sig, achats:state.achats, vus:state.saigicATracer, tr:state.transferts, L };
   return L;
 }
 function ocOrdreCle(l){ return l.coop.id+'||'+l.it.cle; }
-function ocOrdreHtml(){
+function ocOrdreCorps(){
   if (!state.ordreOuvert) return '';
   const sel = state.ordreSel || (state.ordreSel = {}), usineF = state.ordreUsine || '';
   const toutes = ocOrdreLignes();
@@ -17284,14 +17304,20 @@ function ocOrdreHtml(){
         : '<div class="hint">Aucun camion en attente de traçage.</div>')
     + '</div>';
 }
-function ocOrdreBascule(){ state.ordreOuvert = !state.ordreOuvert; render(); }
+function ocOrdreHtml(){ return state.ordreOuvert ? '<div id="ocOrdreZone">'+ocOrdreCorps()+'</div>' : ''; }
+// Cocher / décocher ne redessine que ce panneau (pas toute la page) : instantané, et la page ne « danse » pas.
+function ocOrdreRafraichir(){
+  const z = document.getElementById('ocOrdreZone'); if (!z){ render(); return; }
+  const y = window.scrollY; z.innerHTML = ocOrdreCorps(); window.scrollTo(window.scrollX, y);
+}
+function ocOrdreBascule(){ state.ordreOuvert = !state.ordreOuvert; _ocOrdreCache = null; render(); }
 function ocOrdreFermer(){ state.ordreOuvert = false; render(); }
-function ocOrdreUsine(v){ state.ordreUsine = v || ''; render(); }
-function ocOrdreCocher(k, on){ state.ordreSel = state.ordreSel || {}; if (on) state.ordreSel[k] = true; else delete state.ordreSel[k]; render(); }
+function ocOrdreUsine(v){ state.ordreUsine = v || ''; ocOrdreRafraichir(); }
+function ocOrdreCocher(k, on){ state.ordreSel = state.ordreSel || {}; if (on) state.ordreSel[k] = true; else delete state.ordreSel[k]; ocOrdreRafraichir(); }
 function ocOrdreToutCocher(on){
   state.ordreSel = state.ordreSel || {}; const usineF = state.ordreUsine || '';
   ocOrdreLignes().forEach(l=>{ if (usineF && (l.it.arr && l.it.arr.usine)!==usineF) return; if (on) state.ordreSel[ocOrdreCle(l)] = true; else delete state.ordreSel[ocOrdreCle(l)]; });
-  render();
+  ocOrdreRafraichir();
 }
 function ocOrdreProchain(){
   const sel = state.ordreSel || {}, usineF = state.ordreUsine || '';
@@ -20516,9 +20542,15 @@ async function jrChargerAct(mois){
   state.jrActEnCours[mois] = false; render();
 }
 function jrDemain(){ const d = new Date(aujourdhuiIso()+'T12:00:00Z'); d.setUTCDate(d.getUTCDate()+1); return d.toISOString().slice(0,10); }
-function jrOuvrir(type, idx){ if (type==='tache') state.jrNouv = { titre:'', date:jrDemain(), type:'tache', note:'' }; state.jrModal = { type, idx: idx==null ? null : Number(idx) }; render(); }
-function jrFermer(){ state.jrModal = null; render(); }
-if (!window.__jrEsc){ window.__jrEsc = true; document.addEventListener('keydown', e=>{ if (e.key==='Escape' && window.state && state.jrModal){ state.jrModal = null; render(); } }); }
+function jrOuvrir(type, idx){ if (type==='tache') state.jrNouv = { titre:'', date:jrDemain(), type:'tache', note:'' }; state.jrModal = { type, idx: idx==null ? null : Number(idx) }; jrRafraichirFenetre(); }
+// Ouvrir / fermer une fenêtre du journal ne redessine que la fenêtre : le reste de la page (calendrier, tuiles, pastilles qui clignotent) n'est plus reconstruit, donc plus de « danse ».
+function jrRafraichirFenetre(){
+  const z = document.getElementById('jrFenetreZone'); if (!z || state.tab!=='courriels'){ render(); return; }
+  const jour = state.jrJour || aujourdhuiIso(), rap = (state.jrRapports||{})[jour], don = state.jrDon ? state.jrDon[jour] : undefined;
+  z.innerHTML = jrFenetreHtml(jour, rap, don);
+}
+function jrFermer(){ state.jrModal = null; jrRafraichirFenetre(); }
+if (!window.__jrEsc){ window.__jrEsc = true; document.addEventListener('keydown', e=>{ if (e.key==='Escape' && window.state && state.jrModal){ state.jrModal = null; jrRafraichirFenetre(); } }); }
 function jrSection(num, couleur, titre, sous, corps, cls, entete){
   return '<section class="js '+cls+'"><div class="js-h"><i style="background:'+couleur+'">'+num+'</i><div><b>'+esc(titre)+'</b><small>'+esc(sous)+'</small></div>'+(entete||'')+'</div>'+corps+'</section>';
 }
@@ -20608,8 +20640,8 @@ function jrAssistantListe(l, max, rt, ri){
     return '<div class="ja clic g-'+jrGravite(x)+'" role="button" tabindex="0" title="Clique pour voir le détail et régler" onclick="jrOuvrirAlerte(\''+esc(m.id)+'\''+ret+')"><span class="ja-b '+x.niv+'">'+JR_NIV_ALERTE[x.niv].lib+'</span><div class="t"><b title="'+esc(m.objet||'')+'">'+esc(m.objet||'')+'</b><small>'+esc(x.why)+(m.implication?' · '+esc(m.implication):'')+'</small></div>'+lien+'<button class="jr-ok" title="Marquer traité" onclick="event.stopPropagation();mailMaj(\''+esc(m.id)+'\',{statut:\'traite\'})">✓</button></div>'; }).join('')+'</div>';
 }
 // ---- Détail d'une alerte : ce que ça dit, ce que ça veut dire, et les boutons pour la régler ----
-function jrOuvrirAlerte(id, rt, ri){ state.jrModal = { type:'detail', id, rt: rt||null, ri: ri==null ? null : Number(ri) }; render(); }
-function jrRetour(){ const md = state.jrModal || {}; state.jrModal = md.rt ? { type:md.rt, idx:md.ri } : null; render(); }
+function jrOuvrirAlerte(id, rt, ri){ state.jrModal = { type:'detail', id, rt: rt||null, ri: ri==null ? null : Number(ri) }; jrRafraichirFenetre(); }
+function jrRetour(){ const md = state.jrModal || {}; state.jrModal = md.rt ? { type:md.rt, idx:md.ri } : null; jrRafraichirFenetre(); }
 async function jrRegler(id){
   const md = state.jrModal || {}; state.jrModal = md.rt ? { type:md.rt, idx:md.ri } : null;
   await mailMaj(id, { statut:'traite' });
@@ -20879,7 +20911,7 @@ function renderCourrielsTab(){
     + jrSection('4','#1F6E5C','La journée choisie','Résumé, puis un niveau par case : clique pour le détail',jourCorps,'c8') + '<div class="c4 jb-col">' + jrAgendaCarte() + jrDonneesCarte(don, rapports[jour]) + '</div>'
     + jrIndicateursSection(state.jrMois || jour.slice(0,7)) + jrFluxSections(rapports, state.jrMois || jour.slice(0,7))
     + jrBasHtml(jour, aujourdhui, rapports) + '</div></div>'
-    + jrFenetreHtml(jour, rapports[jour], don);
+    + '<div id="jrFenetreZone">'+jrFenetreHtml(jour, rapports[jour], don)+'</div>';
 }
 function renderDemandesTab(){
   if (!state.demandesCoop){ refreshDemandesTab(); return ecranChargement('Chargement des demandes…'); }
@@ -20974,7 +21006,26 @@ async function checkStorage(){
   }
 }
 
+// Empreinte des données chargées : sert au rafraîchissement de fond (toutes les 2 min). Si rien n'a changé, on ne redessine pas la page
+// (redessiner reconstruisait tout l'écran, relançait les animations et faisait « danser » la page pour rien).
+function sigDonneesChargees(){
+  const h = (str)=>{ let x = 5381; for (let i=0;i<str.length;i++) x = ((x<<5)+x+str.charCodeAt(i))|0; return x; };
+  const parts = [];
+  const GROS = { achats:1, producteurs:1 };
+  Object.keys(state).forEach(k=>{
+    const v = state[k]; if (!Array.isArray(v) || GROS[k]) return;
+    try{ const j = JSON.stringify(v); parts.push(k+':'+v.length+':'+h(j)); }catch(e){ parts.push(k+':'+v.length); }
+  });
+  try{ parts.push('settings:'+h(JSON.stringify(state.settings||null))); }catch(e){}
+  let x = 5381; const ajout = str=>{ for (let i=0;i<str.length;i++) x = ((x<<5)+x+str.charCodeAt(i))|0; };
+  (state.achats||[]).forEach(a=>{ ajout(a.id+'|'+a.quantite_kg+'|'+a.poids_net_produit+'|'+a.poids_brut_accepte+'|'+a.nombre_sacs+'|'+a.nombre_sacs_accepte+'|'+a.connaissement+'|'+a.client+'|'+a.programme+'|'+a.refoulee+'|'+a.recu+'|'+a.type_cacao+'|'+a.declaration_ra_le+'|'+a.declaration_ft_le+'|'+a.obc_saisi_le+'|'+a.obc_bordereau_numero+'|'+a.bordereau_groupe_id+'|'+a.bic_restitue+'|'+a.code_pesee+'|'+a.pesee_grade+'|'+a.pesee_acceptation+'|'+a.date+'|'+a.producteur_id+'|'+a.poids_refoule_kg+';'); });
+  parts.push('achats:'+(state.achats||[]).length+':'+x);
+  x = 5381; (state.producteurs||[]).forEach(p=>{ ajout(p.id+'|'+p.surface_ha+'|'+p.volume_estime_kg+'|'+p.rendement_kg_ha+'|'+p.conformite_niveau+'|'+p.farm_id+'|'+p.lat+'|'+p.lon+'|'+p.cooperative_id+'|'+p.nom+';'); });
+  parts.push('producteurs:'+(state.producteurs||[]).length+':'+x);
+  return parts.join('#');
+}
 async function loadAll(silencieux){
+  const _sigAvant = silencieux ? sigDonneesChargees() : null;
   if (!silencieux){ state.loading = true; render(); }
   const _storagePromise = checkStorage();
   try{
@@ -21068,7 +21119,7 @@ async function loadAll(silencieux){
   // lui aussi jouer l'entree animee, sinon rien ne bouge au moment ou la personne regarde
   // le plus l'ecran -- juste apres s'etre connectee.
   if (!silencieux) state.animEntree = true;
-  render();
+  if (!(silencieux && !state.error && _sigAvant===sigDonneesChargees())) render();   // fond : rien n'a changé → pas de redessin
   if (!state.error && state.session) setTimeout(()=>{ rattraperFichesRecues().catch(()=>{}); }, 0);
   if (!state.error && state.session) setTimeout(()=>{ try { certAuto(); } catch(e){} }, 2500);
   // avances revolving : toute pesée arrivée depuis la dernière ouverture est imputée sur l'avance de la coopérative
