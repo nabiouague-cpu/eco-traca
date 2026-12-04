@@ -5841,7 +5841,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-04-749';
+const APP_VERSION = '2026-12-04-750';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -17208,9 +17208,10 @@ function ocTvCandidats(coopId){
   (state.saigicATracer||[]).forEach(v=>{ if (saigicVuRejete(v)) return; const k = saigicCoopDeCode(v); if (k && k.id===coopId){
     codes.add(String(v.code_connaissement||'')); res.push({ cle:'vu:'+v.id, code:v.code_connaissement, kg:Math.round(Number(v.poids_net)||0), sacs:Math.round(Number(v.nb_sacs)||0), iso:saigicDateIso(v.date_connaissement), vu:v, achat:null, arr:ocArriveeCamion(idxPesee[v.code_connaissement]) }); } });
   const traces = new Set((state.achats||[]).filter(a=>a.producteur_id && a.cooperative_id===coopId && a.connaissement).map(a=>String(a.connaissement)));
+  const tracesVersB = new Set((state.transferts||[]).filter(f=>f.origine_coop_id===coopId && f.origine_code).map(f=>String(f.origine_code)));   // camions de cette coopérative déjà tracés vers une autre coopérative
   (state.achats||[]).forEach(a=>{
     if (a.cooperative_id!==coopId || a.producteur_id || !a.connaissement || a.refoulee) return;
-    const code = String(a.connaissement); if (codes.has(code) || traces.has(code)) return;
+    const code = String(a.connaissement); if (codes.has(code) || traces.has(code) || tracesVersB.has(code)) return;
     codes.add(code);
     res.push({ cle:'achat:'+a.id, code, kg:Math.round(Number(a.quantite_kg)||0), sacs:Math.round(Number(a.nombre_sacs)||0), iso:String(a.date||'').slice(0,10), vu:null, achat:a, arr:ocArriveeCamion(a) });
   });
@@ -17227,8 +17228,21 @@ function ocCompareArrivee(x, y){
 // Tous les camions pas encore tracés, toutes coopératives mélangées, dans l'ordre où ils sont arrivés à l'usine (2e pesée du SAIGIC,
 // sinon la 1re). Sert à tracer vers une autre coopérative dans l'ordre, pour que les connaissements créés suivent cet ordre.
 function ocOrdreLignes(){
+  if (state.transferts===undefined) ocTransfertsCharger();
+  const idx = {}, traces = new Set();
+  (state.achats||[]).forEach(a=>{
+    if (!a.connaissement) return;
+    if (a.producteur_id) traces.add(a.cooperative_id+'|'+String(a.connaissement).trim());
+    else if (!idx[a.cooperative_id+'|'+a.connaissement]) idx[a.cooperative_id+'|'+a.connaissement] = a;
+  });
   const L = [];
-  (state.cooperatives||[]).forEach(c=>{ ocTvCandidats(c.id).forEach(it=>{ if (it.arr && it.arr.refoule) return; L.push({ coop:c, it }); }); });
+  (state.cooperatives||[]).forEach(c=>{ ocTvCandidats(c.id).forEach(it=>{
+    const a = it.achat || idx[c.id+'|'+it.code];
+    if (!a || a.refoulee) return;                                   // pas déchargé chez nous (ou refoulé)
+    if (!ocATracerSite(a)) return;                                  // usine dont le traçage est à la charge du partenaire
+    if (traces.has(c.id+'|'+String(it.code).trim())) return;        // déjà tracé pour de bon
+    L.push({ coop:c, it });
+  }); });
   L.sort((x,y)=>ocCompareArrivee(x.it, y.it));
   return L;
 }
@@ -17252,7 +17266,7 @@ function ocOrdreHtml(){
       + '<td>'+(est ? '<span class="badge warn">prochain</span> ' : '')+'<button class="btn btn-compact" onclick="ocOrdreTracer(\''+escJs(l.coop.id)+'\',\''+escJs(it.cle)+'\')">Tracer</button></td></tr>';
   }).join('');
   return '<div class="panel"><div class="panel-head"><div><h2>🚚 Camions à tracer, dans l\'ordre d\'arrivée</h2>'
-    + '<p style="margin:2px 0 0;color:var(--ink-soft);font-size:13px;max-width:820px">Toutes les coopératives mélangées, camion par camion, du premier arrivé à l\'usine au dernier (2e pesée du SAIGIC, sinon la 1re). Coche ceux que tu vas tracer : « Tracer le prochain » ouvre le premier arrivé de ta sélection, déjà rempli. Les camions pas encore pesés sont à la fin.</p></div>'
+    + '<p style="margin:2px 0 0;color:var(--ink-soft);font-size:13px;max-width:820px">Seulement les camions déchargés dans nos usines, dont le traçage est à notre charge, et pas encore tracés. Toutes les coopératives mélangées, du premier arrivé à l\'usine au dernier (2e pesée du SAIGIC, sinon la 1re). Coche ceux que tu vas tracer : « Tracer le prochain » ouvre le premier arrivé de ta sélection, déjà rempli. Les camions pas encore pesés sont à la fin. Ceux déjà tracés, simulés ailleurs ou déchargés chez un partenaire qui trace lui-même n\'apparaissent pas.</p></div>'
     + '<div class="trc-actions"><button class="btn" onclick="ocOrdreFermer()">Fermer</button></div></div>'
     + '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:0 0 10px">'
     + '<label class="hint" style="display:flex;gap:6px;align-items:center">Usine <select onchange="ocOrdreUsine(this.value)"><option value="">Toutes</option>'+usines.map(u=>'<option value="'+esc(u)+'"'+(u===usineF?' selected':'')+'>'+esc(u)+'</option>').join('')+'</select></label>'
