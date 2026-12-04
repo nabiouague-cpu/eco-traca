@@ -5841,7 +5841,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-04-754';
+const APP_VERSION = '2026-12-04-755';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -17491,17 +17491,47 @@ async function ocTracageAutoLancer(){
       connDepartement:mem.departement||'', connSousPrefecture:mem.sous_prefecture||'', connAdresseExpediteur:mem.adresse_expediteur||'', connMagasinExpediteur:mem.magasin_expediteur||'',
       connLieuDepart:mem.lieu_depart||'', connDistance:mem.distance!=null?mem.distance:'', connCoutTkm:mem.cout_tkm!=null?mem.cout_tkm:'' };
     state.modal = null; render();
+    ov.sansOuverture = true;
     const r = await genererConnaissement(tr.coopId, tr.volumeKg, tr.nbSacs, true, ov);
     if (!r) return;
     const tr2 = ocTracageCourant() || tr; tr2.natureCamion = natureCamion;
     // La fiche rangée avait été construite avec le n° de A : on la refait avec celui de B (même chemin, même dossier).
     if (tr2.fichePath){ try{ await ocFicheRegenerer(tr.coopId, numero, tr2.fichePath); state.fichesTracabilite = null; }catch(e){ console.warn('Fiche non refaite avec le n° de B :', e && e.message); } }
-    const rt = await ocTracageTicketAuto(tr2, A);
+    const rt = await ocTracageTicketAuto(tr2, A, { sansTelechargement:true });
+    let dl = null; try{ dl = await ocTelechargerConnaissementEtTicket(numero, r.html, rt.ok ? rt.fichier : null); }catch(e){ showToast('Connaissement enregistré, mais le téléchargement groupé a échoué : '+(e && e.message ? e.message : e), 'error'); }
     render();
-    showToast('Connaissement '+numero+' généré'+(rt.ok ? ' et ticket de pesée établi.' : '. Ticket : '+rt.raison+'.'), rt.ok ? 'success' : '');
+    showToast('Connaissement '+numero+' généré'+(rt.ok ? ' et ticket de pesée établi' : '. Ticket : '+rt.raison)+(dl ? ' — un seul fichier téléchargé : '+dl.nomZip+(dl.pdfOk ? '.' : ' (connaissement en HTML : le PDF n\'a pas pu être fait).') : '.'), rt.ok && dl ? 'success' : '');
     ocFormatFicheProposer([{ coopId:tr.coopId, code:numero }], null);   // normal / Cargill, avec le n° de B
   }catch(e){ showToast('Génération automatique impossible : '+(e && e.message ? e.message : e), 'error'); }
   finally{ _ocAutoEnCours = false; }
+}
+// Connaissement (page SVG A4 du modèle du CCC) -> PDF A4, sans passer par l'impression du navigateur.
+async function ocConnaissementPdfBlob(html){
+  await chargerBibliothequesPdf();
+  const cadre = document.createElement('iframe');
+  cadre.setAttribute('aria-hidden','true'); cadre.style.cssText = 'position:fixed;left:-10000px;top:0;width:820px;height:1200px;border:0;visibility:hidden;';
+  document.body.appendChild(cadre);
+  try{
+    const d = cadre.contentDocument; d.open(); d.write(html); d.close();
+    d.querySelectorAll('.cn-actions').forEach(x=>x.remove());
+    d.body.style.background = '#fff'; const pg = d.querySelector('.cn-page'); if (pg) pg.style.margin = '0';
+    await new Promise(r=>setTimeout(r,600));   // laisse le script du document ajuster la largeur des textes
+    const canvas = await window.html2canvas(pg, { scale:3, backgroundColor:'#ffffff', useCORS:true, logging:false });
+    const { jsPDF } = window.jspdf, pdf = new jsPDF({ unit:'mm', format:'a4', orientation:'portrait', compress:true });
+    pdf.addImage(canvas.toDataURL('image/jpeg', 0.95), 'JPEG', 0, 0, 210, 297, undefined, 'FAST');
+    return pdf.output('blob');
+  } finally { document.body.removeChild(cadre); }
+}
+// Un seul téléchargement : le connaissement de B (PDF) et son ticket de pesée (Word) dans le même zip.
+async function ocTelechargerConnaissementEtTicket(numero, htmlConn, ticket){
+  const zip = new JSZip(), propre = String(numero).replace(/[^A-Za-z0-9_-]+/g,'_');
+  let pdfOk = true;
+  try{ zip.file('Connaissement_'+propre+'.pdf', await ocConnaissementPdfBlob(htmlConn)); }
+  catch(e){ pdfOk = false; console.warn('PDF du connaissement impossible, document HTML mis à la place :', e && e.message); zip.file('Connaissement_'+propre+'.html', htmlConn); }
+  if (ticket && ticket.blob) zip.file(ticket.nomFichier, ticket.blob);
+  const nomZip = 'Connaissement_et_ticket_'+propre+'.zip';
+  telechargerBlob(await zip.generateAsync({ type:'blob', compression:'DEFLATE' }), nomZip);
+  return { nomZip, pdfOk, avecTicket: !!(ticket && ticket.blob) };
 }
 // Données de la fiche de pesée de A, lues sur le SAIGIC (achats.pesee_detail), au format des champs du ticket : bordereau, dates et heures
 // d'entrée/sortie, poids du pont, sacs, analyses, fiche CQ, grade. C'est ce qu'on reporte à l'identique sur le ticket de B (seuls le nom de la
@@ -17525,7 +17555,7 @@ function ticketDonneesDepuisPesee(a){
   return d;
 }
 // Ticket de B = ticket de A (pesée à l'usine de l'achat de A) rendu sous le nom de B, avec le n° de connaissement de B.
-async function ocTracageTicketAuto(tr, A){
+async function ocTracageTicketAuto(tr, A, opts){
   const natureCamion = (tr && tr.natureCamion) || 'certifie';   // choisi à la génération ; par défaut « certifié » (cas habituel : ordinaire tracé vers certifié)
   try{
     const conn = tr && tr.connaissement; if (!conn) return { ok:false, raison:"connaissement de B introuvable" };
@@ -17542,15 +17572,16 @@ async function ocTracageTicketAuto(tr, A){
     // Nature du produit du ticket de B : certifié (case « Certifié ») ou ordinaire (case « Tout venant »), selon ce que Nabi a indiqué.
     d.nat_certifie = natureCamion==='certifie'; d.nat_tout_venant = natureCamion!=='certifie'; d.nat_ordinaire = false; d.nat_projet = false; d.nat_usine = false;
     const { blob, nomFichier } = await ocConstruireTicketPeseeDocx(a, d);
-    telechargerBlob(blob, nomFichier);
+    const fichier = { blob, nomFichier };
+    if (!(opts && opts.sansTelechargement)) telechargerBlob(blob, nomFichier);
     if (achatB.id){
       const maj = { poids_net_produit:a.poids_net_produit }; if (a.nombre_sacs_accepte>0) maj.nombre_sacs_accepte = a.nombre_sacs_accepte; if (a.poids_brut_accepte>0) maj.poids_brut_accepte = a.poids_brut_accepte;
       const { error } = await supabaseClient.from('achats').update(maj).eq('id', achatB.id);
       if (!error){ Object.assign(achatB, maj); try{ signalerVolumeADeclarer(achatB); }catch(e){} setTimeout(()=>{ imputerRevolvingAuto(false).catch(()=>{}); }, 800); }
-      else return { ok:true, raison:'', avert:"réception non reportée sur l'achat : "+error.message };
+      else return { ok:true, raison:'', fichier, avert:"réception non reportée sur l'achat : "+error.message };
     }
     tr.ticketFait = true; ocTracageSauver(tr);
-    return { ok:true };
+    return { ok:true, fichier };
   }catch(e){ return { ok:false, raison:'échec ('+(e && e.message ? e.message : e)+')' }; }
 }
 async function ocTracageTicketAutoBouton(){
@@ -25014,6 +25045,7 @@ async function genererConnaissement(coopBIdOverride, poidsNetOverride, nombreSac
   });
   // Ecrit le document tout de suite apres l'ouverture, sans rien entre les deux --
   // evite que l'onglet affiche "about:blank" le temps que le contenu arrive.
+  if (ov && ov.sansOuverture) return { numeroConnaissement: numeroConnaissement, coopB: coopB, html: html };   // téléchargement groupé : l'appelant range le document dans un zip
   const f = window.open('', '_blank');
   if (!f){ showToast("Le navigateur a bloqué l'ouverture — autorise les fenêtres pop-up pour imprimer le connaissement."); return null; }
   f.document.open();
