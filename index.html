@@ -5835,7 +5835,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-04-742';
+const APP_VERSION = '2026-12-04-743';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -9088,9 +9088,24 @@ async function shipSuiviEnregistrer(){
 // L'inventaire des fichiers (table liasse_fichiers) est tenu à jour par le robot de rangement à chaque passage.
 async function chargerLiasses(){
   if (!supabaseClient) return;
-  const r = await supabaseClient.from('liasse_fichiers').select('*');
+  // L'inventaire est réécrit par le robot toutes les 30 min, et une lecture faite avant que la session soit prête renvoie une liste VIDE sans erreur : une lecture vide (ou réduite de moitié) n'est jamais prise pour la vérité.
+  // On garde alors le dernier bon inventaire (mémoire, sinon copie locale), on le dit à l'écran et on réessaie seul.
+  const nbNabi = a=>(a||[]).filter(f=>f.source!=='serge').length;
+  const lire = async()=>{ const x = await supabaseClient.from('liasse_fichiers').select('*'); return x; };
+  let r = await lire();
+  const avant = nbNabi(state.liasseFichiers);
+  const suspecte = x=>!x.error && (nbNabi(x.data)===0 || (avant>20 && nbNabi(x.data) < avant*0.5));
+  if (suspecte(r)){ await new Promise(z=>setTimeout(z,2500)); r = await lire(); }
   if (r.error) showToast('Impossible de charger l\'inventaire des liasses : '+r.error.message);
-  state.liasseFichiers = r.error ? (state.liasseFichiers||[]) : (r.data||[]);
+  if (!r.error && !suspecte(r)){
+    state.liasseFichiers = r.data||[]; state.liasseSuspect = false; state.liasseRetries = 0;
+    try{ localStorage.setItem('origenLiasseSnap', JSON.stringify((r.data||[]).map(f=>({ id:f.id, source:f.source, port:f.port, dossier_client:f.dossier_client, dossier_coop:f.dossier_coop, nom:f.nom, chemin:f.chemin, connaissement:f.connaissement, taille:f.taille, modifie_le:f.modifie_le, vu_le:f.vu_le })))); }catch(e){}
+  } else {
+    state.liasseSuspect = true;
+    if (!nbNabi(state.liasseFichiers)){ try{ const sn = JSON.parse(localStorage.getItem('origenLiasseSnap')||'[]'); if (Array.isArray(sn) && nbNabi(sn)) state.liasseFichiers = sn; }catch(e){} }
+    state.liasseFichiers = state.liasseFichiers || [];
+    if (!state.liasseRetryT && (state.liasseRetries||0) < 30){ state.liasseRetries = (state.liasseRetries||0)+1; state.liasseRetryT = setTimeout(async()=>{ state.liasseRetryT = null; try{ await chargerLiasses(); render(); }catch(e){} }, 20000); }
+  }
   const rb = await supabaseClient.from('liasse_bordereaux').select('*');
   if (rb.error) showToast('Impossible de charger le suivi des bordereaux : '+rb.error.message);
   else { state.liasseBordereaux = {}; (rb.data||[]).forEach(x=>{ state.liasseBordereaux[x.connaissement] = x; }); }
@@ -9099,6 +9114,7 @@ async function chargerLiasses(){
   else { state.liasseCachets = {}; (rc.data||[]).forEach(x=>{ state.liasseCachets[x.connaissement] = x; }); }
   state.liasseCharge = true;
 }
+if (!window.__liasseAuto){ window.__liasseAuto = setInterval(()=>{ try{ if (state.tab==='saisieobc' && state.obcVue==='liasses' && document.visibilityState==='visible' && !state.modal && state.liasseCharge && !state.liasseRetryT) chargerLiasses().then(()=>{ if (state.tab==='saisieobc' && state.obcVue==='liasses' && !state.modal) render(); }); }catch(e){} }, 120000); }
 function liasseCnNorm(s){ const m = String(s||'').toUpperCase().match(/(SC\d{6})-(\d{4})-(?:(\d)-)?0*(\d+)[A-Z]?/); return m ? m[1]+'-'+m[2]+'-'+(m[3]||'2')+'-'+m[4] : ''; }
 // Clé d'une liasse : le numéro lu dans le NOM du fichier fait foi ; la colonne connaissement (écrite par le robot d'inventaire) ne sert qu'en repli. Évite qu'un mauvais numéro écrit par le robot fasse passer des liasses présentes pour manquantes.
 function liasseDecharge(a){ return !!(a && (a.pesee_detail || a.code_pesee || Number(a.poids_net_produit)>0)); }
@@ -9207,6 +9223,7 @@ function renderLiassesTabCorps(){
   const cpt = (o,sb)=>'<span class="ls-n ok"><b>'+fmtNum(o.present)+'</b> présentes</span>'+(o.manquant?'<span class="ls-n bad"><b>'+fmtNum(o.manquant)+'</b> manquantes</span>':'')+(o.serge?'<span class="ls-n warn"><b>'+fmtNum(o.serge)+'</b> chez Serge</span>':'')+(sb?'<span class="ls-n warn"><b>'+fmtNum(sb)+'</b> sans bordereau</span>':'');
   const tuile = (cls, k, v, s, extra, vue)=>'<div class="ls-k '+cls+(vue!=null?' clic':'')+'"'+(vue!=null?' onclick="state.liasseVue=\''+vue+'\';render()" title="Clique pour filtrer la liste"':'')+'><div class="k">'+k+'</div><div class="v">'+v+'</div><div class="s">'+s+'</div>'+(extra||'')+'</div>';
   let html = '<div class="ls">';
+  if (state.liasseSuspect) html += '<div class="hint" style="margin:0 0 10px;padding:8px 12px;border:1px solid #B8720A;border-radius:10px;background:color-mix(in srgb,#F2B705 16%,var(--surface))"><b>Inventaire en cours de mise à jour par le robot.</b> Je montre la dernière version connue et je relis toutes les 20 secondes : rien à faire.</div>';
   // --- En-tête : titre, actions
   html += '<div class="ls-head"><div><h3>Liasses documentaires</h3><p>Un PDF par connaissement, rangé dans LIASSE DOCUMENTAIRE 26-27 (port › traitant › coopérative). Le client de chaque camion est déduit des lots d\'usinage, et l\'inventaire est comparé aux camions déchargés dans nos usines.'+(E.inventaire?' <span class="ls-maj">Inventaire du '+dateFr(E.inventaire)+' à '+String(E.inventaire).slice(11,16)+'</span>':'')+'</p></div>'
     + '<div class="ls-actions">'
@@ -37174,6 +37191,8 @@ async function declCharger(silencieux){
     const [a,b] = await Promise.all([ supabaseClient.from('racp_scan').select('*').order('scan_le',{ascending:false}).limit(1500), supabaseClient.from('racp_robot').select('*').eq('id',1).maybeSingle() ]);
     if (a.error) throw a.error;
     state.declLignes = a.data||[]; state.declRobot = (b && b.data) || null; state.declErreur = null;
+    // Une ligne confirmée par Elijah (ordre « fait ») est confirmée tout de suite, sans attendre le tour suivant de lecture de RACP
+    state.declLignes.forEach(l=>{ if (l.ordre_statut==='fait' && l.statut_racp==='A confirmer' && /^Confirmée sur RACP/i.test(l.ordre_message||'')) l.statut_racp = 'Confirmé'; });
     declSynchroValidees();
   }catch(e){ console.warn('racp_scan', e); state.declErreur = (e && e.message) || String(e); state.declLignes = state.declLignes || []; }
   state.declCharge = true; state.declChargeLe = Date.now();
@@ -37501,7 +37520,7 @@ function declRapportHtml(){
 function declChargerSiBesoin(){ if (!state.declCharge && !state.declChargeEnCours){ state.declChargeEnCours = true; declCharger(true).then(()=>{ state.declChargeEnCours = false; }); } }
 function renderDeclarationTab(){
   declChargerSiBesoin();
-  if (!state.declTimer){ state.declTimer = setInterval(()=>{ if (state.tab==='saisieobc' && state.obcVue==='declaration' && document.visibilityState==='visible' && !state.modal) declCharger(true); }, 60000); }
+  if (!state.declTimer){ state.declTimer = setInterval(()=>{ if (state.tab==='saisieobc' && state.obcVue==='declaration' && document.visibilityState==='visible' && !state.modal) declCharger(true); }, 20000); }
   const vue = state.declVue || 'valider';
   const L = state.declLignes||[], rb = state.declRobot;
   const nV = declLignesVue('valider').length, nB = declLignesVue('bloques').length, nO = (state.declLignes||[]).filter(l=>l.ordre_statut==='demande'||l.ordre_statut==='en_cours').length;
