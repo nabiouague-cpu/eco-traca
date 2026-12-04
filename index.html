@@ -5841,7 +5841,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-04-747';
+const APP_VERSION = '2026-12-04-748';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -17192,19 +17192,100 @@ function ocTvPrefillOrigine(v, coopId){
 // ===== « Tracer un volume » : choix de la coopérative, puis de son connaissement ; le formulaire se remplit tout seul. =====
 // Connaissements proposés pour une coopérative : ceux vus sur le SAIGIC et en attente de traçage + ses achats « connaissement »
 // pas encore tracés (créés par le robot, par la coopérative ou à la main). Le plus récent d'abord.
+// Arrivée d'un camion à l'usine : 2e pesée (sinon la 1re) lue sur le SAIGIC, comme pour l'ordre des camions dans les lots (rdueDatePesee).
+function ocArriveeCamion(a){
+  const usine = a ? String(a.usine_dechargement || String(a.code_pesee||'').slice(0,4) || '') : '';
+  if (!a || a.refoulee) return { tri:'', aff:'', usine, refoule:!!(a && a.refoulee) };
+  const d = pdDate(a,'Date P2') || pdDate(a,'Date P1');
+  if (!d) return { tri:'', aff:'', usine, refoule:false };
+  const j = d.jour.split('/');
+  return { tri:j[2]+j[1]+j[0]+(d.heure||'00:00'), aff:d.jour.slice(0,5)+(d.heure ? ' '+d.heure : ''), usine, refoule:false };
+}
 function ocTvCandidats(coopId){
   if (!coopId) return [];
   const res = [], codes = new Set();
+  const idxPesee = {}; (state.achats||[]).forEach(a=>{ if (!a.producteur_id && a.connaissement && !idxPesee[a.connaissement]) idxPesee[a.connaissement] = a; });
   (state.saigicATracer||[]).forEach(v=>{ if (saigicVuRejete(v)) return; const k = saigicCoopDeCode(v); if (k && k.id===coopId){
-    codes.add(String(v.code_connaissement||'')); res.push({ cle:'vu:'+v.id, code:v.code_connaissement, kg:Math.round(Number(v.poids_net)||0), sacs:Math.round(Number(v.nb_sacs)||0), iso:saigicDateIso(v.date_connaissement), vu:v, achat:null }); } });
+    codes.add(String(v.code_connaissement||'')); res.push({ cle:'vu:'+v.id, code:v.code_connaissement, kg:Math.round(Number(v.poids_net)||0), sacs:Math.round(Number(v.nb_sacs)||0), iso:saigicDateIso(v.date_connaissement), vu:v, achat:null, arr:ocArriveeCamion(idxPesee[v.code_connaissement]) }); } });
   const traces = new Set((state.achats||[]).filter(a=>a.producteur_id && a.cooperative_id===coopId && a.connaissement).map(a=>String(a.connaissement)));
   (state.achats||[]).forEach(a=>{
     if (a.cooperative_id!==coopId || a.producteur_id || !a.connaissement || a.refoulee) return;
     const code = String(a.connaissement); if (codes.has(code) || traces.has(code)) return;
     codes.add(code);
-    res.push({ cle:'achat:'+a.id, code, kg:Math.round(Number(a.quantite_kg)||0), sacs:Math.round(Number(a.nombre_sacs)||0), iso:String(a.date||'').slice(0,10), vu:null, achat:a });
+    res.push({ cle:'achat:'+a.id, code, kg:Math.round(Number(a.quantite_kg)||0), sacs:Math.round(Number(a.nombre_sacs)||0), iso:String(a.date||'').slice(0,10), vu:null, achat:a, arr:ocArriveeCamion(a) });
   });
-  return res.sort((x,y)=>String(y.iso||'').localeCompare(String(x.iso||''))).slice(0,60);
+  // Les 60 plus récents, présentés dans l'ordre d'arrivée à l'usine (les camions pas encore pesés à la fin, par date de connaissement).
+  return res.sort((x,y)=>String(y.iso||'').localeCompare(String(x.iso||''))).slice(0,60).sort(ocCompareArrivee);
+}
+function ocCompareArrivee(x, y){
+  const a = x.arr && x.arr.tri, b = y.arr && y.arr.tri;
+  if (a && b) return a.localeCompare(b);
+  if (a) return -1; if (b) return 1;
+  return String(x.iso||'').localeCompare(String(y.iso||'')) || String(x.code||'').localeCompare(String(y.code||''));
+}
+// ====================== CAMIONS À TRACER PAR ORDRE D'ARRIVÉE À L'USINE ======================
+// Tous les camions pas encore tracés, toutes coopératives mélangées, dans l'ordre où ils sont arrivés à l'usine (2e pesée du SAIGIC,
+// sinon la 1re). Sert à tracer vers une autre coopérative dans l'ordre, pour que les connaissements créés suivent cet ordre.
+function ocOrdreLignes(){
+  const L = [];
+  (state.cooperatives||[]).forEach(c=>{ ocTvCandidats(c.id).forEach(it=>{ if (it.arr && it.arr.refoule) return; L.push({ coop:c, it }); }); });
+  L.sort((x,y)=>ocCompareArrivee(x.it, y.it));
+  return L;
+}
+function ocOrdreCle(l){ return l.coop.id+'||'+l.it.cle; }
+function ocOrdreHtml(){
+  if (!state.ordreOuvert) return '';
+  const sel = state.ordreSel || (state.ordreSel = {}), usineF = state.ordreUsine || '';
+  const toutes = ocOrdreLignes();
+  const usines = [...new Set(toutes.map(l=>l.it.arr && l.it.arr.usine).filter(Boolean))].sort();
+  const L = usineF ? toutes.filter(l=>(l.it.arr && l.it.arr.usine)===usineF) : toutes;
+  const nSel = L.filter(l=>sel[ocOrdreCle(l)]).length;
+  const prochain = L.find(l=>sel[ocOrdreCle(l)]) || null;
+  const lignes = L.map((l, i)=>{
+    const k = ocOrdreCle(l), it = l.it, coche = !!sel[k], est = prochain && ocOrdreCle(prochain)===k;
+    return '<tr'+(est ? ' style="background:rgba(214,69,65,.08)"' : '')+'><td><input type="checkbox"'+(coche?' checked':'')+' onchange="ocOrdreCocher(\''+escJs(k)+'\',this.checked)"></td>'
+      + '<td class="num">'+(i+1)+'</td>'
+      + '<td style="white-space:nowrap">'+(it.arr && it.arr.aff ? '<b>'+esc(it.arr.aff)+'</b>' : '<span class="badge neutral" title="Pas encore pesé à l\'usine : placé à la fin, par date de connaissement">pas encore pesé</span>')+'</td>'
+      + '<td><b>'+esc(l.coop.nom)+'</b></td><td>'+esc(it.code)+'</td>'
+      + '<td class="num">'+(it.kg>0 ? fmtKg(it.kg) : '—')+'</td><td class="num">'+(it.sacs>0 ? fmtNum(it.sacs) : '—')+'</td>'
+      + '<td class="hint">'+esc((it.arr && it.arr.usine)||'—')+'</td>'
+      + '<td>'+(est ? '<span class="badge warn">prochain</span> ' : '')+'<button class="btn btn-compact" onclick="ocOrdreTracer(\''+escJs(l.coop.id)+'\',\''+escJs(it.cle)+'\')">Tracer</button></td></tr>';
+  }).join('');
+  return '<div style="margin:0 0 16px;padding:14px;border:1px solid var(--bd,rgba(0,0,0,.12));border-radius:12px"><div class="panel-head"><div><h2>🚚 Camions à tracer, dans l\'ordre d\'arrivée</h2>'
+    + '<p style="margin:2px 0 0;color:var(--ink-soft);font-size:13px;max-width:820px">Toutes les coopératives mélangées, camion par camion, du premier arrivé à l\'usine au dernier (2e pesée du SAIGIC, sinon la 1re). Coche ceux que tu vas tracer : « Tracer le prochain » ouvre le premier arrivé de ta sélection, déjà rempli. Les camions pas encore pesés sont à la fin.</p></div>'
+    + '<div class="trc-actions"><button class="btn" onclick="ocOrdreFermer()">Fermer</button></div></div>'
+    + '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:0 0 10px">'
+    + '<label class="hint" style="display:flex;gap:6px;align-items:center">Usine <select onchange="ocOrdreUsine(this.value)"><option value="">Toutes</option>'+usines.map(u=>'<option value="'+esc(u)+'"'+(u===usineF?' selected':'')+'>'+esc(u)+'</option>').join('')+'</select></label>'
+    + '<button class="btn btn-compact" onclick="ocOrdreToutCocher(true)">Tout cocher</button><button class="btn btn-compact" onclick="ocOrdreToutCocher(false)">Tout décocher</button>'
+    + '<button class="btn btn-primary" '+(prochain?'':'disabled ')+'onclick="ocOrdreProchain()">Tracer le prochain coché'+(nSel ? ' ('+nSel+' coché'+(nSel>1?'s':'')+')' : '')+'</button>'
+    + '<span class="hint">'+L.length+' camion'+(L.length>1?'s':'')+' à tracer</span></div>'
+    + (L.length ? '<div style="overflow-x:auto"><table class="data-table" style="width:100%;font-size:12.5px"><thead><tr><th></th><th>Rang</th><th>Arrivée à l\'usine</th><th>Coopérative</th><th>Connaissement</th><th style="text-align:right">Poids net</th><th style="text-align:right">Sacs</th><th>Usine</th><th></th></tr></thead><tbody>'+lignes+'</tbody></table></div>'
+        : '<div class="hint">Aucun camion en attente de traçage.</div>')
+    + '</div>';
+}
+function ocOrdreBascule(){ state.ordreOuvert = !state.ordreOuvert; render(); }
+function ocOrdreFermer(){ state.ordreOuvert = false; render(); }
+function ocOrdreUsine(v){ state.ordreUsine = v || ''; render(); }
+function ocOrdreCocher(k, on){ state.ordreSel = state.ordreSel || {}; if (on) state.ordreSel[k] = true; else delete state.ordreSel[k]; render(); }
+function ocOrdreToutCocher(on){
+  state.ordreSel = state.ordreSel || {}; const usineF = state.ordreUsine || '';
+  ocOrdreLignes().forEach(l=>{ if (usineF && (l.it.arr && l.it.arr.usine)!==usineF) return; if (on) state.ordreSel[ocOrdreCle(l)] = true; else delete state.ordreSel[ocOrdreCle(l)]; });
+  render();
+}
+function ocOrdreProchain(){
+  const sel = state.ordreSel || {}, usineF = state.ordreUsine || '';
+  const l = ocOrdreLignes().find(x=>sel[ocOrdreCle(x)] && (!usineF || (x.it.arr && x.it.arr.usine)===usineF));
+  if (!l){ showToast('Coche d\'abord au moins un camion.'); return; }
+  ocOrdreTracer(l.coop.id, l.it.cle);
+}
+// Ouvre la fenêtre de traçage vers une autre coopérative, déjà positionnée sur ce camion (coopérative d'origine A + connaissement).
+function ocOrdreTracer(coopId, cle){
+  const it = ocTvItemParCle(coopId, cle);
+  if (!it){ showToast('Ce camion n\'est plus à tracer : la liste est mise à jour.'); render(); return; }
+  ocOuvrirTracerVolume('', 'transfert');
+  const pl = state.modal && state.modal.payload; if (!pl) return;
+  pl.origCoopId = coopId; Object.assign(pl, ocTvPrefillItem(it, coopId), { srcCle: it.cle });
+  ocTvRedessiner();
 }
 function ocTvItemParCle(coopId, cle){ return cle ? ocTvCandidats(coopId).find(x=>x.cle===cle) || null : null; }
 function ocTvPrefillItem(it, coopId){
@@ -17216,7 +17297,7 @@ function ocTvPrefillItem(it, coopId){
   return { campagneId, volume: it.kg || '', sacs: it.sacs || '', dateDebut: iv.dateDebut, dateFin: iv.dateFin, code: it.code };
 }
 function ocTvCoopSource(pl){ return pl.mode==='direct' ? pl.coopId : pl.origCoopId; }
-function ocTvLibelleItem(it){ return it.code+' · '+(it.kg>0 ? fmtKg(it.kg) : 'volume non lu')+(it.sacs>0 ? ' · '+fmtNum(it.sacs)+' sacs' : '')+' · '+esc(dateFr(it.iso)||it.iso||''); }
+function ocTvLibelleItem(it){ return (it.arr && it.arr.aff ? 'arrivé '+it.arr.aff+' · ' : 'pas encore pesé · ')+it.code+' · '+(it.kg>0 ? fmtKg(it.kg) : 'volume non lu')+(it.sacs>0 ? ' · '+fmtNum(it.sacs)+' sacs' : '')+' · '+esc(dateFr(it.iso)||it.iso||''); }
 function ocTvSrcHtml(pl){
   const coopId = ocTvCoopSource(pl);
   if (!coopId) return '<p class="hint" style="margin:0 0 12px;">'+(pl.mode==='direct' ? 'Choisis la coopérative' : 'Choisis la coopérative d\'origine (A)')+' : la liste de ses connaissements apparaît et le formulaire se remplit automatiquement.</p>';
@@ -22077,9 +22158,10 @@ function renderDossiersTab(){
     + '<p style="margin:2px 0 0;color:var(--ink-soft);font-size:13px;max-width:800px">Un dossier par coopérative : tous les n° de sa série (1 à N), ce qui est tracé, simulé (livré ailleurs ou pas encore tracé) ou à tracer. « Tracer avec la simulation » simule d\'abord les numéros précédents pour adapter le tracé à ce qu\'il reste. Ce qui s\'applique à une coopérative vaut pour toutes : une coopérative qui livre chez nous peut aussi livrer ailleurs puis revenir. Regroupés par traitant/usinier.</p></div></div>'
     + '<div class="trc-actions"><label class="btn" style="cursor:pointer" title="Fichier « Demande de connaissements » renvoyé par un traitant (un onglet par coopérative) : les connaissements déchargés chez lui entrent dans la simulation avec leur vrai poids, et la simulation de chaque coopérative concernée est refaite et enregistrée">📥 Importer les connaissements d\'un traitant<input type="file" accept=".xlsx,.xls" style="display:none" onchange="connExtImporter(this)"></label>'
     + (state.connExt && state.connExt.length ? '<span class="hint" style="align-self:center">'+state.connExt.length+' connaissement(s) de traitants importé(s)</span>' : '')
+    + '<button class="btn btn-primary" title="Tous les camions pas encore tracés, coopératives mélangées, dans l\'ordre d\'arrivée à l\'usine : pour tracer vers une autre coopérative dans l\'ordre des connaissements" onclick="ocOrdreBascule()">🚚 Ordre d\'arrivée</button>'
     + '<button class="btn" title="Simule, camion par camion, la traçabilité d\'une coopérative en tenant compte des connaissements livrés ailleurs (numéros manquants)" onclick="ocSimOuvrir()">🧮 Simulation libre</button>'
     + (A.some(x=>x.awahusSeul && x.nTrace>0) ? '<button class="btn tr-danger" title="Retire les anciens traçages des connaissements déchargés chez Awahus (après sauvegarde) pour tout retracer avec la simulation" onclick="ocRefaireToutAwahus()">♻ Tout refaire de zéro (Awahus)</button>' : '')
-    + '</div></div><div class="doss-corps">'
+    + '</div></div>' + ocOrdreHtml() + '<div class="doss-corps">'
     + '<div class="tr-sec"><i></i>À tracer par nous</div>'
     + '<div class="ls-kpis">'
     + puce(A.length, 'coopérative'+(A.length>1?'s':''), '') + puce(tot('nNous'), 'connaissements chez nous', '') + puce(tot('nTrace'), 'tracés', 'ok') + puce(tot('nSimule'), 'simulés', '') + puce(nA, 'à tracer', nA ? 'warn' : 'ok') + '</div>'
