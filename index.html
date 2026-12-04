@@ -5841,7 +5841,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-04-752';
+const APP_VERSION = '2026-12-04-753';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -17501,6 +17501,27 @@ async function ocTracageAutoLancer(){
   }catch(e){ showToast('Génération automatique impossible : '+(e && e.message ? e.message : e), 'error'); }
   finally{ _ocAutoEnCours = false; }
 }
+// Données de la fiche de pesée de A, lues sur le SAIGIC (achats.pesee_detail), au format des champs du ticket : bordereau, dates et heures
+// d'entrée/sortie, poids du pont, sacs, analyses, fiche CQ, grade. C'est ce qu'on reporte à l'identique sur le ticket de B (seuls le nom de la
+// coopérative, son agrément et le n° de connaissement changent). Un champ que le SAIGIC ne donne pas reste vide : rien n'est inventé.
+function ticketDonneesDepuisPesee(a){
+  const iso = (lib)=>{ const x = pdDate(a, lib); return x ? x.jour.slice(6)+'-'+x.jour.slice(3,5)+'-'+x.jour.slice(0,2) : ''; };
+  const num = (lib)=>{ const n = pdNum(a, lib); return n==null ? '' : String(n); };
+  const d1 = pdDate(a,'Date P1'), d2 = pdDate(a,'Date P2');
+  const decl = pdNum(a,'NSDeclarés'), dech = pdNum(a,'NSDechargé'), ref = pdNum(a,'NSRefoulés');
+  const manq = (decl!=null && dech!=null && decl>dech) ? String(decl-dech) : '';
+  const d = {
+    n_bordereau: pdVal(a,'N° Ticket'), date_emission: iso('Date P2') || iso('Date P1'), date_arrivee: iso('Date P1') || iso('Date P2'),
+    heure_entree: d1 ? d1.heure : '', heure_sortie: d2 ? d2.heure : '',
+    poids_entre: num('Poids1'), poids_sortie: num('Poids2'), tare_camion: num('Poids2'), poids_decharge: num('PdsBrute'),
+    sacs_decharges: dech!=null ? String(dech) : '', sacs_manquants: manq, sacs_refoules: ref ? String(ref) : '',
+    a_plates: num('Plates'), a_mitees: num('Mitees'), a_germees: num('Germees'), a_ardoisees: num('Ardoises'), a_brisures: num('Brisure'), a_mat_etr: num('Mat Etg'),
+    a_humidite: num('Humidite'), a_moisies: num('Moisies'), a_grainage: num('Grainage'), a_defectueuses: num('Defectueux'), a_dechets: num('Déchets'),
+    a_violettes: num('Violettes'), a_crabots: num('Grabots'), fiche_cq: pdVal(a,'Analyse'), grade: pdVal(a,'Grade') || a.pesee_grade || ''
+  };
+  Object.keys(d).forEach(k=>{ if (d[k]==='') delete d[k]; });
+  return d;
+}
 // Ticket de B = ticket de A (pesée à l'usine de l'achat de A) rendu sous le nom de B, avec le n° de connaissement de B.
 async function ocTracageTicketAuto(tr, A){
   try{
@@ -17513,7 +17534,8 @@ async function ocTracageTicketAuto(tr, A){
       nom_transporteur:conn.transporteur||'', nom_chauffeur:conn.chauffeur||'', type_cacao:achatB.type_cacao||aA.type_cacao||'',
       nombre_sacs_accepte: Number(aA.nombre_sacs_accepte)>0 ? Number(aA.nombre_sacs_accepte) : null, poids_brut_accepte: Number(aA.poids_brut_accepte)>0 ? Number(aA.poids_brut_accepte) : null,
       poids_net_produit: Number(aA.poids_net_produit) };
-    let d = {}; try{ const r = await supabaseClient.from('tickets_pesee').select('donnees').eq('achat_id', aA.id).maybeSingle(); if (r && r.data && r.data.donnees) d = r.data.donnees; }catch(e){}
+    // Même fiche de pesée que A : ce qui a été saisi sur le ticket de A (s'il existe) l'emporte, le reste vient de la pesée SAIGIC de A.
+    let d = ticketDonneesDepuisPesee(aA); try{ const r = await supabaseClient.from('tickets_pesee').select('donnees').eq('achat_id', aA.id).maybeSingle(); if (r && r.data && r.data.donnees) Object.keys(r.data.donnees).forEach(k=>{ const v = r.data.donnees[k]; if (v!=null && v!=='' && v!==false) d[k] = v; }); }catch(e){}
     const { blob, nomFichier } = await ocConstruireTicketPeseeDocx(a, d);
     telechargerBlob(blob, nomFichier);
     if (achatB.id){
