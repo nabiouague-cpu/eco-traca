@@ -5841,7 +5841,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-04-758';
+const APP_VERSION = '2026-12-04-759';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -17468,29 +17468,36 @@ async function ocTracageAutoOuvrir(){
   const A = await ocTracageDonneesA(tr);
   state.modal = { type:'ocTracageAuto', payload:{ A, coopId:tr.coopId } }; render();
 }
-// Clients proposés dans la fenêtre : ceux déjà connus de l'application (contrats, ventes, suivi des achats), plus Cargill ; « Autre client » ouvre un champ libre.
+// Clients proposés dans la fenêtre : les 4 clients d'ECORIGINE (ACT, Cargill, Sucden, Touton) toujours présents, plus tout autre client déjà connu (contrats, ventes, suivi des achats, camions) ; « Autre client » ouvre un champ libre.
+// ACT s'affiche « ACT » et s'enregistre sous le nom déjà utilisé pour ses camions (« ACT-CARGILL ») ; Cargill (contrats propres de Cargill) est un client distinct.
+const OC_CLIENTS_DE_BASE = ['ACT','CARGILL','SUCDEN','TOUTON'];
 function ocTracageAutoClientOptions(){
-  // Cargill d'abord (nom retenu pour ses camions), puis les clients des contrats / ventes, puis ceux déjà portés par des camions (la liste des contrats ne se charge qu'avec son onglet).
-  const m = new Map([[ccClefClient(CARGILL_CLIENT_NOM), CARGILL_CLIENT_NOM]]);
-  const ajouter = n=>{ const t = String(n||'').trim(); if (!t) return; const k = ccClefClient(t); if (!m.has(k)) m.set(k, t); };
-  ccClientsConnus().forEach(ajouter); (state.achats||[]).forEach(x=>ajouter(x.client));
-  const cargill = m.get(ccClefClient(CARGILL_CLIENT_NOM)); m.delete(ccClefClient(CARGILL_CLIENT_NOM));
-  const noms = [cargill].concat(Array.from(m.values()).sort((a,b)=>a.localeCompare(b,'fr')));
-  return '<option value="">— choisir le client —</option>'+noms.map(n=>'<option value="'+esc(n)+'">'+esc(n)+'</option>').join('')+'<option value="__nouveau__">+ Autre client…</option>';
+  const m = new Map();   // clef -> { nom affiché, valeur enregistrée }
+  const ajouter = (n, valeur)=>{ const t = String(n||'').trim(); if (!t) return; const k = ccClefClient(t); if (!m.has(k)) m.set(k, { nom: clientCanonique(t), valeur: valeur || t }); };
+  OC_CLIENTS_DE_BASE.forEach(n=>ajouter(n, n==='ACT' ? CARGILL_CLIENT_NOM : n));
+  ccClientsConnus().forEach(n=>ajouter(n)); (state.achats||[]).forEach(x=>ajouter(x.client));
+  const pos = n=>{ const i = OC_CLIENTS_DE_BASE.indexOf(ccClefClient(n.nom).toUpperCase()); return i<0 ? 99 : i; };
+  const liste = Array.from(m.values()).sort((x,y)=>(pos(x)-pos(y)) || x.nom.localeCompare(y.nom,'fr'));
+  return '<option value="">— choisir le client —</option>'+liste.map(c=>'<option value="'+esc(c.valeur)+'">'+esc(c.nom)+'</option>').join('')+'<option value="__nouveau__">+ Autre client…</option>';
 }
 function ocTracageAutoClientChange(v){ const c = document.getElementById('tauClientNouveauChamp'); if (c){ c.style.display = v==='__nouveau__' ? '' : 'none'; if (v==='__nouveau__'){ const i = document.getElementById('tauClientNouveau'); if (i) i.focus(); } } }
-// Choisir le format Cargill (seul ou avec le normal) place d'office le client sur Cargill.
+// Choisir le format Cargill (seul ou avec le normal) : le client doit être ACT ou Cargill ; si aucun des deux n'est choisi, on propose ACT.
 function ocTracageAutoFormatChange(v){
   if (v!=='cargill' && v!=='deux') return;
   const sel = document.getElementById('tauClient'); if (!sel) return;
+  const k = sel.value && sel.value!=='__nouveau__' ? ccClefClient(sel.value) : '';
+  if (k==='act' || k==='cargill') return;
   const opt = Array.from(sel.options).find(o=>o.value && o.value!=='__nouveau__' && ccClefClient(o.value)==='act'); if (opt){ sel.value = opt.value; ocTracageAutoClientChange(opt.value); }
 }
 async function ocEnregistrerClientCamion(coopId, code, client){
   const cam = ocCargillCamion(coopId, code); if (!cam) return false;
-  if (ccClefClient(client)==='act'){ const r = await ocMarquerClientCargill([{ coopId, code }]); return r.ko.length===0; }
-  const avant = cam.client || null; cam.client = client;
-  const { error } = await supabaseClient.from('achats').update({ client }).eq('id', cam.id);
-  if (error){ cam.client = avant; return false; }
+  if (String(cam.client||'')===client) return true;
+  const avant = { client: cam.client || null, programme: cam.programme || null };
+  const maj = { client };
+  if (ccClefClient(avant.client||'')!==ccClefClient(client)) maj.programme = null;   // le projet du client précédent ne suit pas
+  cam.client = client; if ('programme' in maj) cam.programme = null;
+  const { error } = await supabaseClient.from('achats').update(maj).eq('id', cam.id);
+  if (error){ Object.assign(cam, avant); return false; }
   try{ _dossCache = null; }catch(e){} return true;
 }
 async function ocTracageAutoLancer(){
@@ -17508,7 +17515,7 @@ async function ocTracageAutoLancer(){
   let client = String((document.getElementById('tauClient')||{}).value||'').trim();
   if (client==='__nouveau__') client = String((document.getElementById('tauClientNouveau')||{}).value||'').trim();
   if (!client){ showToast('Indique le client chez qui va ce volume.'); return; }
-  if ((formatFiche==='cargill' || formatFiche==='deux') && ccClefClient(client)!=='act'){ showToast('Le format Cargill est réservé au client Cargill : choisis Cargill comme client, ou le format normal.'); return; }
+  if ((formatFiche==='cargill' || formatFiche==='deux') && ['act','cargill'].indexOf(ccClefClient(client))<0){ showToast('Le format Cargill est réservé aux clients ACT et Cargill : choisis l\'un des deux comme client, ou le format normal.'); return; }
   const natureCamion = (document.querySelector('input[name="tauNature"]:checked')||{}).value === 'ordinaire' ? 'ordinaire' : 'certifie';
   tr.natureCamion = natureCamion; try{ ocTracageSauver(tr); }catch(e){}
   _ocAutoEnCours = true;
@@ -17652,7 +17659,7 @@ function ocTracageAutoModalHtml(){
     +   '<option value="normal">Format normal (modèle ECORIGINE)</option><option value="cargill">Format Cargill (EUDR Delivery Template)</option><option value="deux">Les deux (normal + Cargill)</option></select></label>'
     + '<label class="field" style="margin:10px 0 0;">Client : chez qui va ce volume ? *<select id="tauClient" onchange="ocTracageAutoClientChange(this.value)">'+ocTracageAutoClientOptions()+'</select></label>'
     + '<label class="field" id="tauClientNouveauChamp" style="margin:6px 0 0;display:none">Nom du client<input type="text" id="tauClientNouveau" placeholder="Nom du client"></label>'
-    + '<p class="hint" style="margin:4px 0 0;">La fiche choisie est mise dans le même fichier zip que le connaissement et le ticket. Format Cargill = client Cargill.</p>'
+    + '<p class="hint" style="margin:4px 0 0;">La fiche choisie est mise dans le même fichier zip que le connaissement et le ticket. Le format Cargill va avec les clients ACT et Cargill.</p>'
     + (dernier ? '<p class="hint" style="margin:4px 0 0;">Numéro d\'ordre proposé : <b>'+(dernier+1)+'</b> (suite du dernier enregistré, '+dernier+'). Tu peux le modifier.</p>' : '<p class="hint" style="margin:4px 0 0;">Premier connaissement de cette coopérative : choisis le numéro. Les suivants seront proposés dans l\'ordre.</p>')
     + '<div class="actions"><button type="button" class="btn" onclick="closeModal()">Plus tard</button><button type="button" class="btn btn-primary" onclick="ocTracageAutoLancer()">⚡ Générer connaissement + ticket</button></div>'
     + '</div></div>';
