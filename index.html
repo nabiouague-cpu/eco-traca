@@ -5841,7 +5841,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-04-746';
+const APP_VERSION = '2026-12-04-747';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -17446,9 +17446,9 @@ function ocTracageAutoModalHtml(){
     + '</div>'
     + '<label class="field">N° de connaissement de B *<div style="display:flex;align-items:stretch;gap:0;">'
     +   '<span style="box-sizing:border-box;display:flex;align-items:center;padding:7px 0 7px 10px;font-size:13px;font-family:var(--sans);background:var(--surface-2);border:1px solid var(--border);border-right:none;border-radius:8px 0 0 8px;color:var(--ink-soft);white-space:nowrap;">'+esc(prefixe||'—')+'</span>'
-    +   '<input type="text" id="tauNumero" inputmode="numeric" placeholder="'+(dernier ? String(dernier+1) : '1')+'" style="box-sizing:border-box;border-radius:0 8px 8px 0;border-left:none;width:90px;flex:none;margin:0;" onkeydown="if(event.key===\'Enter\')ocTracageAutoLancer()">'
+    +   '<input type="text" id="tauNumero" inputmode="numeric" value="'+(dernier ? String(dernier+1) : '')+'" placeholder="'+(dernier ? String(dernier+1) : '1')+'" style="box-sizing:border-box;border-radius:0 8px 8px 0;border-left:none;width:90px;flex:none;margin:0;" onkeydown="if(event.key===\'Enter\')ocTracageAutoLancer()">'
     + '</div></label>'
-    + (dernier ? '<p class="hint" style="margin:4px 0 0;">Dernier numéro enregistré pour cette coopérative : '+dernier+'</p>' : '')
+    + (dernier ? '<p class="hint" style="margin:4px 0 0;">Numéro d\'ordre proposé : <b>'+(dernier+1)+'</b> (suite du dernier enregistré, '+dernier+'). Tu peux le modifier.</p>' : '<p class="hint" style="margin:4px 0 0;">Premier connaissement de cette coopérative : choisis le numéro. Les suivants seront proposés dans l\'ordre.</p>')
     + '<div class="actions"><button type="button" class="btn" onclick="closeModal()">Plus tard</button><button type="button" class="btn btn-primary" onclick="ocTracageAutoLancer()">⚡ Générer connaissement + ticket</button></div>'
     + '</div></div>';
 }
@@ -18962,6 +18962,89 @@ function ocTracerChoixHtml(){
     + '<div style="padding:0 18px 16px"><button class="btn" onclick="ocTracerFermerChoix()">Annuler</button></div>'
     + '</div>';
 }
+// ===== Traçages A → B enregistrés : liste visible + annulation par Nabi =====
+// Un volume de la coopérative A tracé sur la coopérative B laisse : des achats producteurs (fiche_generation_id), une fiche, éventuellement un
+// connaissement de B. Tout cela est maintenant relié à A dans fiches_tracabilite_generees (transfert, origine_*), donc visible et annulable.
+async function ocTransfertsCharger(){
+  if (state.transfertsEnCours || !supabaseClient) return;
+  state.transfertsEnCours = true;
+  try{
+    const r = await supabaseClient.from('fiches_tracabilite_generees').select('id,cooperative_id,campagne_id,volume_total_kg,nombre_sacs_total,created_at,transfert,origine_coop_id,origine_nom,origine_code,origine_vu_id').eq('transfert', true).order('created_at', { ascending:false });
+    state.transferts = (r && !r.error && r.data) ? r.data : [];
+  }catch(e){ state.transferts = []; }
+  state.transfertsEnCours = false;
+  if (state.tab==='tracage') render();
+}
+function ocTransfertInfos(f){
+  const prods = (state.achats||[]).filter(a=>a.producteur_id && a.fiche_generation_id===f.id);
+  const numero = (prods.find(a=>a.connaissement)||{}).connaissement || '';
+  const achatConn = numero ? (state.achats||[]).find(x=>x.cooperative_id===f.cooperative_id && x.connaissement===numero && !x.producteur_id) : null;
+  return { prods, numero, achatConn };
+}
+function ocTransfertsHtml(){
+  if (state.transferts===undefined){ ocTransfertsCharger(); return ''; }
+  const liste = (state.transferts||[]).map(f=>Object.assign({ f }, ocTransfertInfos(f))).filter(x=>x.prods.length>0 || x.numero);
+  if (!liste.length) return '';
+  const tr = ocTracageCourant();
+  return '<div class="panel" style="background:rgba(214,69,65,.10);border:1px solid rgba(214,69,65,.45);">'
+    + '<div class="panel-head"><div><h2 style="color:#C0392B;">Volumes tracés sur une autre coopérative ('+liste.length+')</h2>'
+    + '<p style="margin:2px 0 0;font-size:13px;">Chaque ligne montre la coopérative d\'origine (A), la coopérative sur laquelle le volume est tracé (B) et le connaissement de B. « Annuler ce traçage » retire les producteurs tracés, la fiche et le connaissement de B, et le connaissement de A revient dans la liste à tracer.</p></div></div>'
+    + '<div style="display:flex;flex-direction:column;gap:8px;">'
+    + liste.map(x=>{
+        const f = x.f, B = coopById(f.cooperative_id), A = f.origine_coop_id ? coopById(f.origine_coop_id) : null;
+        const nomA = (A && A.nom) || f.origine_nom || '', enCours = !!(tr && tr.ficheGenerationId===f.id);
+        const fini = !!x.numero, bloque = !!(x.achatConn && (x.achatConn.obc_saisi_le || x.achatConn.declaration_ra_le || x.achatConn.declaration_ft_le || x.achatConn.bordereau_groupe_le));
+        return '<div style="display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;padding:10px 12px;border:1px solid rgba(214,69,65,.35);border-radius:10px;">'
+          + '<div style="min-width:240px;flex:1;font-size:13px;line-height:1.5;">'
+          +   '<b>'+(nomA ? esc(nomA) : 'Origine non enregistrée')+'</b>'+(f.origine_code ? ' <span style="color:var(--ink-soft)">('+esc(f.origine_code)+')</span>' : '')
+          +   ' <span style="color:#C0392B;font-weight:700;">→</span> <b>'+esc(B ? B.nom : f.cooperative_id)+'</b><br>'
+          +   '<span style="color:var(--ink-soft)">'+fmtKg(f.volume_total_kg)+' · '+x.prods.length+' producteur(s) · tracé le '+esc(dateFr(String(f.created_at||'').slice(0,10))||'')+' · </span>'
+          +   (fini ? 'connaissement de B <b>'+esc(x.numero)+'</b>' : '<b>traçage non terminé</b> : connaissement de B pas encore généré')
+          +   (enCours ? ' <span class="badge info">chaîne en cours</span>' : '')
+          +   (bloque ? '<br><span style="color:#C0392B;">Déjà saisi dans OBC ou déclaré : annulation impossible ici.</span>' : '')
+          + '</div>'
+          + '<button type="button" class="btn" style="background:#C0392B;color:#fff;border-color:#C0392B;"'+(bloque?' disabled title="Déjà saisi dans OBC ou déclaré"':'')+' onclick="ocTransfertAnnuler(\''+escJs(f.id)+'\')">Annuler ce traçage</button>'
+          + '</div>';
+      }).join('')
+    + '</div></div>';
+}
+function ocTransfertAnnuler(id){
+  const f = (state.transferts||[]).find(x=>x.id===id); if (!f) return;
+  const x = ocTransfertInfos(f), B = coopById(f.cooperative_id), A = f.origine_coop_id ? coopById(f.origine_coop_id) : null;
+  askConfirm(
+    'Annuler ce traçage ?\n\n'
+    + ((A && A.nom) || f.origine_nom || 'Origine non enregistrée')+(f.origine_code ? ' ('+f.origine_code+')' : '')+' → '+(B ? B.nom : f.cooperative_id)+'\n'
+    + fmtKg(f.volume_total_kg)+' · '+x.prods.length+' producteur(s)\n\n'
+    + 'Sont supprimés : les '+x.prods.length+' achat(s) producteur(s), la fiche de traçabilité'+(x.numero ? ' et le connaissement de B '+x.numero : '')+'.\n'
+    + (f.origine_code || f.origine_vu_id ? 'Le connaissement de A revient dans la liste à tracer.' : "L'origine de ce traçage n'est pas enregistrée : rien ne sera remis dans la liste à tracer."),
+    ()=>ocTransfertAnnulerOk(id)
+  );
+}
+async function ocTransfertAnnulerOk(id){
+  const f = (state.transferts||[]).find(x=>x.id===id); if (!f) return;
+  try{
+    const x = ocTransfertInfos(f);
+    if (x.achatConn && (x.achatConn.obc_saisi_le || x.achatConn.declaration_ra_le || x.achatConn.declaration_ft_le || x.achatConn.bordereau_groupe_le)){ showToast('Ce connaissement est déjà saisi dans OBC ou déclaré : annulation impossible ici.'); return; }
+    if (x.numero){
+      if (x.achatConn) await ocSupprimerConnaissementInterne(f.cooperative_id, x.numero, x.achatConn.id);
+      else await supabaseClient.from('connaissements').delete().eq('cooperative_b_id', f.cooperative_id).eq('numero_connaissement', x.numero);
+    }
+    const d = await supabaseClient.from('achats').delete().eq('fiche_generation_id', id).not('producteur_id', 'is', null);
+    if (d.error) throw d.error;
+    state.achats = (state.achats||[]).filter(a=>!(a.producteur_id && a.fiche_generation_id===id));
+    await ocFicheStockeeSupprimer({ coopId:f.cooperative_id, ficheGenerationId:id });
+    const df = await supabaseClient.from('fiches_tracabilite_generees').delete().eq('id', id);
+    if (df.error) throw df.error;
+    let vuId = f.origine_vu_id || null;
+    if (!vuId && f.origine_code){ try{ const r = await supabaseClient.from('saigic_connaissements_vus').select('id').eq('code_connaissement', f.origine_code).limit(1).maybeSingle(); if (r && r.data) vuId = r.data.id; }catch(e){} }
+    if (vuId) await ocTracageRestaurerVu(vuId);
+    const tr = ocTracageCourant(); if (tr && tr.ficheGenerationId===id) ocTracageSauver(null);
+    state.transferts = (state.transferts||[]).filter(t=>t.id!==id);
+    _dossCache = null;
+    showToast('Traçage annulé. '+(vuId ? 'Le connaissement de A est de nouveau à tracer.' : ''), 'success');
+    render();
+  }catch(e){ showToast("Échec de l'annulation : "+(e && e.message ? e.message : e), 'error'); }
+}
 function renderTracageTab(){
   if (state.tracageMode==='rdue'){
     return '<div class="panel" style="padding-bottom:6px"><div class="panel-head"><div><h2>Traçage &amp; dossier RDUE</h2></div></div>' + ocEtapeStepperHtml() + '</div>' + renderDossierRdue();
@@ -18972,6 +19055,7 @@ function renderTracageTab(){
     + '</div>';
   if (actif==='qui-trace') html += '<div class="panel">' + ocPartenairesHtml() + '</div>';
   else {
+    html += ocTransfertsHtml();
     html += renderDossiersTab();
     if (ocTracageCourant()) html += renderTracageEtapes();   // suivi d'un traçage déjà lancé (connaissement + ticket de pesée)
   }
@@ -22566,7 +22650,11 @@ async function ocTracerCoeur(coopId, campagneId, volumeKg, nbSacs, nbProd, dateD
   // La base exige que la fiche existe avant les achats qui s'y rattachent (clé étrangère achats.fiche_generation_id).
   { const uid = state.session && state.session.user ? state.session.user.id : null;
     const { error: errFiche } = await supabaseClient.from('fiches_tracabilite_generees').insert({ id:genId_, cooperative_id:coopId, campagne_id:campagneId, periode:'principale', date_debut:dateDebut, date_fin:dateFin,
-      volume_total_kg:volumeKg, nombre_sacs_total:nbSacs, nombre_producteurs_demande:nbProd, nombre_producteurs_utilises:resultat.nbUtilises, created_by:uid });
+      volume_total_kg:volumeKg, nombre_sacs_total:nbSacs, nombre_producteurs_demande:nbProd, nombre_producteurs_utilises:resultat.nbUtilises, created_by:uid,
+      transfert: mode!=='direct' && !!itSrc, origine_coop_id: (mode!=='direct' && itSrc) ? (coopSrc||null) : null,
+      origine_nom: (mode!=='direct' && itSrc) ? ((coopSrc && coopById(coopSrc) ? coopById(coopSrc).nom : '') || (itSrc.vu && itSrc.vu.fournisseur_saigic) || null) : null,
+      origine_code: (mode!=='direct' && itSrc) ? (itSrc.code||null) : null, origine_vu_id: (mode!=='direct' && itSrc && itSrc.vu) ? itSrc.vu.id : null });
+    state.transferts = undefined;
     if (errFiche){ console.warn('Fiche non enregistrée en base :', errFiche.message); lignes.forEach(l=>{ l.fiche_generation_id = null; }); } }
   const { error } = await supabaseClient.from('achats').insert(lignes);
   if (error){
@@ -24581,6 +24669,8 @@ async function ocConnRappelerMemoireFinale(coopId){
     const coop = state.cooperatives.find(c=>c.id===coopId);
     const prefixe = prefixeConnaissementPourCoop(coop);
     affichagePrefixe.textContent = prefixe || '—';
+    const champNum = document.getElementById('connNumero');
+    if (champNum && !champNum.value && prefixe){ const d = ocTracageAutoDernierNumero(coopId, prefixe); if (d>0) champNum.value = String(d+1); }
   }
   if (!coopId) return;
   try{
