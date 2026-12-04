@@ -5841,7 +5841,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-04-762';
+const APP_VERSION = '2026-12-04-763';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -7544,7 +7544,7 @@ function renderPotentielCoopsModal(m){
     + '</div><div class="actions"><button class="btn" onclick="closeModal()">Fermer</button><button class="btn btn-primary" onclick="closeModal();ocAllerTracage(\'dossiers\')">Aller au traçage</button></div></div></div>';
 }
 function ocNotifications(){
-  return memoRendu('ocn|'+(state.achats||[]).length+'|'+(state.demandesCoop||[]).length, ()=>_ocNotificationsBrut());
+  return memoRendu('ocn|'+(state.achats||[]).length+'|'+(state.demandesCoop||[]).length+'|'+(state._sigCharge||''), ()=>_ocNotificationsBrut());
 }
 function _ocNotificationsBrut(){
   const items = [];
@@ -7557,6 +7557,7 @@ function _ocNotificationsBrut(){
   { const nDoss = ocDossiersTotalATracer(); if (nDoss) items.push({ ic:'📁', titre:'Dossiers de traçabilité', detail:nDoss+' connaissement(s) déchargé(s) chez nous, à tracer (avec simulation)', nb:nDoss, niveau:'warn', action:"ocAllerTracage('dossiers')" }); }
   const nFiches = (typeof fichesEnAttenteAchat==='function') ? fichesEnAttenteAchat().length : 0;
   if (nFiches) items.push({ ic:'📄', titre:'Fiches sans achat enregistré', detail:nFiches+' fiche(s) de traçabilité envoyée(s) sans achat correspondant', nb:nFiches, niveau:'warn', action:"ocAllerAchats('tous')" });
+  { const eA = ocEcartsListe().filter(x=>x.niveau==='anormal' && x.iso>=ECART_ALERTE_DEPUIS); if (eA.length) items.push({ ic:'⚖️', titre:'Écart connaissement / usine trop grand', detail:eA.slice(0,3).map(x=>(coopById(x.a.cooperative_id)||{nom:''}).nom+' '+x.a.connaissement+' : '+ocSigneKg(x.ecartKg)+(x.ecartSacs!=null ? ' ('+(x.ecartSacs>0?'+':'')+x.ecartSacs+' sacs)' : '')).join(' · ')+(eA.length>3?' · …':''), nb:eA.length, niveau:'danger', action:'ocEcartsOuvrir()' }); }
   const nPesee = connaissements.filter(a=>etatAchat(a).cle==='attente').length;
   if (nPesee) items.push({ ic:'⚖️', titre:'Pesées à saisir', detail:nPesee+' connaissement(s) en attente de réception à l\'usine', nb:nPesee, niveau:'warn', action:"ocAllerAchats('attente')" });
   const nRetard = connaissements.filter(a=>{ const e = echeanceEnCours(a,'ra'); return !!e && e.jours<0; }).length;
@@ -17238,6 +17239,64 @@ function ocCompareArrivee(x, y){
   if (a) return -1; if (b) return 1;
   return String(x.iso||'').localeCompare(String(y.iso||'')) || String(x.code||'').localeCompare(String(y.code||''));
 }
+// ====================== CONTRÔLE CONNAISSEMENT ↔ PESÉE À L'USINE (demande de Nabi, 04/12/2026) ======================
+// Pour chaque camion : sacs déclarés au connaissement vs sacs déchargés à l'usine, et poids du connaissement vs poids pesé à l'usine (poids de vidage, avant réfaction).
+// On regarde aussi la part de l'écart de poids qui s'explique par les sacs en plus / en moins (au poids moyen d'un sac du connaissement) : le « reste » est l'écart inexpliqué.
+// Seuils (modifiables ici) : ≥ 1 000 kg d'écart = « à vérifier » ; ≥ 2 000 kg, ou plus de 10 sacs d'écart = « anormal » (alerte dans la cloche pour les pesées à partir du 04/12/2026).
+const ECART_KG_VERIF = 1000, ECART_KG_ANORMAL = 2000, ECART_SACS_ANORMAL = 10, ECART_ALERTE_DEPUIS = '2026-12-04';
+function ocEcartConnUsine(a){
+  if (!a || a.producteur_id || a.refoulee) return null;
+  const kgConn = Number(a.quantite_kg)||0, kgUsine = Number(a.poids_brut_accepte)||0;
+  if (!(kgConn>0) || !(kgUsine>0)) return null;
+  const nD = pdNum(a,'NSDeclarés'), nU = pdNum(a,'NSDechargé');
+  const sacsDecl = nD!=null ? nD : (Number(a.nombre_sacs)||0), sacsDech = nU!=null ? nU : (Number(a.nombre_sacs_accepte)||0);
+  const ecartKg = kgUsine-kgConn;
+  const ecartSacs = (sacsDecl>0 && sacsDech>0) ? sacsDech-sacsDecl : null;
+  const kgSacs = ecartSacs!=null ? Math.round(ecartSacs*(kgConn/sacsDecl)) : 0;
+  const reste = ecartKg-kgSacs;
+  const niveau = (Math.abs(ecartKg)>=ECART_KG_ANORMAL || (ecartSacs!=null && Math.abs(ecartSacs)>ECART_SACS_ANORMAL)) ? 'anormal' : (Math.abs(ecartKg)>=ECART_KG_VERIF ? 'verifier' : 'ok');
+  const d2 = pdDate(a,'Date P2') || pdDate(a,'Date P1'); const iso = d2 ? d2.jour.split('/').reverse().join('-') : '';
+  return { kgConn, kgUsine, ecartKg, sacsDecl, sacsDech, ecartSacs, kgSacs, reste, niveau, iso };
+}
+function ocEcartsListe(){
+  const out = [];
+  (state.achats||[]).forEach(a=>{ if (a.producteur_id) return; const e = ocEcartConnUsine(a); if (e && e.niveau!=='ok') out.push(Object.assign(e, { a })); });
+  out.sort((x,y)=>Math.abs(y.ecartKg)-Math.abs(x.ecartKg));
+  return out;
+}
+const ocSigneKg = n=>(n>0?'+':'')+fmtNum(Math.round(n))+' kg';
+function ocEcartBadgeHtml(e){
+  if (!e || e.niveau==='ok') return e ? '<span class="hint" title="Écart faible entre le connaissement et la pesée usine">'+esc(ocSigneKg(e.ecartKg))+'</span>' : '<span class="hint">—</span>';
+  const titre = 'Connaissement '+fmtNum(e.kgConn)+' kg / usine '+fmtNum(e.kgUsine)+' kg'+(e.ecartSacs!=null ? ' · sacs '+fmtNum(e.sacsDecl)+' déclarés / '+fmtNum(e.sacsDech)+' déchargés' : '');
+  return '<span class="badge '+(e.niveau==='anormal'?'danger':'warn')+'" title="'+esc(titre)+'">'+(e.niveau==='anormal'?'⚠ ':'')+esc(ocSigneKg(e.ecartKg))+'</span>';
+}
+function ocEcartsCorps(){
+  const tous = ocEcartsListe(), voirTous = !!state.ecartsTous;
+  const liste = voirTous ? tous : tous.filter(x=>x.niveau==='anormal');
+  const nAn = tous.filter(x=>x.niveau==='anormal').length, nVe = tous.length-nAn;
+  const coopNom = a=>{ const c = coopById(a.cooperative_id); return c ? c.nom : ''; };
+  const lignes = liste.map(x=>'<tr'+(x.niveau==='anormal' ? ' style="background:rgba(214,69,65,.08)"' : '')+'>'
+    + '<td><b>'+esc(coopNom(x.a))+'</b></td><td>'+esc(x.a.connaissement)+'</td><td>'+esc(x.iso ? dateFr(x.iso) : '—')+'</td>'
+    + '<td class="num">'+(x.ecartSacs!=null ? fmtNum(x.sacsDecl)+' → '+fmtNum(x.sacsDech)+' <b>('+(x.ecartSacs>0?'+':'')+x.ecartSacs+')</b>' : '—')+'</td>'
+    + '<td class="num">'+fmtNum(x.kgConn)+'</td><td class="num">'+fmtNum(x.kgUsine)+'</td><td class="num"><b>'+esc(ocSigneKg(x.ecartKg))+'</b></td>'
+    + '<td class="num">'+(x.ecartSacs!=null ? esc(ocSigneKg(x.kgSacs)) : '—')+'</td><td class="num">'+(x.ecartSacs!=null ? '<b>'+esc(ocSigneKg(x.reste))+'</b>' : '—')+'</td>'
+    + '<td>'+(x.niveau==='anormal' ? '<span class="badge danger">Anormal</span>' : '<span class="badge warn">À vérifier</span>')+'</td></tr>').join('');
+  return '<div class="panel"><div class="panel-head"><div><h2>⚖️ Écarts connaissement ↔ pesée à l\'usine</h2>'
+    + '<p style="margin:2px 0 0;color:var(--ink-soft);font-size:13px;max-width:820px">Pour chaque camion pesé : sacs déclarés au connaissement contre sacs déchargés à l\'usine, et poids du connaissement contre poids pesé à l\'usine (avant réfaction). « Dont sacs » = la part de l\'écart expliquée par les sacs en plus ou en moins ; « Reste » = l\'écart que les sacs n\'expliquent pas. <b>Anormal</b> : '+fmtNum(ECART_KG_ANORMAL)+' kg d\'écart ou plus, ou plus de '+ECART_SACS_ANORMAL+' sacs d\'écart. <b>À vérifier</b> : '+fmtNum(ECART_KG_VERIF)+' kg ou plus.</p></div>'
+    + '<div class="trc-actions"><button class="btn" onclick="ocEcartsFermer()">Fermer</button></div></div>'
+    + '<div style="display:flex;gap:14px;flex-wrap:wrap;align-items:center;margin:0 0 10px"><span><b>'+nAn+'</b> anormal'+(nAn>1?'s':'')+' · <b>'+nVe+'</b> à vérifier</span>'
+    + '<label class="hint" style="display:flex;gap:6px;align-items:center;cursor:pointer"><input type="checkbox"'+(voirTous?' checked':'')+' onchange="ocEcartsBasculeTous(this.checked)"> Afficher aussi les « à vérifier »</label></div>'
+    + (liste.length ? '<div style="overflow-x:auto"><table class="data-table" style="width:100%;font-size:12.5px"><thead><tr><th>Coopérative</th><th>Connaissement</th><th>Pesée usine</th><th style="text-align:right">Sacs déclarés → déchargés</th><th style="text-align:right">Poids connaissement</th><th style="text-align:right">Poids usine</th><th style="text-align:right">Écart</th><th style="text-align:right">Dont sacs</th><th style="text-align:right">Reste</th><th></th></tr></thead><tbody>'+lignes+'</tbody></table></div>'
+      : '<div class="hint">Aucun camion avec un écart de ce niveau.</div>')
+    + '</div>';
+}
+function ocEcartsHtml(){ return state.ecartsOuvert ? '<div id="ocEcartsZone">'+ocEcartsCorps()+'</div>' : ''; }
+function ocEcartsRafraichir(){ const z = document.getElementById('ocEcartsZone'); if (!z){ render(); return; } z.innerHTML = ocEcartsCorps(); }
+function ocEcartsBascule(){ state.ecartsOuvert = !state.ecartsOuvert; render(); }
+function ocEcartsFermer(){ state.ecartsOuvert = false; render(); }
+function ocEcartsBasculeTous(on){ state.ecartsTous = !!on; ocEcartsRafraichir(); }
+function ocEcartsOuvrir(){ state.ecartsOuvert = true; ocAllerTracage('dossiers'); }
+function ocEcartsNbAlertes(){ return ocEcartsListe().filter(x=>x.niveau==='anormal' && x.iso>=ECART_ALERTE_DEPUIS).length; }
 // ====================== CAMIONS À TRACER PAR ORDRE D'ARRIVÉE À L'USINE ======================
 // Tous les camions pas encore tracés, toutes coopératives mélangées, dans l'ordre où ils sont arrivés à l'usine (2e pesée du SAIGIC,
 // sinon la 1re). Sert à tracer vers une autre coopérative dans l'ordre, pour que les connaissements créés suivent cet ordre.
@@ -17260,7 +17319,7 @@ function ocOrdreLignes(){
     if (!a || a.refoulee) return;                                   // pas déchargé chez nous (ou refoulé)
     if (!ocATracerSite(a)) return;                                  // usine dont le traçage est à la charge du partenaire
     if (traces.has(c.id+'|'+String(it.code).trim())) return;        // déjà tracé pour de bon
-    L.push({ coop:c, it });
+    L.push({ coop:c, it, a });
   }); });
   L.sort((x,y)=>ocCompareArrivee(x.it, y.it));
   _ocOrdreCache = { sig, achats:state.achats, vus:state.saigicATracer, tr:state.transferts, L };
@@ -17288,6 +17347,7 @@ function ocOrdreCorps(){
       + '<td style="white-space:nowrap">'+(it.arr && it.arr.aff ? '<b>'+esc(it.arr.aff)+'</b>' : '<span class="badge neutral" title="Pas encore pesé à l\'usine : placé à la fin, par date de connaissement">pas encore pesé</span>')+'</td>'
       + '<td><b>'+esc(l.coop.nom)+'</b></td><td>'+esc(it.code)+'</td>'
       + '<td class="num">'+(it.kg>0 ? fmtKg(it.kg) : '—')+'</td><td class="num">'+(it.sacs>0 ? fmtNum(it.sacs) : '—')+'</td>'
+      + '<td class="num">'+ocEcartBadgeHtml(ocEcartConnUsine(l.a))+'</td>'
       + '<td class="hint">'+esc((it.arr && it.arr.usine)||'—')+'</td>'
       + '<td>'+(est ? '<span class="badge warn">prochain</span> ' : '')+'<button class="btn btn-compact" onclick="ocOrdreTracer(\''+escJs(l.coop.id)+'\',\''+escJs(it.cle)+'\')">Tracer</button></td></tr>';
   }).join('');
@@ -17300,7 +17360,7 @@ function ocOrdreCorps(){
     + '<button class="btn btn-primary" '+(prochain?'':'disabled ')+'onclick="ocOrdreProchain()">Tracer le prochain coché'+(nSel ? ' ('+nSel+' coché'+(nSel>1?'s':'')+')' : '')+'</button>'
     + '<span class="hint">'+L.length+' camion'+(L.length>1?'s':'')+' à tracer</span></div>'
     + (L.length ? compteur : '')
-    + (L.length ? '<div style="overflow-x:auto"><table class="data-table" style="width:100%;font-size:12.5px"><thead><tr><th></th><th>Rang</th><th>Arrivée à l\'usine</th><th>Coopérative</th><th>Connaissement</th><th style="text-align:right" title="Poids déclaré sur le connaissement (pas le poids net payé à l\'usine)">Poids connaissement</th><th style="text-align:right">Sacs</th><th>Usine</th><th></th></tr></thead><tbody>'+lignes+'</tbody></table></div>'
+    + (L.length ? '<div style="overflow-x:auto"><table class="data-table" style="width:100%;font-size:12.5px"><thead><tr><th></th><th>Rang</th><th>Arrivée à l\'usine</th><th>Coopérative</th><th>Connaissement</th><th style="text-align:right" title="Poids déclaré sur le connaissement (pas le poids net payé à l\'usine)">Poids connaissement</th><th style="text-align:right">Sacs</th><th style="text-align:right" title="Écart entre le poids du connaissement et le poids pesé à l\'usine">Écart usine</th><th>Usine</th><th></th></tr></thead><tbody>'+lignes+'</tbody></table></div>'
         : '<div class="hint">Aucun camion en attente de traçage.</div>')
     + '</div>';
 }
@@ -22339,11 +22399,12 @@ function renderDossiersTab(){
   const vue = filtre==='atracer' ? A.filter(x=>x.nATracer>0) : A;
   const puce = (n, lib, cls)=>'<div class="ls-k '+(cls||'')+'"><div class="k">'+lib+'</div><div class="v">'+fmtNum(n)+'</div></div>';
   const groupe = 'traitant';
-  let html = ocOrdreHtml() + '<div class="panel"><div class="panel-head"><div><h2>📁 Dossiers de traçabilité</h2>'
+  let html = ocEcartsHtml() + ocOrdreHtml() + '<div class="panel"><div class="panel-head"><div><h2>📁 Dossiers de traçabilité</h2>'
     + '<p style="margin:2px 0 0;color:var(--ink-soft);font-size:13px;max-width:800px">Un dossier par coopérative : tous les n° de sa série (1 à N), ce qui est tracé, simulé (livré ailleurs ou pas encore tracé) ou à tracer. « Tracer avec la simulation » simule d\'abord les numéros précédents pour adapter le tracé à ce qu\'il reste. Ce qui s\'applique à une coopérative vaut pour toutes : une coopérative qui livre chez nous peut aussi livrer ailleurs puis revenir. Regroupés par traitant/usinier.</p></div></div>'
     + '<div class="trc-actions"><label class="btn" style="cursor:pointer" title="Fichier « Demande de connaissements » renvoyé par un traitant (un onglet par coopérative) : les connaissements déchargés chez lui entrent dans la simulation avec leur vrai poids, et la simulation de chaque coopérative concernée est refaite et enregistrée">📥 Importer les connaissements d\'un traitant<input type="file" accept=".xlsx,.xls" style="display:none" onchange="connExtImporter(this)"></label>'
     + (state.connExt && state.connExt.length ? '<span class="hint" style="align-self:center">'+state.connExt.length+' connaissement(s) de traitants importé(s)</span>' : '')
     + '<button class="btn btn-primary" title="Tous les camions pas encore tracés, coopératives mélangées, dans l\'ordre d\'arrivée à l\'usine : pour tracer vers une autre coopérative dans l\'ordre des connaissements" onclick="ocOrdreBascule()">🚚 Ordre d\'arrivée</button>'
+    + '<button class="btn" title="Sacs et poids : connaissement contre pesée à l\'usine, avec signalement des gros écarts" onclick="ocEcartsBascule()">⚖️ Écarts usine'+(ocEcartsNbAlertes() ? ' <span class="badge danger">'+ocEcartsNbAlertes()+'</span>' : '')+'</button>'
     + '<button class="btn" title="Simule, camion par camion, la traçabilité d\'une coopérative en tenant compte des connaissements livrés ailleurs (numéros manquants)" onclick="ocSimOuvrir()">🧮 Simulation libre</button>'
     + (A.some(x=>x.awahusSeul && x.nTrace>0) ? '<button class="btn tr-danger" title="Retire les anciens traçages des connaissements déchargés chez Awahus (après sauvegarde) pour tout retracer avec la simulation" onclick="ocRefaireToutAwahus()">♻ Tout refaire de zéro (Awahus)</button>' : '')
     + '</div></div><div class="doss-corps">'
