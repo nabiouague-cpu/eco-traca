@@ -5788,7 +5788,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-04-737';
+const APP_VERSION = '2026-12-04-738';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -9053,6 +9053,8 @@ async function chargerLiasses(){
   state.liasseCharge = true;
 }
 function liasseCnNorm(s){ const m = String(s||'').toUpperCase().match(/(SC\d{6})-(\d{4})-(?:(\d)-)?0*(\d+)[A-Z]?/); return m ? m[1]+'-'+m[2]+'-'+(m[3]||'2')+'-'+m[4] : ''; }
+// Clé d'une liasse : le numéro lu dans le NOM du fichier fait foi ; la colonne connaissement (écrite par le robot d'inventaire) ne sert qu'en repli. Évite qu'un mauvais numéro écrit par le robot fasse passer des liasses présentes pour manquantes.
+function liasseCleFichier(f){ return liasseCnNorm(f && f.nom) || liasseCnNorm(f && f.connaissement); }
 function liasseTraitantLib(t){ const u = String(t||'').toLowerCase(); if (!u) return '—'; if (u.indexOf('awahus')>=0) return 'AWAHUS'; if (u.indexOf('sitapa')>=0) return 'SITAPA'; if (u.indexOf('bobby')>=0) return 'BOBBY VO'; if (u.indexOf('ecorigine')>=0) return 'ECORIGINE'; if (u.indexOf('touton')>=0) return 'TOUTON'; if (u.indexOf('sucden')>=0) return 'SUCDEN'; return String(t).toUpperCase(); }
 // Client de chaque camion d'après les lots d'usinage (même reconstitution que le dossier RDUE : camions dans l'ordre de pesée, lots par numéro).
 // Un camion qui alimente des lots de deux clients affiche les deux (le plus gros volume d'abord) ; un camion pas encore usiné garde le client de l'achat.
@@ -9097,7 +9099,7 @@ function liasseEtat(){
   const tous = (state.achats||[]).filter(a=>!a.producteur_id && a.connaissement && a.usine_dechargement && (!cid || a.campagne_id===cid));
   // Camions refoulés : pas de liasse à attendre (ni manquante, ni comptée) ; leur numéro reste « connu » pour que un éventuel fichier ne passe pas en « sans camion »
   const achats = tous.filter(a=>!a.refoulee);
-  const parCn = {}; (state.liasseFichiers||[]).forEach(f=>{ const k = liasseCnNorm(f.connaissement||f.nom); if (!k) return; (parCn[k] = parCn[k]||[]).push(f); });
+  const parCn = {}; (state.liasseFichiers||[]).forEach(f=>{ const k = liasseCleFichier(f); if (!k) return; (parCn[k] = parCn[k]||[]).push(f); });
   const infoCamions = liasseClientsParCamion(achats), clientsCamion = infoCamions.clients, cachets = state.liasseCachets || {};
   const bords = state.liasseBordereaux || {};
   const traitants = {}; const vus = new Set(tous.filter(a=>a.refoulee).map(a=>liasseCnNorm(a.connaissement)));
@@ -9115,7 +9117,7 @@ function liasseEtat(){
     T.n++; T[statut]++; if (statut==='present' && !bord) T.sansBord++; if (bordObs) T.bordObs++;
     if (statut==='present'){ if (ca.etat==='attendu' && !cachetRec) T.cachetAFaire++; else if (ca.etat==='niveau' || ca.etat==='mixte') T.niveauManque++; }
   });
-  const orphelins = (state.liasseFichiers||[]).filter(f=>f.source!=='serge' && (!liasseCnNorm(f.connaissement||f.nom) || !vus.has(liasseCnNorm(f.connaissement||f.nom))));
+  const orphelins = (state.liasseFichiers||[]).filter(f=>f.source!=='serge' && (!liasseCleFichier(f) || !vus.has(liasseCleFichier(f))));
   const inventaire = (state.liasseFichiers||[]).reduce((m,f)=>f.vu_le>m?f.vu_le:m, '');
   const som = c=>Object.values(traitants).reduce((t,x)=>t+x[c],0);
   return { traitants, orphelins, inventaire, total:{ n:achats.length, present:som('present'), serge:som('serge'), manquant:som('manquant'), sansBord:som('sansBord'), bordObs:som('bordObs'), cachetAFaire:som('cachetAFaire'), niveauManque:som('niveauManque') } };
@@ -17872,7 +17874,7 @@ function rdueEtape2(){
 function rdueEtape3(){
   if (!state.liasseCharge && !state.liasseChargementLance){ state.liasseChargementLance = true; chargerLiasses().then(()=>render()); }
   const R = rdueRapport(), parCn = {};
-  (state.liasseFichiers||[]).forEach(f=>{ const k = liasseCnNorm(f.connaissement||f.nom); if (k) (parCn[k] = parCn[k]||[]).push(f); });
+  (state.liasseFichiers||[]).forEach(f=>{ const k = liasseCleFichier(f); if (k) (parCn[k] = parCn[k]||[]).push(f); });
   const cnt = { present:0, serge:0, manquant:0 };
   const coops = new Map();
   const rows = R.cams.map(c=>{
@@ -18145,7 +18147,7 @@ async function rdueTelechargerTout(client, formatFiche){
 
     // Connexion OneDrive seulement si des liasses documentaires sont effectivement concernées.
     let graphOk = false;
-    const auMoinsUneLiasse = coops.some(c=>(state.liasseFichiers||[]).some(f=>(cnsParCoop[c.id]||[]).indexOf(liasseCnNorm(f.connaissement||f.nom))>=0));
+    const auMoinsUneLiasse = coops.some(c=>(state.liasseFichiers||[]).some(f=>(cnsParCoop[c.id]||[]).indexOf(liasseCleFichier(f))>=0));
     if (auMoinsUneLiasse){
       if (btn) btn.textContent = 'Connexion OneDrive…';
       try{ await graphJeton(true); graphOk = true; }catch(e){ graphOk = false; }
@@ -18192,7 +18194,7 @@ async function rdueTelechargerTout(client, formatFiche){
       // fois : sert à nommer les liasses ci-dessous ET, étape 3, à aligner le nom de la fiche de
       // traçabilité sur celui de sa liasse (Nabi veut le même nom pour les deux).
       const parCnLia = {};
-      (state.liasseFichiers||[]).filter(f=>f.source!=='serge').forEach(f=>{ const k = liasseCnNorm(f.connaissement||f.nom); if (k) (parCnLia[k]=parCnLia[k]||[]).push(f); });
+      (state.liasseFichiers||[]).filter(f=>f.source!=='serge').forEach(f=>{ const k = liasseCleFichier(f); if (k) (parCnLia[k]=parCnLia[k]||[]).push(f); });
       if (cns.length){
         if (graphOk){
           const vusLia = new Set();
@@ -18375,7 +18377,7 @@ function rdueTelechargerHtml(client){
 function rdueCoopStats(R){
   const coops = new Map();
   R.cams.forEach(c=>{ const id = c.a.cooperative_id || '?'; if (!coops.has(id)) coops.set(id, { nom: rdueCoopNom(c.a), nCam:0, present:0, serge:0, manquant:0 }); coops.get(id).nCam++; });
-  const parCn = {}; (state.liasseFichiers||[]).forEach(f=>{ const k = liasseCnNorm(f.connaissement||f.nom); if (k) (parCn[k] = parCn[k]||[]).push(f); });
+  const parCn = {}; (state.liasseFichiers||[]).forEach(f=>{ const k = liasseCleFichier(f); if (k) (parCn[k] = parCn[k]||[]).push(f); });
   R.cams.forEach(c=>{
     const g = coops.get(c.a.cooperative_id || '?');
     const fs = parCn[liasseCnNorm(c.a.connaissement)]||[];
@@ -18432,7 +18434,7 @@ function rdueVerifCalculer(i){
   }
   if (i===1){
     if (!state.liasseCharge) return { etat:'attention', resume:'Inventaire indisponible', points:["L'inventaire des liasses n'a pas pu être chargé : relance la vérification."], actions:[] };
-    const parCn = {}; (state.liasseFichiers||[]).forEach(f=>{ const k = liasseCnNorm(f.connaissement||f.nom); if (k) (parCn[k] = parCn[k]||[]).push(f); });
+    const parCn = {}; (state.liasseFichiers||[]).forEach(f=>{ const k = liasseCleFichier(f); if (k) (parCn[k] = parCn[k]||[]).push(f); });
     // Un camion est tracé quand ses lignes producteurs existent (la fiche en découle) ; une simulation seule n'est PAS un traçage.
     const stockees = new Set((state.fichesGenerees||[]).concat((state.demandeFichiers||[]).filter(f=>f.type==='product_movements')).map(f=>liasseCnNorm(f.connaissement)).filter(Boolean));
     const traces = new Set((state.achats||[]).filter(a=>a.producteur_id && a.connaissement).map(a=>a.cooperative_id+'|'+liasseCnNorm(a.connaissement)));
