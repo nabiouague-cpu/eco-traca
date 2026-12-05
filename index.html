@@ -5841,7 +5841,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-05-767';
+const APP_VERSION = '2026-12-05-768';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -17346,6 +17346,11 @@ function ocOrdreCorps(){
   const compteur = '<div style="display:flex;gap:22px;flex-wrap:wrap;align-items:baseline;margin:0 0 10px;padding:8px 12px;border:1px solid var(--border);border-radius:8px;background:rgba(255,255,255,.6)">'
     + '<span><span class="hint">Cochés (poids du connaissement)</span> <b style="font-size:15px">'+pluriel(tCoche.n)+' · '+fmtKg(tCoche.kg)+' · '+fmtNum(tCoche.sacs)+' sacs</b></span>'
     + '<span><span class="hint">Reste à cocher</span> <b>'+pluriel(tReste.n)+' · '+fmtKg(tReste.kg)+' · '+fmtNum(tReste.sacs)+' sacs</b></span></div>';
+  const lot = ocLotLire();
+  const barreLot = lot.length ? '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:0 0 10px;padding:9px 12px;border:1px solid rgba(46,160,67,.45);border-radius:8px;background:rgba(46,160,67,.10)">'
+    + '<span>📦 <b>'+lot.length+' dossier'+(lot.length>1?'s':'')+' prêt'+(lot.length>1?'s':'')+'</b> (rangés dans ORIGEN, rien téléchargé) <span class="hint">'+lot.slice(-6).map(e=>esc(e.numero)).join(' · ')+(lot.length>6?' …':'')+'</span></span>'
+    + '<button class="btn btn-primary btn-compact" onclick="ocLotTelecharger()" title="Un seul fichier zip : un dossier par connaissement, avec le connaissement, le ticket de pesée et la fiche de traçabilité">⬇ Télécharger tout le dossier complet</button>'
+    + '<button class="btn btn-compact" onclick="ocLotVider()" title="Vide la liste ; les documents restent rangés dans ORIGEN">Vider la liste</button></div>' : '';
   const lignes = L.map((l, i)=>{
     const k = ocOrdreCle(l), it = l.it, coche = !!sel[k], est = prochain && ocOrdreCle(prochain)===k;
     return '<tr'+(est ? ' style="background:rgba(214,69,65,.08)"' : '')+'><td><input type="checkbox"'+(coche?' checked':'')+' onclick="ocOrdreClic(event,'+i+',this.checked)"></td>'
@@ -17366,6 +17371,7 @@ function ocOrdreCorps(){
     + '<span class="hint" style="display:flex;gap:5px;align-items:center" title="Tape deux rangs, ou clique une case puis Maj + clic sur une autre : tout ce qui est entre est coché">Rangs de <input type="number" min="1" max="'+L.length+'" value="'+esc(state.ordreDe||'')+'" oninput="state.ordreDe=this.value" style="width:62px"> à <input type="number" min="1" max="'+L.length+'" value="'+esc(state.ordreA||'')+'" oninput="state.ordreA=this.value" style="width:62px"> <button class="btn btn-compact" onclick="ocOrdreIntervalle(true)">Cocher</button><button class="btn btn-compact" onclick="ocOrdreIntervalle(false)">Décocher</button></span>'
     + '<button class="btn btn-primary" '+(prochain?'':'disabled ')+'onclick="ocOrdreProchain()">Tracer le prochain coché'+(nSel ? ' ('+nSel+' coché'+(nSel>1?'s':'')+')' : '')+'</button>'
     + '<span class="hint">'+L.length+' camion'+(L.length>1?'s':'')+' à tracer</span></div>'
+    + barreLot
     + (L.length ? compteur : '')
     + (L.length ? '<div style="overflow-x:auto"><table class="data-table" style="width:100%;font-size:12.5px"><thead><tr><th></th><th>Rang</th><th>Arrivée à l\'usine</th><th>Coopérative</th><th>Connaissement</th><th style="text-align:right" title="Poids déclaré sur le connaissement (pas le poids net payé à l\'usine)">Poids connaissement</th><th style="text-align:right">Sacs</th><th style="text-align:right" title="Écart entre le poids du connaissement et le poids pesé à l\'usine">Écart usine</th><th>Usine</th><th></th></tr></thead><tbody>'+lignes+'</tbody></table></div>'
         : '<div class="hint">Aucun camion en attente de traçage.</div>')
@@ -17419,7 +17425,7 @@ function ocOrdreTracer(coopId, cle){
   if (!it){ showToast('Ce camion n\'est plus à tracer : la liste est mise à jour.'); render(); return; }
   ocOuvrirTracerVolume('', 'transfert');
   const pl = state.modal && state.modal.payload; if (!pl) return;
-  pl.origCoopId = coopId; Object.assign(pl, ocTvPrefillItem(it, coopId), { srcCle: it.cle });
+  pl.origCoopId = coopId; pl.viaListe = true; Object.assign(pl, ocTvPrefillItem(it, coopId), { srcCle: it.cle });
   ocTvRedessiner();
 }
 function ocTvItemParCle(coopId, cle){ return cle ? ocTvCandidats(coopId).find(x=>x.cle===cle) || null : null; }
@@ -17576,11 +17582,11 @@ function ocTracageAutoDernierNumero(coopId, prefixe){
   let max = 0; (state.achats||[]).forEach(a=>{ if (a.cooperative_id===coopId && prefixe && String(a.connaissement||'').indexOf(prefixe)===0){ const n = parseInt(String(a.connaissement).slice(prefixe.length), 10); if (n>max) max = n; } });
   return max;
 }
-async function ocTracageAutoOuvrir(){
+async function ocTracageAutoOuvrir(viaListe){
   const tr = ocTracageCourant(); if (!tr){ showToast('Aucun traçage en cours.'); return; }
   if (!tr.origine){ showToast("Ce traçage n'a pas de connaissement d'origine (A) : utilise « Importer et générer »."); return; }
   const A = await ocTracageDonneesA(tr);
-  state.modal = { type:'ocTracageAuto', payload:{ A, coopId:tr.coopId } }; render();
+  state.modal = { type:'ocTracageAuto', payload:{ A, coopId:tr.coopId, viaListe: !!viaListe } }; render();
 }
 // Clients proposés dans la fenêtre : les 4 clients d'ECORIGINE (ACT, Cargill, Sucden, Touton) toujours présents, plus tout autre client déjà connu (contrats, ventes, suivi des achats, camions) ; « Autre client » ouvre un champ libre.
 // ACT s'affiche « ACT » et s'enregistre sous le nom déjà utilisé pour ses camions (« ACT-CARGILL ») ; Cargill (contrats propres de Cargill) est un client distinct.
@@ -17631,6 +17637,7 @@ async function ocTracageAutoLancer(){
   if (!client){ showToast('Indique le client chez qui va ce volume.'); return; }
   if ((formatFiche==='cargill' || formatFiche==='deux') && ['act','cargill'].indexOf(ccClefClient(client))<0){ showToast('Le format Cargill est réservé aux clients ACT et Cargill : choisis l\'un des deux comme client, ou le format normal.'); return; }
   const natureCamion = (document.querySelector('input[name="tauNature"]:checked')||{}).value === 'ordinaire' ? 'ordinaire' : 'certifie';
+  const garderLot = !!(document.getElementById('tauLot')||{}).checked;   // ranger dans ORIGEN et télécharger plus tard, tout d'un coup
   tr.natureCamion = natureCamion; try{ ocTracageSauver(tr); }catch(e){}
   _ocAutoEnCours = true;
   try{
@@ -17655,9 +17662,14 @@ async function ocTracageAutoLancer(){
     const fiches = [], echecsFiche = [];
     if (formatFiche!=='cargill'){ try{ fiches.push(await ocFicheNormaleConstruire(tr.coopId, numero, client)); }catch(e){ echecsFiche.push('normale : '+(e && e.message ? e.message : e)); } }
     if (formatFiche!=='normal'){ try{ fiches.push(await ocConstruireFicheCargill(tr.coopId, numero)); }catch(e){ echecsFiche.push('Cargill : '+(e && e.message ? e.message : e)); } }
-    let dl = null; try{ dl = await ocTelechargerConnaissementEtTicket(numero, r.html, rt.ok ? rt.fichier : null, fiches); }catch(e){ showToast('Connaissement enregistré, mais le téléchargement groupé a échoué : '+(e && e.message ? e.message : e), 'error'); }
+    let dl = null, lotInfo = null;
+    if (garderLot){
+      try{ lotInfo = await ocLotAjouter(tr.coopId, numero, r.html, rt.ok ? rt.fichier : null, fiches, { client, kg: tr.volumeKg, sacs: tr.nbSacs }); }
+      catch(e){ showToast('Connaissement enregistré, mais le rangement du dossier a échoué : '+(e && e.message ? e.message : e)+'. Téléchargement direct à la place.', 'error'); }
+    }
+    if (!lotInfo){ try{ dl = await ocTelechargerConnaissementEtTicket(numero, r.html, rt.ok ? rt.fichier : null, fiches); }catch(e){ showToast('Connaissement enregistré, mais le téléchargement groupé a échoué : '+(e && e.message ? e.message : e), 'error'); } }
     render();
-    showToast('Connaissement '+numero+' généré'+(rt.ok ? ', ticket de pesée établi' : '. Ticket : '+rt.raison)+(fiches.length ? ', fiche de traçabilité '+fiches.length+' fichier(s)' : '')+(echecsFiche.length ? ' — fiche non faite ('+echecsFiche.join(' ; ')+')' : '')+(clientOk ? ', client « '+client+' » enregistré' : ', client non enregistré')+(dl ? ' — un seul fichier : '+dl.nomZip+(dl.pdfOk ? '.' : ' (connaissement en HTML : le PDF n\'a pas pu être fait).') : '.'), rt.ok && dl && !echecsFiche.length && clientOk ? 'success' : '');
+    showToast('Connaissement '+numero+' généré'+(rt.ok ? ', ticket de pesée établi' : '. Ticket : '+rt.raison)+(fiches.length ? ', fiche de traçabilité '+fiches.length+' fichier(s)' : '')+(echecsFiche.length ? ' — fiche non faite ('+echecsFiche.join(' ; ')+')' : '')+(clientOk ? ', client « '+client+' » enregistré' : ', client non enregistré')+(lotInfo ? ' — dossier rangé dans ORIGEN, rien téléchargé : '+lotInfo.n+' camion'+(lotInfo.n>1?'s':'')+' dans la liste. Trace les suivants, puis « Télécharger tout le dossier complet ».' : (dl ? ' — un seul fichier : '+dl.nomZip+(dl.pdfOk ? '.' : ' (connaissement en HTML : le PDF n\'a pas pu être fait).') : '.')), rt.ok && (dl || lotInfo) && !echecsFiche.length && clientOk ? 'success' : '');
   }catch(e){ showToast('Génération automatique impossible : '+(e && e.message ? e.message : e), 'error'); }
   finally{ _ocAutoEnCours = false; }
 }
@@ -17690,6 +17702,54 @@ async function ocTelechargerConnaissementEtTicket(numero, htmlConn, ticket, fich
   telechargerBlob(await zip.generateAsync({ type:'blob', compression:'DEFLATE' }), nomZip);
   return { nomZip, pdfOk, avecTicket: !!(ticket && ticket.blob) };
 }
+// ---- Lot de dossiers : quand Nabi trace une liste de camions, on ne télécharge rien camion par camion. Le connaissement (PDF), le ticket de
+// pesée et la ou les fiches de chaque camion sont rangés dans ORIGEN (documents-coop/<coopérative>/dossiers_connaissement/<n°>/), la liste du
+// lot est gardée dans le navigateur, et UN SEUL téléchargement (zip, un dossier par connaissement) se fait quand la liste est finie.
+const OC_LOT_CLE = 'origenLotDossiers';
+function ocLotLire(){ try{ const l = JSON.parse(localStorage.getItem(OC_LOT_CLE)||'[]'); return Array.isArray(l) ? l : []; }catch(e){ return []; } }
+function ocLotEcrire(l){ try{ localStorage.setItem(OC_LOT_CLE, JSON.stringify(l)); }catch(e){} }
+const ocLotDossierNom = numero=>String(numero).replace(/[^A-Za-z0-9_-]+/g,'_');
+async function ocLotAjouter(coopId, numero, htmlConn, ticket, fiches, meta){
+  const propre = ocLotDossierNom(numero), base = coopId+'/dossiers_connaissement/'+propre+'/', fichiers = [];
+  const deposer = async (nom, blob, type)=>{
+    const path = base+assainirNomFichier(nom);
+    const up = await supabaseClient.storage.from('documents-coop').upload(path, blob, { upsert:true, contentType:type||blob.type||'application/octet-stream' });
+    if (up.error) throw new Error(nom+' : '+up.error.message);
+    fichiers.push({ path, nom });
+  };
+  let pdfOk = true, pdf = null;
+  try{ pdf = await ocConnaissementPdfBlob(htmlConn); }catch(e){ pdfOk = false; console.warn('PDF du connaissement impossible, HTML mis à la place :', e && e.message); }
+  if (pdf) await deposer('Connaissement_'+propre+'.pdf', pdf, 'application/pdf');
+  else await deposer('Connaissement_'+propre+'.html', new Blob([htmlConn], { type:'text/html' }), 'text/html');
+  if (ticket && ticket.blob) await deposer(ticket.nomFichier, ticket.blob);
+  for (const f of (fiches||[])){ if (f && f.blob) await deposer(f.nomFichier, f.blob); }
+  const c = coopById(coopId), lot = ocLotLire().filter(e=>!(e.coopId===coopId && e.numero===numero));
+  lot.push({ coopId, coopNom: c ? c.nom : '', numero, client: (meta && meta.client) || '', kg: (meta && meta.kg) || 0, sacs: (meta && meta.sacs) || 0, le: new Date().toISOString(), fichiers });
+  ocLotEcrire(lot);
+  return { n: lot.length, pdfOk, avecTicket: !!(ticket && ticket.blob), nbFichiers: fichiers.length };
+}
+let _ocLotEnCours = false;
+async function ocLotTelecharger(){
+  if (_ocLotEnCours) return;
+  const lot = ocLotLire(); if (!lot.length){ showToast('Aucun dossier dans la liste.'); return; }
+  _ocLotEnCours = true; showToast('Préparation du fichier : '+lot.length+' dossier'+(lot.length>1?'s':'')+'…');
+  try{
+    const zip = new JSZip(), ko = []; let nb = 0;
+    for (const e of lot){
+      const dossier = ocLotDossierNom(e.numero);
+      for (const f of e.fichiers||[]){
+        let r = null; try{ r = await supabaseClient.storage.from('documents-coop').download(f.path); }catch(x){}
+        if (!r || r.error || !r.data){ ko.push(e.numero+' : '+f.nom); continue; }
+        zip.file(dossier+'/'+f.nom, r.data); nb++;
+      }
+    }
+    if (!nb){ showToast('Téléchargement impossible : aucun document lu dans le stockage.', 'error'); return; }
+    telechargerBlob(await zip.generateAsync({ type:'blob', compression:'DEFLATE' }), 'Dossiers_connaissements_'+new Date().toISOString().slice(0,10)+'_'+lot.length+'_camion'+(lot.length>1?'s':'')+'.zip');
+    showToast(lot.length+' dossier'+(lot.length>1?'s':'')+' téléchargé'+(lot.length>1?'s':'')+' en un seul fichier ('+nb+' documents, un dossier par connaissement)'+(ko.length ? ' — non lus : '+ko.join(' ; ') : '')+'.', ko.length ? 'error' : 'success');
+  }catch(e){ showToast('Téléchargement groupé impossible : '+(e && e.message ? e.message : e), 'error'); }
+  finally{ _ocLotEnCours = false; }
+}
+function ocLotVider(){ ocLotEcrire([]); showToast('Liste vidée. Les documents restent rangés dans ORIGEN.'); render(); }
 // Données de la fiche de pesée de A, lues sur le SAIGIC (achats.pesee_detail), au format des champs du ticket : bordereau, dates et heures
 // d'entrée/sortie, poids du pont, sacs, analyses, fiche CQ, grade. C'est ce qu'on reporte à l'identique sur le ticket de B (seuls le nom de la
 // coopérative, son agrément et le n° de connaissement changent). Un champ que le SAIGIC ne donne pas reste vide : rien n'est inventé.
@@ -17775,6 +17835,7 @@ function ocTracageAutoModalHtml(){
     + '<label class="field" id="tauClientNouveauChamp" style="margin:6px 0 0;display:none">Nom du client<input type="text" id="tauClientNouveau" placeholder="Nom du client"></label>'
     + '<p class="hint" style="margin:4px 0 0;">La fiche choisie est mise dans le même fichier zip que le connaissement et le ticket. Le format Cargill va avec les clients ACT et Cargill.</p>'
     + (dernier ? '<p class="hint" style="margin:4px 0 0;">Numéro d\'ordre proposé : <b>'+(dernier+1)+'</b> (suite du dernier enregistré, '+dernier+'). Tu peux le modifier.</p>' : '<p class="hint" style="margin:4px 0 0;">Premier connaissement de cette coopérative : choisis le numéro. Les suivants seront proposés dans l\'ordre.</p>')
+    + '<label style="display:flex;gap:8px;align-items:flex-start;margin:12px 0 0;cursor:pointer;font-size:13.5px"><input type="checkbox" id="tauLot"'+((m.payload.viaListe || ocLotLire().length) ? ' checked' : '')+' style="margin-top:3px"><span><b>Ne rien télécharger maintenant</b> : ranger le dossier dans ORIGEN et tout télécharger d\'un coup quand la liste est finie.'+(ocLotLire().length ? ' <span class="hint">('+ocLotLire().length+' déjà dans la liste)</span>' : '')+'</span></label>'
     + '<div class="actions"><button type="button" class="btn" onclick="closeModal()">Plus tard</button><button type="button" class="btn btn-primary" onclick="ocTracageAutoLancer()">⚡ Générer connaissement + ticket</button></div>'
     + '</div></div>';
 }
@@ -22431,7 +22492,7 @@ function renderDossiersTab(){
     + '<p style="margin:2px 0 0;color:var(--ink-soft);font-size:13px;max-width:800px">Un dossier par coopérative : tous les n° de sa série (1 à N), ce qui est tracé, simulé (livré ailleurs ou pas encore tracé) ou à tracer. « Tracer avec la simulation » simule d\'abord les numéros précédents pour adapter le tracé à ce qu\'il reste. Ce qui s\'applique à une coopérative vaut pour toutes : une coopérative qui livre chez nous peut aussi livrer ailleurs puis revenir. Regroupés par traitant/usinier.</p></div></div>'
     + '<div class="trc-actions"><label class="btn" style="cursor:pointer" title="Fichier « Demande de connaissements » renvoyé par un traitant (un onglet par coopérative) : les connaissements déchargés chez lui entrent dans la simulation avec leur vrai poids, et la simulation de chaque coopérative concernée est refaite et enregistrée">📥 Importer les connaissements d\'un traitant<input type="file" accept=".xlsx,.xls" style="display:none" onchange="connExtImporter(this)"></label>'
     + (state.connExt && state.connExt.length ? '<span class="hint" style="align-self:center">'+state.connExt.length+' connaissement(s) de traitants importé(s)</span>' : '')
-    + '<button class="btn btn-primary" title="Tous les camions pas encore tracés, coopératives mélangées, dans l\'ordre d\'arrivée à l\'usine : pour tracer vers une autre coopérative dans l\'ordre des connaissements" onclick="ocOrdreBascule()">🚚 Ordre d\'arrivée</button>'
+    + '<button class="btn btn-primary" title="Tous les camions pas encore tracés, coopératives mélangées, dans l\'ordre d\'arrivée à l\'usine : pour tracer vers une autre coopérative dans l\'ordre des connaissements" onclick="ocOrdreBascule()">🚚 Ordre d\'arrivée'+(ocLotLire().length ? ' <span class="badge ok">'+ocLotLire().length+' prêt'+(ocLotLire().length>1?'s':'')+'</span>' : '')+'</button>'
     + '<button class="btn" title="Sacs et poids : connaissement contre pesée à l\'usine, avec signalement des gros écarts" onclick="ocEcartsBascule()">⚖️ Écarts usine'+(ocEcartsNbAlertes() ? ' <span class="badge danger">'+ocEcartsNbAlertes()+'</span>' : '')+'</button>'
     + '<button class="btn" title="Simule, camion par camion, la traçabilité d\'une coopérative en tenant compte des connaissements livrés ailleurs (numéros manquants)" onclick="ocSimOuvrir()">🧮 Simulation libre</button>'
     + (A.some(x=>x.awahusSeul && x.nTrace>0) ? '<button class="btn tr-danger" title="Retire les anciens traçages des connaissements déchargés chez Awahus (après sauvegarde) pour tout retracer avec la simulation" onclick="ocRefaireToutAwahus()">♻ Tout refaire de zéro (Awahus)</button>' : '')
@@ -22957,7 +23018,7 @@ async function submitTracerVolumeDirecte(){
     if (!proposerFormat && !transfertAuto) ocTelechargerBlob(fiche.blob, fiche.nomFichier);
     if (retour){ _dossCache = null; ocRetourApresTracage(retour); } else closeModal();
     if (proposerFormat) ocFormatFicheProposer([{ coopId, code:entete.numero }], fiche);   // le format (normal / Cargill) se choisit avant tout téléchargement
-    if (transfertAuto) await ocTracageAutoOuvrir();
+    if (transfertAuto) await ocTracageAutoOuvrir(!!pl.viaListe);
     showToast(resultat.nbUtilises+' producteur(s) · '+fmtKg(volumeKg)+' · '+nbSacs+' sacs : achats enregistrés'+(rangee && rangee.path ? ', fiche rangée dans le dossier Fiches de traçabilité' : ' (fiche non rangée dans le dossier : '+(rangee && rangee.erreur ? rangee.erreur : 'erreur')+')')+(transfertAuto ? ' — saisis le n° de connaissement de B.' : (proposerFormat ? ' — choisis le format de téléchargement.' : ', fiche téléchargée.'))
       + (resultat.nbUtilises!==nbProd ? ' (nombre de producteurs ajusté de '+nbProd+' à '+resultat.nbUtilises+' pour respecter les plafonds)' : ''), 'success');
   } finally {
