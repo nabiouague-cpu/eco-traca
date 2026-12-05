@@ -5841,7 +5841,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-05-769';
+const APP_VERSION = '2026-12-05-770';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -22860,11 +22860,20 @@ function ocBoutonTracerVolume(coopId){
   return '<button class="btn btn-primary" onclick="ocOuvrirTracerVolume(\''+esc(coopId||'')+'\')">Tracer un volume</button>';
 }
 // Texte d'information de la fenetre : producteurs eligibles et marge sous le plafond de 70 %.
+// Situation du potentiel au niveau de la COOPÉRATIVE (pas producteur par producteur : le tableau des producteurs montre déjà ceux qui approchent de leur plafond).
+function ocPotentielCoop(coopId, campagneId, V){
+  const prods = (state.producteurs||[]).filter(p=>p.cooperative_id===coopId && p.farm_id);
+  const pot = prods.reduce((s,p)=>s+(potentiel(p)||0), 0);
+  const elig = ocProducteursEligibles(coopId, campagneId, 'principale');
+  const marge = elig.reduce((s,e)=>s+Math.floor(e.remaining), 0), plafond = pot*PLAFOND_PRINCIPALE;
+  const utilise = Math.max(0, plafond-marge), apres = Math.max(0, marge-(Number(V)||0));
+  const pc = x=>pot>0 ? Math.round(1000*x/pot)/10 : 0;
+  return { pot, plafond, marge, utilise, nElig: elig.length, pctUtilise: pc(utilise), pctReste: pc(marge), pctResteApres: pc(apres), margeApres: apres };
+}
 function ocTvTexteInfo(coopId, campagneId){
   if (!coopId || !campagneId || coopId==='all' || campagneId==='all') return 'Choisis la coopérative et la campagne.';
-  const elig = ocProducteursEligibles(coopId, campagneId, 'principale');
-  const marge = elig.reduce((s,e)=>s+Math.floor(e.remaining), 0), cap = elig.reduce((s,e)=>s+ocCapProd(e.remaining), 0);
-  return fmtNum(elig.length)+' producteur(s) éligible(s), marge disponible : '+fmtKg(marge)+' (période principale, plafond 70 %, camions simulés déduits). Chacun ne reçoit au plus que 1/'+OC_LIVRAISONS_MIN+' de sa marge (pour pouvoir livrer '+OC_LIVRAISONS_MIN+' fois avant 70 % : capacité '+fmtKg(cap)+') ; quand le potentiel approche de 70 %, cette part grandit pour qu\'on puisse tracer jusqu\'au bout (marge totale '+fmtKg(marge)+').';
+  const c = ocPotentielCoop(coopId, campagneId);
+  return 'Potentiel de la coopérative utilisé : '+String(c.pctUtilise).replace('.',',')+' % (plafond autorisé : 70 %). Il reste '+String(c.pctReste).replace('.',',')+' % du potentiel, soit '+fmtKg(c.marge)+' (période principale, camions simulés déduits) ; '+fmtNum(c.nElig)+' producteur(s) ont encore de la marge.';
 }
 // Calcul avant validation : combien de producteurs faut-il pour que chacun garde la possibilité de livrer au moins 6 fois ?
 function ocTvAnalyseProd(coopId, campagneId, V){
@@ -22898,9 +22907,10 @@ function ocTvProdInfoHtml(coopId, campagneId, V, n){
   if (an.aucun) return ocTvLimiteHtml(null, V);
   if (V>an.capTot) return ocTvLimiteHtml(an, V);
   const mini = Math.min(an.besoin, an.nElig);
-  const note = an.fois<OC_LIVRAISONS_MIN ? '<br><span style="color:#b36b00">ℹ Le potentiel approche de 70 % : chaque producteur ne pourra livrer qu\'environ '+an.fois+' fois de plus (au lieu de '+OC_LIVRAISONS_MIN+'). C\'est accepté pour pouvoir tracer jusqu\'à 70 %.</span>' : '';
-  if (n>=mini && n>0) return '<span style="color:#1e8449">✔ '+fmtNum(n)+' producteur(s) : le volume sera réparti selon la capacité de chacun (part aléatoire), et chacun pourra livrer au moins '+an.fois+' fois avant 70 %. Clique sur « Tester » pour voir la répartition.</span>'+note;
-  return '<span style="color:#b36b00">⚠ '+(n>0 ? fmtNum(n)+' producteur(s) ne suffisent pas pour que chacun puisse livrer au moins '+an.fois+' fois avant 70 %. ' : '')+'Je propose <b>'+fmtNum(mini)+' producteurs</b>. </span>'
+  const pc = ocPotentielCoop(coopId, campagneId, V), vir = x=>String(x).replace('.',',');
+  const note = '<br><span class="hint" style="margin:0">Coopérative : '+vir(pc.pctUtilise)+' % du potentiel utilisé ; après ce camion il restera '+vir(pc.pctResteApres)+' % (plafond 70 %), soit '+fmtKg(pc.margeApres)+'.</span>';
+  if (n>=mini && n>0) return '<span style="color:#1e8449">✔ '+fmtNum(n)+' producteur(s) : le volume sera réparti selon la capacité de chacun (part aléatoire), sans dépasser le plafond de chacun. Clique sur « Tester » pour voir la répartition.</span>'+note;
+  return '<span style="color:#b36b00">⚠ '+(n>0 ? fmtNum(n)+' producteur(s) ne suffisent pas pour répartir ce volume. ' : '')+'Je propose <b>'+fmtNum(mini)+' producteurs</b>. </span>'
     + '<button type="button" class="btn btn-primary btn-compact" onclick="ocTvUtiliserNb('+mini+')">Utiliser '+fmtNum(mini)+'</button>';
 }
 var _tvTest = null;
@@ -22920,7 +22930,7 @@ function ocTvTester(){
   if (!d1 || !d2) return err('Renseigne la date de début et la date de fin.');
   if (d2<d1) return err('La date de fin doit être postérieure à la date de début.');
   const an = ocTvAnalyseProd(coopId, campagneId, V);
-  if (an && !an.aucun && nb<Math.min(an.besoin, an.nElig)) return err('Trop peu de producteurs pour que chacun puisse livrer '+an.fois+' fois : il en faut au moins '+Math.min(an.besoin, an.nElig)+'.');
+  if (an && !an.aucun && nb<Math.min(an.besoin, an.nElig)) return err('Trop peu de producteurs pour répartir ce volume : il en faut au moins '+Math.min(an.besoin, an.nElig)+'.');
   const eligT = ocProducteursEligibles(coopId, campagneId, 'principale'), remMap = new Map(eligT.map(e=>[e.p.farm_id, e.remaining]));
   const res = ocAllouerVolume(eligT, V, nb);
   if (res.error) return err(res.error);
@@ -22949,7 +22959,8 @@ function ocTvTester(){
     + '<div style="margin-top:8px;font-size:12.5px">'
     + ok(totKg===V, 'Volume total : '+fmtNum(totKg)+' kg sur '+fmtNum(V)+' demandés')
     + ok(totSacs===sacs, 'Sacs : '+fmtNum(totSacs)+' sur '+fmtNum(sacs)+' demandés')
-    + ok(minFois>=Math.max(1, res.fois||OC_LIVRAISONS_MIN), 'Chaque producteur peut livrer au moins '+Math.max(1, res.fois||OC_LIVRAISONS_MIN)+' fois avant 70 %'+((res.fois||OC_LIVRAISONS_MIN)<OC_LIVRAISONS_MIN ? ' (assoupli de '+OC_LIVRAISONS_MIN+' pour pouvoir tracer jusqu\'à 70 %)' : '')+' (minimum constaté : '+fmtNum(minFois)+')')
+    + ok(minFois>=1, 'Aucun producteur ne dépasse son plafond de 70 %')
+    + (function(){ const pc = ocPotentielCoop(coopId, campagneId, V), vir = x=>String(x).replace('.',','); return '<div class="hint" style="margin:2px 0 0">Coopérative : '+vir(pc.pctUtilise)+' % du potentiel utilisé ; après ce camion il restera '+vir(pc.pctResteApres)+' % (plafond 70 %), soit '+fmtKg(pc.margeApres)+'.</div>'; })()
     + ok(new Set(lignes.map(l=>l.a.p.farm_id)).size===lignes.length, 'Aucun producteur en double')
     + '</div><div class="hint" style="margin:6px 0 0">Cet aperçu est celui qui sera généré si tu ne changes rien. Pour un autre tirage, clique à nouveau sur « Tester ».</div></div>';
 }
