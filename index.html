@@ -5841,7 +5841,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-05-798';
+const APP_VERSION = '2026-12-05-799';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -13715,8 +13715,13 @@ async function livrDemandeClasseur(coops, etiquette, campNom){
   await qcTelechargerClasseur(wb, 'Demande_connaissements_'+String(etiquette).replace(/[^A-Za-z0-9]+/g,'_')+'_'+String(campNom).replace(/[^A-Za-z0-9]+/g,'_')+'_'+new Date().toISOString().slice(0,10)+'.xlsx');
   showToast('Modèle de demande téléchargé ('+coops.length+' coopérative'+(coops.length>1?'s':'')+').', 'success');
 }
-// ---- Modèle de demande pour une coopérative qui n'a rien à voir avec nos traitants : elle le remplit, puis on importe le fichier ----
-function ocModeleCoopOuvrir(){ state.modal = { type:'ocModeleCoop', payload:{ q:'', sel:new Set() } }; render(); }
+// ---- Modèle de demande : un seul bouton, un seul formulaire — « pour un traitant » ou « pour une coopérative » (sans lien avec nos traitants) ----
+function ocModeleCoopOuvrir(){
+  const camp = (state.campagneFilter && state.campagneFilter!=='all') ? state.campagneFilter : '';
+  state.modal = { type:'ocModeleCoop', payload:{ mode:'traitant', camp, traitant:'', q:'', sel:new Set() } }; render();
+}
+function ocModeleMode(m){ const pl = state.modal && state.modal.payload; if (!pl) return; pl.mode = m; render(); }
+function ocModeleTraitant(v){ const pl = state.modal && state.modal.payload; if (pl) pl.traitant = v; }
 function ocModeleCoopListeHtml(){
   const pl = state.modal && state.modal.payload; if (!pl) return '';
   const q = stripAccents(pl.q||'').toLowerCase().trim();
@@ -13727,20 +13732,34 @@ function ocModeleCoopListeHtml(){
 function ocModeleCoopFiltre(v){ const pl = state.modal && state.modal.payload; if (!pl) return; pl.q = v; const e = document.getElementById('mc-liste'); if (e) e.innerHTML = ocModeleCoopListeHtml(); }
 function ocModeleCoopCoche(id, on){ const pl = state.modal && state.modal.payload; if (!pl) return; if (on) pl.sel.add(id); else pl.sel.delete(id); const b = document.getElementById('mc-n'); if (b) b.textContent = pl.sel.size; }
 function renderModeleCoopModal(m){
-  const pl = m.payload;
-  return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal"><h3>Modèle de demande pour une coopérative</h3><div id="modal-fields">'
-    + '<div class="hint" style="margin-bottom:8px">Pour une coopérative qui ne passe par aucun de nos traitants : elle remplit le classeur avec ses connaissements, puis tu importes le fichier ici (« 📥 Importer le fichier d\'un traitant »). Un onglet par coopérative cochée.</div>'
-    + '<input type="search" placeholder="Chercher une coopérative (nom ou n° CCC)…" oninput="ocModeleCoopFiltre(this.value)" style="width:100%;margin-bottom:8px;padding:8px 10px;border:1px solid var(--line,#D5DDD9);border-radius:8px">'
-    + '<div id="mc-liste" style="max-height:44vh;overflow:auto;border:1px solid var(--line,#D5DDD9);border-radius:10px;padding:6px 8px">'+ocModeleCoopListeHtml()+'</div>'
-    + '<div class="hint" style="margin-top:6px"><b id="mc-n">'+pl.sel.size+'</b> coopérative(s) cochée(s).</div>'
+  const pl = m.payload, trait = pl.mode==='traitant';
+  let corps;
+  if (trait){
+    const d = livrExpDonnees(pl.camp);
+    corps = '<div class="hint" style="margin-bottom:6px">Un onglet par coopérative qui décharge chez ce traitant, à lui faire remplir avec ses connaissements.</div>'
+      + (d.traitants.length ? d.traitants.map(x=>'<label style="display:flex;gap:8px;align-items:center;padding:6px 4px;cursor:pointer"><input type="radio" name="mt_tr" '+(pl.traitant===x.nom?'checked':'')+' onchange="ocModeleTraitant(\''+escJs(x.nom)+'\')"><span><b>'+esc(x.nom)+'</b></span></label>').join('') : '<div class="hint">Aucun traitant trouvé pour cette campagne.</div>');
+    corps = '<div style="max-height:44vh;overflow:auto;border:1px solid var(--line,#D5DDD9);border-radius:10px;padding:6px 8px">'+corps+'</div>';
+  } else {
+    corps = '<div class="hint" style="margin-bottom:6px">Pour une coopérative qui ne passe par aucun de nos traitants : elle remplit le classeur, puis tu l\'importes avec « 📥 Importer le fichier d\'un traitant ». Un onglet par coopérative cochée.</div>'
+      + '<input type="search" placeholder="Chercher une coopérative (nom ou n° CCC)…" oninput="ocModeleCoopFiltre(this.value)" style="width:100%;margin-bottom:8px;padding:8px 10px;border:1px solid var(--line,#D5DDD9);border-radius:8px">'
+      + '<div id="mc-liste" style="max-height:40vh;overflow:auto;border:1px solid var(--line,#D5DDD9);border-radius:10px;padding:6px 8px">'+ocModeleCoopListeHtml()+'</div>'
+      + '<div class="hint" style="margin-top:6px"><b id="mc-n">'+pl.sel.size+'</b> coopérative(s) cochée(s).</div>';
+  }
+  return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal"><h3>Modèle de demande de connaissements</h3><div id="modal-fields">'
+    + '<div style="display:flex;gap:16px;margin:4px 0 10px;flex-wrap:wrap"><label style="cursor:pointer"><input type="radio" name="mt_mode" '+(trait?'checked':'')+' onchange="ocModeleMode(\'traitant\')"> Pour un traitant</label><label style="cursor:pointer"><input type="radio" name="mt_mode" '+(!trait?'checked':'')+' onchange="ocModeleMode(\'coop\')"> Pour une coopérative</label></div>'
+    + corps
     + '</div><div class="actions"><button class="btn" onclick="closeModal()">Annuler</button><button class="btn btn-primary" onclick="ocModeleCoopLancer()">⬇ Télécharger le modèle (Excel)</button></div></div></div>';
 }
 async function ocModeleCoopLancer(){
   const pl = state.modal && state.modal.type==='ocModeleCoop' ? state.modal.payload : null; if (!pl) return;
+  if (pl.mode==='traitant'){
+    if (!pl.traitant){ showToast('Choisis un traitant.', 'error'); return; }
+    const camp = pl.camp, traitant = pl.traitant; closeModal();
+    await livrDemandeTraitantExporter(camp, traitant); return;
+  }
   const coops = (state.cooperatives||[]).filter(c=>pl.sel.has(c.id)).sort((x,y)=>String(x.nom).localeCompare(String(y.nom),'fr'));
   if (!coops.length){ showToast('Coche au moins une coopérative.', 'error'); return; }
-  closeModal();
-  const camp = (state.campagneFilter && state.campagneFilter!=='all') ? state.campagneFilter : '';
+  const camp = pl.camp; closeModal();
   await livrDemandeClasseur(coops, 'Direct', camp ? lotsCampagneNom(camp) : 'toutes campagnes');
 }
 async function livrExportLancer(){
@@ -19976,7 +19995,7 @@ function ocPartenaireHtml(){
   const imp = '<label class="btn btn-primary" style="cursor:pointer" title="Fichier « Demande de connaissements » renvoyé par un traitant (un onglet par coopérative)">📥 Importer le fichier d\'un traitant<input type="file" accept=".xlsx,.xls" style="display:none" onchange="connExtImporter(this)"></label>';
   let h = '<div class="panel"><div class="panel-head"><div><h2>🤝 Traçage pour coopératives partenaires</h2>'
     + '<p style="margin:2px 0 0;color:var(--ink-soft);font-size:13px;max-width:860px">Importe le fichier du traitant : ORIGEN reconnaît les coopératives et leurs camions. <b>Même client final que nous</b> (ex. Cargill via Awahus) : traçage réel, fiches à lui transmettre. <b>Livré ailleurs</b> : simulation hors de nos volumes, pour vérifier la marge qui reste sous les 70 % du potentiel, avec des fiches neutres (sans logo ni client). Ici, jamais de liasse ni de cachet : uniquement les fiches de traçabilité.</p></div>'
-    + '<div class="trc-actions"><button type="button" class="btn" onclick="ocPartenaireBascule()">← Retour au traçage</button><button type="button" class="btn" style="background:#1F5FA8;color:#fff;border-color:#1F5FA8;font-weight:700;" title="Classeur vide à envoyer au traitant : un onglet par coopérative, à remplir avec ses connaissements" onclick="ocPartenaireModele()">⬇ Modèle pour un traitant</button><button type="button" class="btn" style="background:#1F5FA8;color:#fff;border-color:#1F5FA8;font-weight:700;" title="Classeur vide pour une coopérative qui n\'a rien à voir avec nos traitants : elle le remplit, puis on l\'importe" onclick="ocModeleCoopOuvrir()">⬇ Modèle pour une coopérative</button>'+imp+(G.length ? '<span class="hint" style="align-self:center">'+(state.connExt||[]).length+' connaissement(s) importé(s)</span>' : '')+'</div></div>';
+    + '<div class="trc-actions"><button type="button" class="btn" onclick="ocPartenaireBascule()">← Retour au traçage</button><button type="button" class="btn" style="background:#1F5FA8;color:#fff;border-color:#1F5FA8;font-weight:700;" title="Classeur vide à faire remplir : par un traitant (un onglet par coopérative) ou par une coopérative sans lien avec nos traitants" onclick="ocModeleCoopOuvrir()">⬇ Télécharger le modèle de demande</button>'+imp+(G.length ? '<span class="hint" style="align-self:center">'+(state.connExt||[]).length+' connaissement(s) importé(s)</span>' : '')+'</div></div>';
   if (!G.length) return h + '<div class="hint" style="padding:6px 18px 18px">Aucun fichier de traitant importé pour l\'instant.</div></div>';
   const tc = G.reduce((t,g)=>t+g.items.length,0), tk = G.reduce((t,g)=>t+g.kg,0);
   const puce = (n, lib)=>'<div class="ls-k"><div class="k">'+lib+'</div><div class="v">'+n+'</div></div>';
