@@ -5841,7 +5841,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-05-789';
+const APP_VERSION = '2026-12-05-790';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -16448,6 +16448,7 @@ function lotsModalsHtml(){
       + '<div class="actions" style="flex-wrap:wrap;gap:8px;justify-content:flex-start"><button class="btn btn-primary" onclick="ocFormatFicheChoisir(\'normal\')">Format normal</button>'
       + '<button class="btn btn-primary" onclick="ocFormatFicheChoisir(\'cargill\')">Format Cargill</button>'
       + '<button class="btn" onclick="ocFormatFicheChoisir(\'deux\')">Les deux</button>'
+      + '<button class="btn" style="background:#6B4E9B;color:#fff;border-color:#6B4E9B;" title="Fiche normale sans logo ECORIGINE et sans nom de client : pour les camions livrés à un client extérieur" onclick="ocFormatFicheChoisir(\'neutre\')">Fiche neutre (sans logo ni client)</button>'
       + '<button class="btn-ghost" onclick="ocFormatFicheFermer()">Plus tard</button></div></div></div>';
   }
   if (m.type==='rdueFormatFiche'){
@@ -19805,6 +19806,79 @@ async function ocLotAnnulerTout(){
     + '\n\nPour chacun : achats des producteurs, fiche de traçabilité, connaissement de B et ticket sont supprimés, les documents du dossier sont retirés, et le connaissement de A revient dans la liste à tracer.'
     + (sans.length ? '\n\nNon retrouvés (laissés tels quels) : '+sans.join(', ')+'.' : '')+'\n\nCette action ne peut pas être défaite.', ()=>ocTransfertsAnnulerTousOk(ids));
 }
+// ---- Camions livrés chez le traitant (Awahus…) pour le même client final : fiches Cargill à lui transmettre, et limites de livraison par coopérative ----
+function ocExternesTraces(){
+  const par = new Map();
+  (state.connExt||[]).forEach(e=>{
+    if (!(state.achats||[]).some(a=>a.cooperative_id===e.cooperative_id && a.producteur_id && String(a.connaissement)===String(e.code))) return;
+    if (!par.has(e.cooperative_id)) par.set(e.cooperative_id, { coopId:e.cooperative_id, codes:[], kg:0 });
+    const g = par.get(e.cooperative_id); g.codes.push(e.code); g.kg += Number(e.kg)||0;
+  });
+  return Array.from(par.values()).map(g=>Object.assign(g, { coop:coopById(g.coopId) })).sort((a,b)=>String((a.coop&&a.coop.nom)||'').localeCompare(String((b.coop&&b.coop.nom)||'')));
+}
+async function ocFichesExternesTelecharger(coopId){
+  try{
+    const g = ocExternesTraces().find(x=>x.coopId===coopId); if (!g){ showToast('Aucun camion livré chez le traitant déjà tracé pour cette coopérative.'); return; }
+    if (typeof JSZip==='undefined'){ showToast('Outil de compression indisponible (connexion internet requise).'); return; }
+    showToast('Préparation des fiches Cargill ('+g.codes.length+' connaissements)…');
+    const z = new JSZip(); let n = 0, kg = 0; const ko = [];
+    for (const code of g.codes){ try{ const f = await ocConstruireFicheCargill(coopId, code); z.file(f.nomFichier, f.blob); n++; kg += f.kg; }catch(e){ ko.push(code+' : '+((e && e.message)||e)); } }
+    if (!n){ showToast('Aucune fiche construite : '+ko.join(' ; '), 'error'); return; }
+    const nom = stripAccents(g.coop ? g.coop.nom : coopId).replace(/[^a-z0-9]+/gi,'_').replace(/^_+|_+$/g,'');
+    ocTelechargerBlob(await z.generateAsync({ type:'blob', compression:'DEFLATE' }), 'Cargill_EUDR_'+nom+'_livres_chez_le_traitant.zip');
+    showToast(n+' fiche(s) Cargill (une par connaissement), '+fmtKg(kg)+'.'+(ko.length ? ' Échecs : '+ko.join(' ; ') : ''), ko.length ? 'error' : 'success');
+  }catch(e){ showToast('Fiches impossibles : '+((e && e.message)||e), 'error'); }
+}
+function ocExternesHtml(){
+  const L = ocExternesTraces(); if (!L.length) return '';
+  const tkg = L.reduce((t,g)=>t+g.kg,0), tn = L.reduce((t,g)=>t+g.codes.length,0);
+  return '<div class="panel" style="margin-top:10px;border-left:6px solid #1F5FA8;">'
+    + '<div class="panel-head"><div><h2 style="color:#1F5FA8;">📤 Camions livrés chez le traitant — fiches à lui transmettre ('+tn+' camions · '+fmtKg(tkg)+')</h2>'
+    + '<p style="margin:2px 0 0;font-size:13px;">Ces camions sont déjà tracés producteur par producteur (même client final que nos livraisons). Chaque bouton fabrique un zip avec <b>une fiche au format Cargill par connaissement</b>, à transmettre à Awahus.</p></div></div>'
+    + '<div style="display:flex;flex-direction:column;gap:8px;">'
+    + L.map(g=>'<div style="display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;padding:10px 12px;border:1px solid var(--border);border-radius:10px;">'
+      + '<div style="font-size:14px;"><b>'+esc(g.coop ? g.coop.nom : g.coopId)+'</b> <span style="color:var(--ink-soft)">· '+g.codes.length+' connaissements · '+fmtKg(g.kg)+'</span></div>'
+      + '<button type="button" class="btn" style="background:#1F5FA8;color:#fff;border-color:#1F5FA8;font-weight:700;" onclick="ocFichesExternesTelecharger(\''+escJs(g.coopId)+'\')">⬇ Fiches Cargill (zip)</button></div>').join('')
+    + '</div></div>';
+}
+// Limites de livraison : ce que chaque coopérative peut encore livrer chez nous, sous le plafond de 70 % du potentiel, une fois déduits ses camions tracés (chez nous et chez le traitant) et simulés (livrés ailleurs).
+function ocLimitesCalculer(){
+  const coopIds = new Set();
+  (state.achats||[]).forEach(a=>{ if (a.producteur_id && a.cooperative_id) coopIds.add(a.cooperative_id); });
+  (state.tracaSim||[]).forEach(r=>{ if (r.cooperative_id) coopIds.add(r.cooperative_id); });
+  const lignes = [];
+  coopIds.forEach(coopId=>{
+    const c = coopById(coopId); if (!c) return;
+    const as = (state.achats||[]).filter(a=>a.cooperative_id===coopId);
+    const camp = (as.filter(a=>a.producteur_id && a.campagne_id).slice(-1)[0] || as.filter(a=>a.campagne_id).slice(-1)[0] || {}).campagne_id || (((state.tracaSim||[]).find(r=>r.cooperative_id===coopId))||{}).campagne_id;
+    if (!camp) return;
+    const pc = ocPotentielCoop(coopId, camp, 0); if (!(pc.pot>0)) return;
+    const tracé = as.filter(a=>a.producteur_id && a.campagne_id===camp).reduce((t,a)=>t+(Number(a.quantite_kg)||0),0);
+    const exterieur = (state.connExt||[]).filter(e=>e.cooperative_id===coopId).reduce((t,e)=>t+(Number(e.kg)||0),0);
+    const simule = (state.tracaSim||[]).filter(r=>r.cooperative_id===coopId && r.campagne_id===camp && !r.reel).reduce((t,r)=>t+(Number(r.kg)||0),0);
+    lignes.push({ coopId, nom:c.nom, pot:pc.pot, plafond:pc.plafond, trace:tracé, exterieur, simule, marge:pc.marge, camions:Math.floor(pc.marge/40000), pctUtilise:pc.pctUtilise });
+  });
+  lignes.sort((a,b)=>a.marge-b.marge);
+  state.limitesLignes = lignes; state.limitesOuvert = true; render();
+}
+function ocLimitesHtml(){
+  const L = state.limitesLignes;
+  const tete = '<summary style="cursor:pointer;font-weight:700;font-size:15px">📏 Limites de livraison par coopérative <span class="hint" style="font-weight:400">— ce que chacune peut encore livrer chez nous sous le plafond de 70 %</span></summary>';
+  if (!L){
+    return '<details class="panel" style="margin-top:10px">'+tete+'<div style="margin-top:10px;font-size:13.5px">Le calcul reprend le potentiel de chaque producteur, déduit les camions déjà tracés (chez nous et chez le traitant) et les camions simulés (livrés ailleurs), puis donne le volume qu\'il reste à livrer chez nous. <button type="button" class="btn-primary" style="margin-left:8px" onclick="ocLimitesCalculer()">Calculer les limites</button></div></details>';
+  }
+  const coul = l=>l.marge<=40000 ? '#C0392B' : (l.marge<200000 ? '#B36B00' : '#1E8449');
+  const lib = l=>l.marge<=40000 ? 'Limite atteinte' : (l.marge<200000 ? 'Bientôt atteinte' : 'Marge confortable');
+  return '<details class="panel" style="margin-top:10px"'+(state.limitesOuvert?' open':'')+' ontoggle="state.limitesOuvert=this.open">'+tete
+    + '<div style="margin:10px 0 8px;font-size:13px;color:var(--ink-soft)">Limite chez nous = marge restante sous 70 % du potentiel. Quand elle est atteinte, ORIGEN refuse de tracer d\'autres camions sur la coopérative. Un camion ≈ 40 t. <button type="button" class="btn btn-compact" style="margin-left:8px" onclick="ocLimitesCalculer()">↻ Recalculer</button></div>'
+    + '<div style="overflow:auto"><table class="tbl" style="width:100%;font-size:13.5px;border-collapse:collapse"><thead><tr style="text-align:left;background:var(--surface-2)">'
+    + ['Coopérative','Potentiel','Plafond 70 %','Déjà tracé','dont chez le traitant','Simulé (livré ailleurs)','Limite chez nous','Camions encore possibles','État'].map((h,i)=>'<th style="padding:8px 10px;white-space:nowrap;'+(i>0&&i<8?'text-align:right':'')+'">'+h+'</th>').join('')+'</tr></thead><tbody>'
+    + L.map(l=>'<tr style="border-top:1px solid var(--border)"><td style="padding:8px 10px;font-weight:600">'+esc(l.nom)+'</td>'
+      + [l.pot,l.plafond,l.trace,l.exterieur,l.simule].map(x=>'<td style="padding:8px 10px;text-align:right">'+fmtKg(x)+'</td>').join('')
+      + '<td style="padding:8px 10px;text-align:right;font-weight:800;color:'+coul(l)+'">'+fmtKg(l.marge)+'</td><td style="padding:8px 10px;text-align:right">'+fmtNum(l.camions)+'</td>'
+      + '<td style="padding:8px 10px;white-space:nowrap"><span style="display:inline-block;padding:3px 10px;border-radius:999px;font-weight:700;font-size:12.5px;color:#fff;background:'+coul(l)+'">'+lib(l)+'</span></td></tr>').join('')
+    + '</tbody></table></div></details>';
+}
 function renderTracageTab(){
   if (state.tracageMode==='rdue'){
     return '<div class="panel" style="padding-bottom:6px"><div class="panel-head"><div><h2>Traçage &amp; dossier RDUE</h2></div></div>' + ocEtapeStepperHtml() + '</div>' + renderDossierRdue();
@@ -19816,6 +19890,8 @@ function renderTracageTab(){
   if (actif==='qui-trace') html += '<div class="panel">' + ocPartenairesHtml() + '</div>';
   else {
     html += ocTransfertsHtml();
+    html += ocExternesHtml();
+    html += ocLimitesHtml();
     html += renderDossiersTab();
     if (ocTracageCourant()) html += renderTracageEtapes();   // suivi d'un traçage déjà lancé (connaissement + ticket de pesée)
   }
@@ -22012,7 +22088,7 @@ async function ocConstruireFicheTracabiliteDirecte(allocations, sacsArr, datesAr
     + (valeur ? '<c r="I'+r+'" s="'+(derniere?'44':'58')+'" t="inlineStr"><is><t>'+escXmlTracabilite(valeur)+'</t></is></c>' : '<c r="I'+r+'" s="'+(derniere?'44':'58')+'" t="n"></c>')
     + '<c r="J'+r+'" s="'+(derniere?'50':'49')+'" t="n"></c><c r="K'+r+'" s="81" t="n"></c></row>';
   const lignesEnt = [
-    [5, 'CLIENT', ent.client||''],
+    [5, 'CLIENT', ent.neutre ? '' : (ent.client||'')],
     [6, 'NOM FOURNISSEUR', ent.fournisseur||nomCoop],
     [7, "VILLE D'ORIGINE", ent.ville||''],
     [8, 'DATE DE CONNAISSEMENT', ent.dateConnaissement||''],
@@ -22035,6 +22111,17 @@ async function ocConstruireFicheTracabiliteDirecte(allocations, sacsArr, datesAr
   remplacerCellule(/<c r="I12" s="94"><f>[\s\S]*?<\/c>/, '<c r="I12" s="94"><f>SUM(I14:I1012)</f><v>'+totKg+'</v></c>');
   sheet1 = sheet1.replace('<f>SUBTOTAL(109,DeliveryData[Bags])</f><v></v>', '<f>SUBTOTAL(109,DeliveryData[Bags])</f><v>'+totSacs+'</v>')
                  .replace('<f>SUBTOTAL(109,DeliveryData[Quantity in kilos])</f><v></v>', '<f>SUBTOTAL(109,DeliveryData[Quantity in kilos])</f><v>'+totKg+'</v>');
+  // Fiche neutre (camions livrés pour un client extérieur) : sans le logo ECORIGINE ; le nom du client n'est pas renseigné (ligne CLIENT vide).
+  if (ent.neutre){
+    sheet1 = sheet1.replace(/<drawing [^>]*\/>/, '');
+    try{
+      const rr = zip.file('xl/worksheets/_rels/sheet1.xml.rels');
+      if (rr){ const r1 = await rr.async('string'); zip.file('xl/worksheets/_rels/sheet1.xml.rels', r1.replace(/<Relationship [^>]*drawing[^>]*\/>/g, '')); }
+      ['xl/drawings/drawing1.xml','xl/drawings/_rels/drawing1.xml.rels','xl/media/image1.jpeg','xl/media/image2.jpeg'].forEach(n=>{ if (zip.file(n)) zip.remove(n); });
+      const ctf = zip.file('[Content_Types].xml');
+      if (ctf){ const ct = await ctf.async('string'); zip.file('[Content_Types].xml', ct.replace(/<Override [^>]*drawing1\.xml[^>]*\/>/g, '')); }
+    }catch(e){ console.warn('Logo de la fiche neutre non retiré :', e && e.message); }
+  }
   zip.file('xl/worksheets/sheet1.xml', sheet1);
   // Feuille cachée PROCESS : ses formules « non conformes » visent des colonnes qui n'existent plus (#REF!) : valeurs neutres.
   let sheet3 = await zip.file('xl/worksheets/sheet3.xml').async('string');
@@ -22092,7 +22179,8 @@ async function ocConstruireFicheCargill(coopId, code){
   const lignes = lig.map(a=>{ const p = prods.get(a.producteur_id); return { date:String(a.date).slice(0,10), farmer:(p && (p.code||p.farm_id)) || a.producteur_id, farm:(p && p.farm_id) || a.producteur_id, kg:Math.round(Number(a.quantite_kg)||0) }; })
     .sort((x,y)=>x.date.localeCompare(y.date) || String(x.farmer).localeCompare(String(y.farmer)));
   const cam = ocCargillCamion(coopId, code);
-  const dateConn = String((cam && cam.date) || lignes[lignes.length-1].date).slice(0,10), contrat = ocCargillContrat();
+  const ext = cam ? null : (state.connExt||[]).find(e=>e.cooperative_id===coopId && String(e.code)===String(code));   // camion livré chez le traitant : sa date vient du fichier du traitant
+  const dateConn = String((cam && cam.date) || (ext && ext.date) || lignes[lignes.length-1].date).slice(0,10), contrat = ocCargillContrat();
   const rep = await fetch('modele-cargill-eudr.xlsx?v='+encodeURIComponent(APP_VERSION));
   if (!rep.ok) throw new Error('modèle Cargill introuvable (fichier modele-cargill-eudr.xlsx)');
   const zip = await JSZip.loadAsync(await rep.arrayBuffer());
@@ -22158,7 +22246,7 @@ async function ocCargillTelecharger(coopId, code){
 }
 // ---- Fiche de traçabilité au format normal (modèle officiel) refaite depuis le traçage réel, et choix du format avant tout téléchargement ----
 // clientForce : client du dossier de conformité en cours (prime sur l'ancienne destination portée par le camion).
-async function ocFicheNormaleConstruire(coopId, code, clientForce){
+async function ocFicheNormaleConstruire(coopId, code, clientForce, neutre){
   const lig = (state.achats||[]).filter(a=>a.cooperative_id===coopId && a.producteur_id && String(a.connaissement)===String(code));
   if (!lig.length) throw new Error("ce connaissement n'est pas encore tracé : pas de fiche à produire");
   const parFarm = new Map(); (state.producteurs||[]).filter(p=>p.cooperative_id===coopId).forEach(p=>{ if (p.farm_id) parFarm.set(p.farm_id, p); parFarm.set(p.id, p); });
@@ -22166,7 +22254,7 @@ async function ocFicheNormaleConstruire(coopId, code, clientForce){
   if (allocations.some(a=>!a.p)) throw new Error('producteur introuvable pour une ligne du traçage');
   const sacsArr = lig.map(a=>Math.max(1, Math.round(Number(a.nombre_sacs)||0))), datesArr = lig.map(a=>String(a.date).slice(0,10));
   const cam = ocCargillCamion(coopId, code), coop = coopById(coopId), oc_ = ocFicheOrigineClient(cam, coop);
-  const entete = { fournisseur: String((cam && cam.fournisseur_saigic)||'').trim() || (coop ? (coop.nom_complet || coop.nom || '') : ''), ville: oc_.ville, client: String(clientForce||'').trim() || oc_.client,
+  const entete = { fournisseur: String((cam && cam.fournisseur_saigic)||'').trim() || (coop ? (coop.nom_complet || coop.nom || '') : ''), ville: oc_.ville, client: neutre ? '' : (String(clientForce||'').trim() || oc_.client), neutre: !!neutre,
     dateConnaissement: cam && cam.date ? dateFr(String(cam.date).slice(0,10)) : '', numero:code, coopFichier:coopId };
   return await ocConstruireFicheTracabiliteDirecte(allocations, sacsArr, datesArr, coopId, lig[0].campagne_id, entete);
 }
@@ -22221,15 +22309,16 @@ async function ocFormatFicheChoisir(choix){
     const z = pl.items.length>1 ? new JSZip() : null; let un = null;
     for (const it of pl.items){
       try{
-        if (choix!=='cargill'){ const f = (pl.items.length===1 && pl.fiche) || await ocFicheNormaleConstruire(it.coopId, it.code); if (z) z.file(f.nomFichier, f.blob); else un = f; faits.push(it.code); }
-        if (choix!=='normal'){ const g = await ocConstruireFicheCargill(it.coopId, it.code); if (z) z.file(g.nomFichier, g.blob); else { if (un) ocTelechargerBlob(un.blob, un.nomFichier); un = g; } if (choix==='cargill') faits.push(it.code); }
+        if (choix==='neutre'){ const f = await ocFicheNormaleConstruire(it.coopId, it.code, '', true); if (z) z.file(f.nomFichier, f.blob); else un = f; faits.push(it.code); }
+        if (choix!=='cargill' && choix!=='neutre'){ const f = (pl.items.length===1 && pl.fiche) || await ocFicheNormaleConstruire(it.coopId, it.code); if (z) z.file(f.nomFichier, f.blob); else un = f; faits.push(it.code); }
+        if (choix!=='normal' && choix!=='neutre'){ const g = await ocConstruireFicheCargill(it.coopId, it.code); if (z) z.file(g.nomFichier, g.blob); else { if (un) ocTelechargerBlob(un.blob, un.nomFichier); un = g; } if (choix==='cargill') faits.push(it.code); }
       }catch(e){ ko.push(it.code+' : '+(e && e.message ? e.message : e)); }
     }
     if (z){ if (faits.length) ocTelechargerBlob(await z.generateAsync({ type:'blob' }), 'Fiches_tracabilite_'+new Date().toISOString().slice(0,10)+'.zip'); }
     else if (un) ocTelechargerBlob(un.blob, un.nomFichier);
   }catch(e){ ko.push(e && e.message ? e.message : String(e)); }
   // Format Cargill (seul ou avec le normal) = client Cargill, d'office (règle de Nabi, 30/11/2026).
-  let rc = null; if (choix!=='normal' && faits.length){ try{ rc = await ocMarquerClientCargill(pl.items.filter(it=>faits.indexOf(it.code)>=0)); }catch(e){} }
+  let rc = null; if (choix!=='normal' && choix!=='neutre' && faits.length){ try{ rc = await ocMarquerClientCargill(pl.items.filter(it=>faits.indexOf(it.code)>=0)); }catch(e){} }
   showToast((faits.length ? faits.length+' camion(s) : fiche(s) prête(s)' : 'Aucune fiche')+(ko.length ? ' · '+ko.join(' ; ') : '')+'.'+ocTexteClientCargill(rc), ko.length ? 'error' : 'success');
   ocFormatFicheFermer();
 }
