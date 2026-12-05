@@ -5841,7 +5841,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-05-771';
+const APP_VERSION = '2026-12-05-772';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -17662,9 +17662,9 @@ async function ocTracageAutoLancer(){
     const fiches = [], echecsFiche = [];
     if (formatFiche!=='cargill'){ try{ fiches.push(await ocFicheNormaleConstruire(tr.coopId, numero, client)); }catch(e){ echecsFiche.push('normale : '+(e && e.message ? e.message : e)); } }
     if (formatFiche!=='normal'){ try{ fiches.push(await ocConstruireFicheCargill(tr.coopId, numero)); }catch(e){ echecsFiche.push('Cargill : '+(e && e.message ? e.message : e)); } }
-    // Relevé des critères qualité de l'analyse faite à l'usine (celle de A), versé au dossier de B.
-    const extras = []; let releveRaison = '';
-    try{ const rq = await ocReleveQualitePdf(A.achatA, A.coopA, A.code, coopB, numero); if (rq) extras.push({ blob: rq, nomFichier: 'Releve_criteres_qualite_'+ocLotDossierNom(numero)+'.pdf' }); else releveRaison = 'analyse non lue sur le SAIGIC'; }catch(e){ releveRaison = (e && e.message) ? e.message : String(e); }
+    // Feuille d'analyse de l'usine : copie à l'identique de celle de la liasse de A, dans le dossier de B.
+    const extras = []; let analyseRaison = '', analysePages = 0;
+    try{ const fa = await ocFeuilleAnalyseDeA(A.code, t=>showToast(t)); if (fa && fa.blob){ extras.push({ blob: fa.blob, nomFichier: fa.nomFichier }); analysePages = fa.pages; } else analyseRaison = (fa && fa.raison) || 'introuvable'; }catch(e){ analyseRaison = (e && e.message) ? e.message : String(e); }
     let dl = null, lotInfo = null;
     if (garderLot){
       try{ lotInfo = await ocLotAjouter(tr.coopId, numero, r.html, rt.ok ? rt.fichier : null, fiches, { client, kg: tr.volumeKg, sacs: tr.nbSacs }, extras); }
@@ -17672,7 +17672,7 @@ async function ocTracageAutoLancer(){
     }
     if (!lotInfo){ try{ dl = await ocTelechargerConnaissementEtTicket(numero, r.html, rt.ok ? rt.fichier : null, fiches, extras); }catch(e){ showToast('Connaissement enregistré, mais le téléchargement groupé a échoué : '+(e && e.message ? e.message : e), 'error'); } }
     render();
-    showToast('Connaissement '+numero+' généré'+(rt.ok ? ', ticket de pesée établi' : '. Ticket : '+rt.raison)+(fiches.length ? ', fiche de traçabilité '+fiches.length+' fichier(s)' : '')+(extras.length ? ', relevé des critères qualité' : (releveRaison ? ' — relevé qualité non fait ('+releveRaison+')' : ''))+(echecsFiche.length ? ' — fiche non faite ('+echecsFiche.join(' ; ')+')' : '')+(clientOk ? ', client « '+client+' » enregistré' : ', client non enregistré')+(lotInfo ? ' — dossier rangé dans ORIGEN, rien téléchargé : '+lotInfo.n+' camion'+(lotInfo.n>1?'s':'')+' dans la liste. Trace les suivants, puis « Télécharger tout le dossier complet ».' : (dl ? ' — un seul fichier : '+dl.nomZip+(dl.pdfOk ? '.' : ' (connaissement en HTML : le PDF n\'a pas pu être fait).') : '.')), rt.ok && (dl || lotInfo) && !echecsFiche.length && clientOk ? 'success' : '');
+    showToast('Connaissement '+numero+' généré'+(rt.ok ? ', ticket de pesée établi' : '. Ticket : '+rt.raison)+(fiches.length ? ', fiche de traçabilité '+fiches.length+' fichier(s)' : '')+(extras.length ? ', feuille d\'analyse de l\'usine copiée ('+analysePages+' page'+(analysePages>1?'s':'')+')' : (analyseRaison ? ' — feuille d\'analyse non ajoutée ('+analyseRaison+')' : ''))+(echecsFiche.length ? ' — fiche non faite ('+echecsFiche.join(' ; ')+')' : '')+(clientOk ? ', client « '+client+' » enregistré' : ', client non enregistré')+(lotInfo ? ' — dossier rangé dans ORIGEN, rien téléchargé : '+lotInfo.n+' camion'+(lotInfo.n>1?'s':'')+' dans la liste. Trace les suivants, puis « Télécharger tout le dossier complet ».' : (dl ? ' — un seul fichier : '+dl.nomZip+(dl.pdfOk ? '.' : ' (connaissement en HTML : le PDF n\'a pas pu être fait).') : '.')), rt.ok && (dl || lotInfo) && !echecsFiche.length && clientOk ? 'success' : '');
   }catch(e){ showToast('Génération automatique impossible : '+(e && e.message ? e.message : e), 'error'); }
   finally{ _ocAutoEnCours = false; }
 }
@@ -17693,42 +17693,45 @@ async function ocConnaissementPdfBlob(html){
     return pdf.output('blob');
   } finally { document.body.removeChild(cadre); }
 }
-// Relevé des critères qualité (analyse faite à l'usine) : pièce ÉTABLIE PAR ECORIGINE à partir des données du SAIGIC (achats.pesee_detail de A), versée au
-// dossier du camion tracé sur B. Elle dit clairement qui a livré (A), sur quelle coopérative le volume est tracé (B) et qu'elle ne remplace pas le bulletin
-// d'analyse du Conseil du Café-Cacao, qui reste intact dans la liasse du connaissement d'origine (règle tenue depuis le 19/11 : on ne retouche jamais le bulletin officiel).
-async function ocReleveQualitePdf(achatA, coopA, codeA, coopB, numeroB){
-  if (!achatA || !achatA.pesee_detail || typeof achatA.pesee_detail!=='object' || !pdVal(achatA,'Analyse') && !pdVal(achatA,'Grade') && pdNum(achatA,'Humidite')==null) return null;
-  await chargerBibliothequesPdf();
-  const { jsPDF } = window.jspdf, pdf = new jsPDF({ unit:'mm', format:'a4', orientation:'portrait', compress:true });
-  const W = 210, M = 16; let y = 18;
-  const txt = (t, x, yy, o)=>pdf.text(String(t==null?'':t), x, yy, o||{});
-  const sans = t=>String(t==null?'':t).normalize('NFC');
-  pdf.setFont('helvetica','bold'); pdf.setFontSize(15); txt('RELEVÉ DES CRITÈRES QUALITÉ', W/2, y, { align:'center' }); y += 6.5;
-  pdf.setFontSize(10.5); txt('Analyse faite à l\'entrée de l\'usine (contrôle qualité)', W/2, y, { align:'center' }); y += 7;
-  pdf.setFont('helvetica','normal'); pdf.setFontSize(8.6); pdf.setTextColor(90);
-  const avert = pdf.splitTextToSize('Document établi par ECORIGINE à partir des données du SAIGIC (contrôle qualité de la pesée). Il ne remplace pas le bulletin d\'analyse du Conseil du Café-Cacao, qui reste dans la liasse du connaissement d\'origine.', W-2*M);
-  pdf.text(avert, M, y); y += avert.length*4+3; pdf.setTextColor(0);
-  const ligne = (k, v, x0, w)=>{ pdf.setFont('helvetica','normal'); pdf.setFontSize(9); pdf.setTextColor(90); txt(k, x0, y); pdf.setTextColor(0); pdf.setFont('helvetica','bold'); txt(sans(v||'—'), x0+w, y); };
-  const bloc = (titre, lignes)=>{ pdf.setDrawColor(190); pdf.setFillColor(243,246,244); pdf.rect(M, y-4.2, W-2*M, 6.4, 'F'); pdf.setFont('helvetica','bold'); pdf.setFontSize(9.5); txt(titre, M+2, y); y += 6.2;
-    lignes.forEach(l=>{ ligne(l[0], l[1], M+2, 52); y += 5.2; }); y += 3; };
-  const d1 = pdDate(achatA,'Date P1'), d2 = pdDate(achatA,'Date P2'), dA = pdDate(achatA,'Date Analyse');
-  bloc('Livraison analysée', [
-    ['Coopérative qui a livré', coopA ? coopA.nom : ''], ['Connaissement d\'origine', codeA],
-    ['Pesée à l\'usine', (d2 || d1) ? (d2 || d1).jour : ''], ['N° ticket / code pesée', [pdVal(achatA,'N° Ticket'), pdVal(achatA,'Code Pesee') || achatA.code_pesee].filter(Boolean).join(' · ')] ]);
-  bloc('Volume tracé sur', [ ['Coopérative', coopB ? coopB.nom : ''], ['Connaissement', numeroB] ]);
-  bloc('Résultat de l\'analyse', [
-    ['N° d\'analyse', pdVal(achatA,'Analyse')], ['Date de l\'analyse', dA ? dA.jour : ''], ['Échantillon', [pdVal(achatA,'Echantillon'), pdVal(achatA,'CCQ') ? 'CCQ '+pdVal(achatA,'CCQ') : ''].filter(Boolean).join(' · ')],
-    ['Grade', pdVal(achatA,'Grade') || achatA.pesee_grade], ['Conformité', pdVal(achatA,'Conformite')], ['Acceptation', [pdVal(achatA,'Acceptation'), pdVal(achatA,'Motif Refoulement')].filter(Boolean).join(' — ')] ]);
-  // Tableau des critères
-  pdf.setFont('helvetica','bold'); pdf.setFontSize(9.5); pdf.setFillColor(243,246,244); pdf.rect(M, y-4.2, W-2*M, 6.4, 'F'); txt('Critères', M+2, y); y += 6.4;
-  pdf.setFontSize(8.8); const c1 = M+2, c2 = M+90, c3 = M+128;
-  pdf.setTextColor(90); txt('Critère', c1, y); txt('Valeur', c2, y); txt('Unité', c3, y); pdf.setTextColor(0); y += 1.8; pdf.setDrawColor(200); pdf.line(M, y, W-M, y); y += 4.4;
-  ANALYSE_CHAMPS.forEach(([cle, lib, u])=>{
-    const v = pdNum(achatA, cle); pdf.setFont('helvetica','normal'); txt(lib, c1, y); pdf.setFont('helvetica','bold'); txt(v==null ? '—' : fmtDec(v, u==='%' ? 2 : 0), c2, y); pdf.setFont('helvetica','normal'); txt(v==null ? '' : u, c3, y); y += 5.2;
-  });
-  y += 4; pdf.setFont('helvetica','normal'); pdf.setFontSize(8); pdf.setTextColor(90);
-  txt('Établi par ECORIGINE le '+dateFr(new Date().toISOString().slice(0,10))+' · Source : SAIGIC (pesée et contrôle qualité), lue par le robot des pesées.', M, y);
-  return pdf.output('blob');
+// Feuille d'analyse de l'usine : COPIE À L'IDENTIQUE de la ou des pages « bulletin d'analyse » de la liasse de A (OneDrive), versée au dossier de B.
+// Rien n'est modifié : les pages sont recopiées telles quelles dans un nouveau PDF (le bulletin garde le nom de la coopérative qui a livré).
+// Les pages se reconnaissent comme au tri des liasses : texte déjà lu (cache du tri) sinon OCR du haut de chaque page.
+async function ocFeuilleAnalyseDeA(codeA, onEtat){
+  const cleA = liasseCnNorm(codeA); if (!cleA) return { raison:'connaissement de A inconnu' };
+  const fs = (state.liasseFichiers||[]).filter(f=>liasseCleFichier(f)===cleA);
+  const f = fs.find(x=>x.source!=='serge') || fs[0];
+  if (!f) return { raison:'la liasse de A n\'est pas encore dans OneDrive' };
+  let lib, PL; try{ lib = await chargerPdfJs(); PL = await chargerPdfLib(); await graphJeton(false); }catch(e){ return { raison:'OneDrive non connecté ou outil PDF indisponible ('+((e && e.message)||e)+')' }; }
+  try{
+    if (onEtat) onEtat('lecture de la liasse de A…');
+    const octets = new Uint8Array(await (await graphFetchAvecReprise('/me/drive/items/'+f.id+'/content', undefined, 3)).arrayBuffer());
+    const doc = await lib.getDocument({ data:octets.slice() }).promise;
+    const ck = ltriCleCache({ f }), cache = ltriCache();
+    let txts = cache[ck] && cache[ck].length===doc.numPages ? cache[ck] : null;
+    if (!txts){
+      const Tess = await chargerTesseractJs(); let kw = ''; try{ kw = String((((await doc.getMetadata()).info)||{}).Keywords||''); }catch(e){}
+      const worker = await Tess.createWorker('fra'); txts = [];
+      try{
+        for (let p=1; p<=doc.numPages; p++){
+          if (p===1 && kw.indexOf(LIASSE_MARQUE_BORDEREAU)>=0){ txts.push(null); continue; }
+          if (onEtat) onEtat('recherche de la feuille d\'analyse (page '+p+'/'+doc.numPages+')…');
+          const pg = await doc.getPage(p), vp = pg.getViewport({ scale:1.5 });
+          const c = document.createElement('canvas'); c.width = Math.round(vp.width); c.height = Math.round(vp.height);
+          await pg.render({ canvasContext:c.getContext('2d'), viewport:vp }).promise;
+          const h = Math.round(c.height*0.5), c2 = document.createElement('canvas'); c2.width = c.width; c2.height = h;
+          c2.getContext('2d').drawImage(c, 0,0,c.width,h, 0,0,c.width,h);
+          const { data } = await worker.recognize(c2); txts.push(String(data.text||'').replace(/\s+/g,' ').slice(0,400));
+        }
+      } finally { try{ await worker.terminate(); }catch(e){} }
+      cache[ck] = txts; ltriCacheEcrire(cache);
+    }
+    const types = ltriTypesDepuis(txts), idx = []; types.forEach((t,i)=>{ if (t==='analyse') idx.push(i); });
+    if (!idx.length) return { raison:'la feuille d\'analyse n\'a pas été reconnue dans la liasse de A' };
+    const src = await PL.PDFDocument.load(octets, { ignoreEncryption:true }), dst = await PL.PDFDocument.create();
+    (await dst.copyPages(src, idx)).forEach(pg=>dst.addPage(pg));
+    const blob = new Blob([await dst.save()], { type:'application/pdf' });
+    return { blob, pages: idx.length, nomFichier: 'Feuille_analyse_usine_'+ocLotDossierNom(codeA)+'.pdf' };
+  }catch(e){ return { raison:(e && e.message) ? e.message : String(e) }; }
 }
 // Un seul téléchargement : le connaissement de B (PDF) et son ticket de pesée (Word) dans le même zip.
 async function ocTelechargerConnaissementEtTicket(numero, htmlConn, ticket, fiches, extras){
