@@ -5841,7 +5841,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-05-773';
+const APP_VERSION = '2026-12-05-774';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -17369,7 +17369,8 @@ function ocOrdreCorps(){
     + '<label class="hint" style="display:flex;gap:6px;align-items:center">Usine <select onchange="ocOrdreUsine(this.value)"><option value="">Toutes</option>'+usines.map(u=>'<option value="'+esc(u)+'"'+(u===usineF?' selected':'')+'>'+esc(u)+'</option>').join('')+'</select></label>'
     + '<button class="btn btn-compact" onclick="ocOrdreToutCocher(true)">Tout cocher</button><button class="btn btn-compact" onclick="ocOrdreToutCocher(false)">Tout décocher</button>'
     + '<span class="hint" style="display:flex;gap:5px;align-items:center" title="Tape deux rangs, ou clique une case puis Maj + clic sur une autre : tout ce qui est entre est coché">Rangs de <input type="number" min="1" max="'+L.length+'" value="'+esc(state.ordreDe||'')+'" oninput="state.ordreDe=this.value" style="width:62px"> à <input type="number" min="1" max="'+L.length+'" value="'+esc(state.ordreA||'')+'" oninput="state.ordreA=this.value" style="width:62px"> <button class="btn btn-compact" onclick="ocOrdreIntervalle(true)">Cocher</button><button class="btn btn-compact" onclick="ocOrdreIntervalle(false)">Décocher</button></span>'
-    + '<button class="btn btn-primary" '+(prochain?'':'disabled ')+'onclick="ocOrdreProchain()">Tracer le prochain coché'+(nSel ? ' ('+nSel+' coché'+(nSel>1?'s':'')+')' : '')+'</button>'
+    + '<button class="btn btn-primary" '+(nSel?'':'disabled ')+'onclick="ocTlOuvrir()" title="Un seul formulaire pour tracer tous les camions cochés">⚡ Tracer les camions cochés'+(nSel ? ' ('+nSel+')' : '')+'</button>'
+    + '<button class="btn" '+(prochain?'':'disabled ')+'onclick="ocOrdreProchain()">Tracer le prochain coché'+(nSel ? ' ('+nSel+' coché'+(nSel>1?'s':'')+')' : '')+'</button>'
     + '<span class="hint">'+L.length+' camion'+(L.length>1?'s':'')+' à tracer</span></div>'
     + barreLot
     + (L.length ? compteur : '')
@@ -17620,6 +17621,193 @@ async function ocEnregistrerClientCamion(coopId, code, client){
   if (error){ Object.assign(cam, avant); return false; }
   try{ _dossCache = null; }catch(e){} return true;
 }
+// Cœur du traçage automatique d'UN camion A → B (connaissement + ticket + fiches + feuille d'analyse + dossier). Utilisé par la fenêtre d'un camion et par « Tracer les camions cochés ».
+async function ocTracageAutoCoeur(tr, A, p){
+  const { numero, prefixe, natureCamion, client, formatFiche, garderLot } = p;
+  { const tr0 = tr;
+  let mem = null; try{ const r = await supabaseClient.from('connaissement_memoire_finale').select('*').eq('cooperative_id', tr.coopId).maybeSingle(); mem = r && r.data; }catch(e){}
+  mem = mem || {};
+  const ov = { numeroComplet:numero, connCoopA:(A.coopA && A.coopA.id)||'', connCoopANom:(A.coopA && A.coopA.nom)||'', connDateSaisie:A.iso, connNumeroCampagne:(prefixe.split('-')[2]||''), connCampagneId:tr.campagneId,
+    connTraite: (function(){ const m = Number(String(A.iso).slice(5,7)); return (m>=9||m<=2) ? 'Principale' : 'Intermédiaire'; })(),
+    connTransporteur:A.transporteur, connImmatVehicule:A.immatVehicule, connImmatRemorque:A.immatRemorque, connChauffeur:A.chauffeur, connPoidsBrut:A.poidsBrut,
+    connDepartement:mem.departement||'', connSousPrefecture:mem.sous_prefecture||'', connAdresseExpediteur:mem.adresse_expediteur||'', connMagasinExpediteur:mem.magasin_expediteur||'',
+    connLieuDepart:mem.lieu_depart||'', connDistance:mem.distance!=null?mem.distance:'', connCoutTkm:mem.cout_tkm!=null?mem.cout_tkm:'' };
+  if (!p.silencieux){ state.modal = null; render(); }
+  ov.sansOuverture = true;
+  const r = await genererConnaissement(tr.coopId, tr.volumeKg, tr.nbSacs, true, ov);
+  if (!r) return { ok:false, raison:'connaissement non généré' };
+  const tr2 = ocTracageCourant() || tr; tr2.natureCamion = natureCamion;
+  const clientOk = await ocEnregistrerClientCamion(tr.coopId, numero, client);   // avant les fiches : l'en-tête de la fiche normale porte le client
+  // La fiche rangée avait été construite avec le n° de A : on la refait avec celui de B (même chemin, même dossier).
+  if (tr2.fichePath){ try{ await ocFicheRegenerer(tr.coopId, numero, tr2.fichePath); state.fichesTracabilite = null; }catch(e){ console.warn('Fiche non refaite avec le n° de B :', e && e.message); } }
+  const rt = await ocTracageTicketAuto(tr2, A, { sansTelechargement:true });
+  // Fiche(s) de traçabilité de B, au modèle choisi, rangée(s) dans le même zip.
+  const fiches = [], echecsFiche = [];
+  if (formatFiche!=='cargill'){ try{ fiches.push(await ocFicheNormaleConstruire(tr.coopId, numero, client)); }catch(e){ echecsFiche.push('normale : '+(e && e.message ? e.message : e)); } }
+  if (formatFiche!=='normal'){ try{ fiches.push(await ocConstruireFicheCargill(tr.coopId, numero)); }catch(e){ echecsFiche.push('Cargill : '+(e && e.message ? e.message : e)); } }
+  // Feuille d'analyse de l'usine : copie à l'identique de celle de la liasse de A, dans le dossier de B.
+  const extras = []; let analyseRaison = '', analysePages = 0;
+  try{ const fa = await ocFeuilleAnalyseDeA(A.code, p.silencieux ? undefined : (t=>showToast(t))); if (fa && fa.blob){ extras.push({ blob: fa.blob, nomFichier: fa.nomFichier }); analysePages = fa.pages; } else analyseRaison = (fa && fa.raison) || 'introuvable'; }catch(e){ analyseRaison = (e && e.message) ? e.message : String(e); }
+  let dl = null, lotInfo = null;
+  if (garderLot){
+    try{ lotInfo = await ocLotAjouter(tr.coopId, numero, r.html, rt.ok ? rt.fichier : null, fiches, { client, kg: tr.volumeKg, sacs: tr.nbSacs }, extras); }
+    catch(e){ if (!p.silencieux) showToast('Connaissement enregistré, mais le rangement du dossier a échoué : '+(e && e.message ? e.message : e)+'. Téléchargement direct à la place.', 'error'); }
+  }
+  if (!lotInfo){ try{ dl = await ocTelechargerConnaissementEtTicket(numero, r.html, rt.ok ? rt.fichier : null, fiches, extras); }catch(e){ showToast('Connaissement enregistré, mais le téléchargement groupé a échoué : '+(e && e.message ? e.message : e), 'error'); } }
+  const msg = 'Connaissement '+numero+' généré'+(rt.ok ? ', ticket de pesée établi' : '. Ticket : '+rt.raison)+(fiches.length ? ', fiche de traçabilité '+fiches.length+' fichier(s)' : '')+(extras.length ? ', feuille d\'analyse de l\'usine copiée ('+analysePages+' page'+(analysePages>1?'s':'')+')' : (analyseRaison ? ' — feuille d\'analyse non ajoutée ('+analyseRaison+')' : ''))+(echecsFiche.length ? ' — fiche non faite ('+echecsFiche.join(' ; ')+')' : '')+(clientOk ? ', client « '+client+' » enregistré' : ', client non enregistré');
+  return { ok:true, numero, rt, fiches, extras, analyseRaison, analysePages, echecsFiche, clientOk, lotInfo, dl, msg };
+  }
+}
+// ===== « Tracer les camions cochés » : un seul formulaire en 3 étapes pour tracer d'un coup tous les camions cochés dans l'Ordre d'arrivée =====
+// Étape 1 : coopérative B, certifié/ordinaire, modèle de fiche. Étape 2 : numéros de connaissement de B. Étape 3 : client (par défaut + par camion).
+// Ensuite chaque camion est tracé dans l'ordre (même chemin qu'un traçage à la main), tout est rangé dans ORIGEN et UN SEUL zip est téléchargé à la fin.
+function ocTlEtat(){ return state.ocTraceLot || null; }
+function ocTlOuvrir(){
+  const sel = state.ordreSel || {}, L = ocOrdreListe().filter(l=>sel[ocOrdreCle(l)]);
+  if (!L.length){ showToast('Coche d\'abord les camions à tracer.'); return; }
+  state.ocTraceLot = { etape:1, coopId:'', nature:'certifie', format:'', premier:'', clientDefaut:'', clientNouveau:'', enCours:false, fini:false, msg:'',
+    lignes: L.map(l=>({ coopAId:l.coop.id, coopANom:l.coop.nom, cle:l.it.cle, code:l.it.code, kg:Number(l.it.kg)||0, sacs:Number(l.it.sacs)||0, iso:l.it.iso||'', num:'', client:'', statut:'', erreur:'' })) };
+  state.modal = { type:'ocTraceLot', payload:{} }; render();
+}
+function ocTlPrefixe(){ const T = ocTlEtat(); const b = T && T.coopId ? coopById(T.coopId) : null; return b ? (prefixeConnaissementPourCoop(b)||'') : ''; }
+function ocTlClientEffectif(T, l){
+  let c = l.client || T.clientDefaut; if (c==='__nouveau__') c = String(T.clientNouveau||'').trim();
+  return String(c||'').trim();
+}
+function ocTlFormatPour(T, client){
+  if (T.format==='normal') return 'normal';
+  const k = ccClefClient(client||''); const cargillOk = (k==='act' || k==='cargill');
+  return cargillOk ? T.format : 'normal';   // le format Cargill n'existe que pour ACT et Cargill
+}
+function ocTlSaisie(champ, v){ const T = ocTlEtat(); if (!T) return; T[champ] = v; }
+function ocTlSaisieLigne(i, champ, v){ const T = ocTlEtat(); if (T && T.lignes[i]) T.lignes[i][champ] = v; }
+function ocTlChoixB(v){ const T = ocTlEtat(); if (!T) return; T.coopId = v; T.premier = ''; ocTlRedessiner(); }
+function ocTlRedessiner(){ render(); }
+function ocTlSuivant(){
+  const T = ocTlEtat(); if (!T) return;
+  if (T.etape===1){
+    if (!T.coopId){ showToast('Choisis la coopérative B.'); return; }
+    if (!ocTlPrefixe()){ showToast('Cette coopérative n\'a pas de numéro CCC : impossible de composer les n° de connaissement.'); return; }
+    if (!T.format){ showToast('Choisis le modèle de la fiche de traçabilité.'); return; }
+    if (!String(T.premier).trim()){ const d = ocTracageAutoDernierNumero(T.coopId, ocTlPrefixe()); T.premier = d ? String(d+1) : '1'; ocTlNumeroter(); }
+    T.etape = 2; render(); return;
+  }
+  if (T.etape===2){
+    const pr = ocTlPrefixe(), vus = new Set();
+    for (const l of T.lignes){
+      const n = String(l.num||'').trim();
+      if (!n){ showToast('Il manque un numéro pour le camion '+l.code+'.'); return; }
+      if (vus.has(n)){ showToast('Le numéro '+n+' est utilisé deux fois.'); return; }
+      vus.add(n);
+      if ((state.achats||[]).some(a=>a.cooperative_id===T.coopId && String(a.connaissement)===pr+n && !a.producteur_id)){ showToast('Le connaissement '+pr+n+' existe déjà pour cette coopérative.'); return; }
+    }
+    T.etape = 3; render(); return;
+  }
+}
+function ocTlRetour(){ const T = ocTlEtat(); if (!T || T.enCours) return; if (T.etape>1){ T.etape--; render(); } }
+function ocTlNumeroter(){
+  const T = ocTlEtat(); if (!T) return; const p = parseInt(String(T.premier).trim(), 10);
+  if (!(p>0)){ showToast('Indique le premier numéro (un nombre).'); return; }
+  T.lignes.forEach((l,i)=>{ l.num = String(p+i); });
+  if (T.etape===2) render();
+}
+function ocTlFermer(){ const T = ocTlEtat(); if (T && T.enCours){ showToast('Traçage en cours : attends la fin.'); return; } state.ocTraceLot = null; closeModal(); }
+function ocTlPotentielHtml(T){
+  if (!T.coopId || !T.lignes.length) return '';
+  try{
+    const premier = T.lignes[0], it = ocTvItemParCle(premier.coopAId, premier.cle); if (!it) return '';
+    const pre = ocTvPrefillItem(it, premier.coopAId); if (!pre.campagneId) return '';
+    const total = T.lignes.reduce((s,l)=>s+l.kg,0), pc = ocPotentielCoop(T.coopId, pre.campagneId, total), vir = x=>String(x).replace('.',',');
+    const trop = total > pc.marge;
+    return '<div style="margin:10px 0 0;padding:8px 10px;border-radius:8px;border:1px solid '+(trop?'#e6b0aa':'var(--border)')+';background:'+(trop?'#fdf2f0':'var(--surface-2)')+';font-size:12.5px">'
+      + (trop ? '<b style="color:#c0392b">⚠ </b>' : '')+'Ces '+T.lignes.length+' camions font <b>'+fmtKg(total)+'</b>. Cette coopérative a utilisé '+vir(pc.pctUtilise)+' % de son potentiel ; marge restante sous le plafond de 70 % : <b>'+fmtKg(pc.marge)+'</b>'
+      + (trop ? ' — c\'est insuffisant pour tout : les derniers camions seront refusés et signalés.' : ' ; après ce lot il restera '+vir(pc.pctResteApres)+' %.')+'</div>';
+  }catch(e){ return ''; }
+}
+function ocTraceLotModalHtml(){
+  const m = state.modal, T = ocTlEtat(); if (!m || m.type!=='ocTraceLot' || !T) return '';
+  const B = T.coopId ? coopById(T.coopId) : null, pr = ocTlPrefixe();
+  const pasEtape = n=>'<span class="badge '+(T.etape===n?'info':(T.etape>n?'ok':'neutral'))+'">'+n+'. '+['Traçage','Numéros','Clients'][n-1]+'</span>';
+  const entete = '<h3>🚚 Tracer les camions cochés ('+T.lignes.length+')</h3><div style="display:flex;gap:6px;margin:0 0 12px">'+pasEtape(1)+pasEtape(2)+pasEtape(3)+'</div>';
+  let corps = '';
+  const coopsOpt = (state.cooperatives||[]).slice().sort((a,b)=>String(a.nom||'').localeCompare(String(b.nom||''),'fr',{sensitivity:'base'}));
+  if (T.enCours || T.fini){
+    const nF = T.lignes.filter(l=>l.statut==='fait').length, nE = T.lignes.filter(l=>l.statut==='erreur').length;
+    corps = '<p class="hint" style="margin:0 0 8px">'+(T.fini ? '<b>Terminé : '+nF+' camion'+(nF>1?'s':'')+' tracé'+(nF>1?'s':'')+(nE ? ', '+nE+' à reprendre' : '')+'.</b>' : esc(T.msg||'Traçage en cours…'))+'</p>'
+      + '<div style="max-height:46vh;overflow:auto"><table class="data-table" style="width:100%;font-size:12.5px"><thead><tr><th>#</th><th>Origine (A)</th><th>Camion</th><th class="num">kg</th><th>Connaissement B</th><th>Résultat</th></tr></thead><tbody>'
+      + T.lignes.map((l,i)=>'<tr><td class="num">'+(i+1)+'</td><td>'+esc(l.coopANom)+'</td><td>'+esc(l.code)+'</td><td class="num">'+fmtKg(l.kg)+'</td><td><b>'+esc(pr+l.num)+'</b></td><td>'
+        + (l.statut==='fait' ? '<span class="badge ok">✔ tracé</span> <span class="hint">'+esc(l.info||'')+'</span>' : l.statut==='erreur' ? '<span class="badge warn" title="'+esc(l.erreur)+'">⚠ '+esc(l.erreur)+'</span>' : l.statut==='cours' ? '<span class="badge info">en cours…</span>' : '<span class="badge neutral">en attente</span>')+'</td></tr>').join('')+'</tbody></table></div>';
+    const actions = T.fini ? '<div class="actions"><button class="btn" onclick="ocTlFermer()">Fermer</button>'+(ocLotLire().length ? '<button class="btn btn-primary" onclick="ocLotTelecharger()">⬇ Télécharger tout le dossier complet ('+ocLotLire().length+' camion'+(ocLotLire().length>1?'s':'')+')</button>' : '')+'</div>' : '<div class="actions"><span class="hint">Ne ferme pas la page pendant le traçage.</span></div>';
+    return '<div class="modal-overlay"><div class="modal wide">'+entete+corps+actions+'</div></div>';
+  }
+  if (T.etape===1){
+    corps = '<p class="hint" style="margin:0 0 10px">À remplir une seule fois : ça vaut pour tous les camions cochés.</p>'
+      + '<label class="field">Coopérative B (où l\'on trace) *<select onchange="ocTlChoixB(this.value)"><option value="">— choisir —</option>'+coopsOpt.map(c=>'<option value="'+esc(c.id)+'"'+(T.coopId===c.id?' selected':'')+'>'+esc(c.nom)+'</option>').join('')+'</select></label>'
+      + (B ? '<p class="hint" style="margin:4px 0 0">Préfixe des connaissements : <b>'+esc(pr||'—')+'</b> · dernier numéro enregistré : <b>'+(ocTracageAutoDernierNumero(T.coopId, pr)||'aucun')+'</b></p>' : '')
+      + '<div class="field" style="margin:12px 0 0"><div style="font-size:13px;margin-bottom:4px">Les camions tracés sur B sont *</div><div style="display:flex;gap:18px;font-size:13.5px">'
+      + '<label style="display:flex;gap:6px;align-items:center;cursor:pointer"><input type="radio" name="tlNature" value="certifie"'+(T.nature==='certifie'?' checked':'')+' onclick="ocTlSaisie(\'nature\',\'certifie\')"> Certifié</label>'
+      + '<label style="display:flex;gap:6px;align-items:center;cursor:pointer"><input type="radio" name="tlNature" value="ordinaire"'+(T.nature==='ordinaire'?' checked':'')+' onclick="ocTlSaisie(\'nature\',\'ordinaire\')"> Ordinaire</label></div></div>'
+      + '<label class="field" style="margin:12px 0 0">Fiche de traçabilité *<select onchange="ocTlSaisie(\'format\',this.value)"><option value="">— choisir le modèle —</option>'
+      + [['normal','Format normal (modèle ECORIGINE)'],['cargill','Format Cargill (EUDR Delivery Template)'],['deux','Les deux (normal + Cargill)']].map(x=>'<option value="'+x[0]+'"'+(T.format===x[0]?' selected':'')+'>'+x[1]+'</option>').join('')+'</select></label>'
+      + '<p class="hint" style="margin:4px 0 0">Le format Cargill ne sert que pour les camions ACT et Cargill ; les autres sortent en format normal.</p>'
+      + ocTlPotentielHtml(T);
+  } else if (T.etape===2){
+    corps = '<p class="hint" style="margin:0 0 8px">Les camions sont dans l\'ordre d\'arrivée. Donne le premier numéro : les suivants se mettent à la suite. Tu peux corriger n\'importe quelle ligne.</p>'
+      + '<div style="display:flex;gap:8px;align-items:center;margin:0 0 10px"><label class="hint" style="display:flex;gap:6px;align-items:center">Premier numéro de B <b>'+esc(pr)+'</b><input type="text" inputmode="numeric" value="'+esc(T.premier)+'" style="width:90px" oninput="ocTlSaisie(\'premier\',this.value)"></label><button class="btn btn-compact" onclick="ocTlNumeroter()">Numéroter à la suite</button></div>'
+      + '<div style="max-height:46vh;overflow:auto"><table class="data-table" style="width:100%;font-size:12.5px"><thead><tr><th>#</th><th>Origine (A)</th><th>Connaissement de A</th><th class="num">kg</th><th class="num">Sacs</th><th>N° de B</th></tr></thead><tbody>'
+      + T.lignes.map((l,i)=>'<tr><td class="num">'+(i+1)+'</td><td>'+esc(l.coopANom)+'</td><td>'+esc(l.code)+'</td><td class="num">'+fmtKg(l.kg)+'</td><td class="num">'+fmtNum(l.sacs)+'</td><td style="white-space:nowrap">'+esc(pr)+'<input type="text" inputmode="numeric" value="'+esc(l.num)+'" style="width:70px" oninput="ocTlSaisieLigne('+i+',\'num\',this.value)"></td></tr>').join('')+'</tbody></table></div>';
+  } else {
+    const opts = ocTracageAutoClientOptions();
+    const optsLigne = opts.replace('<option value="">— choisir le client —</option>','<option value="">comme par défaut</option>');
+    const sel = (html, val)=>val ? html.replace('value="'+esc(val)+'"','value="'+esc(val)+'" selected') : html;
+    corps = '<label class="field">Client par défaut (pour tous les camions) *<select onchange="ocTlSaisie(\'clientDefaut\',this.value); document.getElementById(\'tlNouveau\').style.display = this.value===\'__nouveau__\' ? \'\' : \'none\'">'+sel(opts, T.clientDefaut)+'</select></label>'
+      + '<label class="field" id="tlNouveau" style="margin:6px 0 0;'+(T.clientDefaut==='__nouveau__'?'':'display:none')+'">Nom du client<input type="text" value="'+esc(T.clientNouveau)+'" oninput="ocTlSaisie(\'clientNouveau\',this.value)"></label>'
+      + '<p class="hint" style="margin:10px 0 6px">Si certains camions vont chez un autre client, change-le sur leur ligne.</p>'
+      + '<div style="max-height:40vh;overflow:auto"><table class="data-table" style="width:100%;font-size:12.5px"><thead><tr><th>#</th><th>Origine (A)</th><th>Camion</th><th class="num">kg</th><th>N° de B</th><th>Client</th></tr></thead><tbody>'
+      + T.lignes.map((l,i)=>'<tr><td class="num">'+(i+1)+'</td><td>'+esc(l.coopANom)+'</td><td>'+esc(l.code)+'</td><td class="num">'+fmtKg(l.kg)+'</td><td><b>'+esc(pr+l.num)+'</b></td><td><select onchange="ocTlSaisieLigne('+i+',\'client\',this.value)">'+sel(optsLigne.replace('<option value="__nouveau__">+ Autre client…</option>',''), l.client)+'</select></td></tr>').join('')+'</tbody></table></div>';
+  }
+  const actions = '<div class="actions">'+(T.etape>1 ? '<button class="btn" onclick="ocTlRetour()">← Retour</button>' : '')+'<button class="btn" onclick="ocTlFermer()">Annuler</button>'
+    + (T.etape<3 ? '<button class="btn btn-primary" onclick="ocTlSuivant()">Suivant →</button>' : '<button class="btn btn-primary" onclick="ocTlLancer()">⚡ Tracer les '+T.lignes.length+' camions</button>')+'</div>';
+  return '<div class="modal-overlay"><div class="modal wide">'+entete+corps+actions+'</div></div>';
+}
+async function ocTlLancer(){
+  const T = ocTlEtat(); if (!T || T.enCours || _ocAutoEnCours) return;
+  const pr = ocTlPrefixe(), B = coopById(T.coopId);
+  if (!B || !pr){ showToast('Coopérative B ou préfixe manquant.'); return; }
+  for (const l of T.lignes){ if (!ocTlClientEffectif(T, l)){ showToast('Indique le client (par défaut ou sur la ligne du camion '+l.code+').'); return; } }
+  T.enCours = true; T.fini = false; T.lignes.forEach(l=>{ l.statut=''; l.erreur=''; l.info=''; }); _ocAutoEnCours = true; render();
+  let nOk = 0;
+  try{
+    for (let i=0; i<T.lignes.length; i++){
+      const l = T.lignes[i], numero = pr+String(l.num).trim(); l.statut = 'cours'; T.msg = 'Camion '+(i+1)+' / '+T.lignes.length+' : '+l.code+' → '+numero+'…';
+      if (!state.modal || state.modal.type!=='ocTraceLot') state.modal = { type:'ocTraceLot', payload:{} };
+      render();
+      try{
+        if ((state.achats||[]).some(a=>a.cooperative_id===T.coopId && String(a.connaissement)===numero && !a.producteur_id)) throw new Error('le connaissement '+numero+' existe déjà');
+        const it = ocTvItemParCle(l.coopAId, l.cle); if (!it) throw new Error('camion introuvable (déjà tracé ailleurs ?)');
+        const pre = ocTvPrefillItem(it, l.coopAId), campagneId = pre.campagneId, volumeKg = Math.round(Number(pre.volume))||0, nbSacs = Math.round(Number(pre.sacs))||0;
+        if (!campagneId) throw new Error('campagne inconnue pour cette date');
+        if (!(volumeKg>0) || !(nbSacs>0)) throw new Error('poids ou nombre de sacs du connaissement manquant');
+        const an = ocTvAnalyseProd(T.coopId, campagneId, volumeKg);
+        if (!an || an.aucun) throw new Error('limite du potentiel atteinte : plus aucun producteur avec de la marge sur B');
+        if (volumeKg>an.capTot) throw new Error('limite du potentiel atteinte : marge restante '+fmtKg(an.capTot)+' sur B');
+        const nbProd = Math.min(an.besoin, an.nElig);
+        const r = await ocTracerCoeur(T.coopId, campagneId, volumeKg, nbSacs, nbProd, pre.dateDebut, pre.dateFin, it, 'transfert', l.coopAId, null);
+        if (!r.ok) throw new Error(r.error);
+        const tr = ocTracageCourant(); if (!tr) throw new Error('traçage non retrouvé après enregistrement');
+        const A = await ocTracageDonneesA(tr), client = ocTlClientEffectif(T, l), formatFiche = ocTlFormatPour(T, client);
+        tr.natureCamion = T.nature; try{ ocTracageSauver(tr); }catch(e){}
+        let R; try{ R = await ocTracageAutoCoeur(tr, A, { numero, prefixe:pr, natureCamion:T.nature, client, formatFiche, garderLot:true, silencieux:true }); }
+        catch(e){ throw new Error('volume tracé, mais dossier non généré : '+((e && e.message)||e)); }
+        if (!R || !R.ok) throw new Error('volume tracé, mais dossier non généré : '+((R && R.raison)||'échec'));
+        l.statut = 'fait'; nOk++;
+        l.info = (R.rt && R.rt.ok ? 'ticket ✔' : 'ticket ✘')+' · fiche '+formatFiche+(R.extras && R.extras.length ? ' · analyse A ✔' : ' · analyse A ✘')+(R.lotInfo ? '' : ' · hors lot');
+        if (state.ordreSel) delete state.ordreSel[l.coopAId+'||'+l.cle];
+      }catch(e){ l.statut = 'erreur'; l.erreur = (e && e.message) ? e.message : String(e); }
+    }
+  } finally { T.enCours = false; T.fini = true; _ocAutoEnCours = false; T.msg = ''; if (!state.modal || state.modal.type!=='ocTraceLot') state.modal = { type:'ocTraceLot', payload:{} }; try{ _dossCache = null; }catch(e){} render();
+    showToast(nOk+' camion'+(nOk>1?'s':'')+' tracé'+(nOk>1?'s':'')+(T.lignes.length-nOk ? ' · '+(T.lignes.length-nOk)+' à reprendre' : '')+'. Télécharge le dossier complet.', nOk ? 'success' : 'error'); }
+}
 async function ocTracageAutoLancer(){
   if (_ocAutoEnCours) return;
   const tr = ocTracageCourant(); const pl = state.modal && state.modal.type==='ocTracageAuto' ? state.modal.payload : null;
@@ -17642,37 +17830,11 @@ async function ocTracageAutoLancer(){
   _ocAutoEnCours = true;
   try{
     const A = pl.A;
-    let mem = null; try{ const r = await supabaseClient.from('connaissement_memoire_finale').select('*').eq('cooperative_id', tr.coopId).maybeSingle(); mem = r && r.data; }catch(e){}
-    mem = mem || {};
-    const ov = { numeroComplet:numero, connCoopA:(A.coopA && A.coopA.id)||'', connCoopANom:(A.coopA && A.coopA.nom)||'', connDateSaisie:A.iso, connNumeroCampagne:(prefixe.split('-')[2]||''), connCampagneId:tr.campagneId,
-      connTraite: (function(){ const m = Number(String(A.iso).slice(5,7)); return (m>=9||m<=2) ? 'Principale' : 'Intermédiaire'; })(),
-      connTransporteur:A.transporteur, connImmatVehicule:A.immatVehicule, connImmatRemorque:A.immatRemorque, connChauffeur:A.chauffeur, connPoidsBrut:A.poidsBrut,
-      connDepartement:mem.departement||'', connSousPrefecture:mem.sous_prefecture||'', connAdresseExpediteur:mem.adresse_expediteur||'', connMagasinExpediteur:mem.magasin_expediteur||'',
-      connLieuDepart:mem.lieu_depart||'', connDistance:mem.distance!=null?mem.distance:'', connCoutTkm:mem.cout_tkm!=null?mem.cout_tkm:'' };
-    state.modal = null; render();
-    ov.sansOuverture = true;
-    const r = await genererConnaissement(tr.coopId, tr.volumeKg, tr.nbSacs, true, ov);
-    if (!r) return;
-    const tr2 = ocTracageCourant() || tr; tr2.natureCamion = natureCamion;
-    const clientOk = await ocEnregistrerClientCamion(tr.coopId, numero, client);   // avant les fiches : l'en-tête de la fiche normale porte le client
-    // La fiche rangée avait été construite avec le n° de A : on la refait avec celui de B (même chemin, même dossier).
-    if (tr2.fichePath){ try{ await ocFicheRegenerer(tr.coopId, numero, tr2.fichePath); state.fichesTracabilite = null; }catch(e){ console.warn('Fiche non refaite avec le n° de B :', e && e.message); } }
-    const rt = await ocTracageTicketAuto(tr2, A, { sansTelechargement:true });
-    // Fiche(s) de traçabilité de B, au modèle choisi, rangée(s) dans le même zip.
-    const fiches = [], echecsFiche = [];
-    if (formatFiche!=='cargill'){ try{ fiches.push(await ocFicheNormaleConstruire(tr.coopId, numero, client)); }catch(e){ echecsFiche.push('normale : '+(e && e.message ? e.message : e)); } }
-    if (formatFiche!=='normal'){ try{ fiches.push(await ocConstruireFicheCargill(tr.coopId, numero)); }catch(e){ echecsFiche.push('Cargill : '+(e && e.message ? e.message : e)); } }
-    // Feuille d'analyse de l'usine : copie à l'identique de celle de la liasse de A, dans le dossier de B.
-    const extras = []; let analyseRaison = '', analysePages = 0;
-    try{ const fa = await ocFeuilleAnalyseDeA(A.code, t=>showToast(t)); if (fa && fa.blob){ extras.push({ blob: fa.blob, nomFichier: fa.nomFichier }); analysePages = fa.pages; } else analyseRaison = (fa && fa.raison) || 'introuvable'; }catch(e){ analyseRaison = (e && e.message) ? e.message : String(e); }
-    let dl = null, lotInfo = null;
-    if (garderLot){
-      try{ lotInfo = await ocLotAjouter(tr.coopId, numero, r.html, rt.ok ? rt.fichier : null, fiches, { client, kg: tr.volumeKg, sacs: tr.nbSacs }, extras); }
-      catch(e){ showToast('Connaissement enregistré, mais le rangement du dossier a échoué : '+(e && e.message ? e.message : e)+'. Téléchargement direct à la place.', 'error'); }
-    }
-    if (!lotInfo){ try{ dl = await ocTelechargerConnaissementEtTicket(numero, r.html, rt.ok ? rt.fichier : null, fiches, extras); }catch(e){ showToast('Connaissement enregistré, mais le téléchargement groupé a échoué : '+(e && e.message ? e.message : e), 'error'); } }
+    const R = await ocTracageAutoCoeur(tr, A, { numero, prefixe, natureCamion, client, formatFiche, garderLot });
+    if (!R.ok){ showToast('Génération automatique impossible : '+R.raison, 'error'); return; }
     render();
-    showToast('Connaissement '+numero+' généré'+(rt.ok ? ', ticket de pesée établi' : '. Ticket : '+rt.raison)+(fiches.length ? ', fiche de traçabilité '+fiches.length+' fichier(s)' : '')+(extras.length ? ', feuille d\'analyse de l\'usine copiée ('+analysePages+' page'+(analysePages>1?'s':'')+')' : (analyseRaison ? ' — feuille d\'analyse non ajoutée ('+analyseRaison+')' : ''))+(echecsFiche.length ? ' — fiche non faite ('+echecsFiche.join(' ; ')+')' : '')+(clientOk ? ', client « '+client+' » enregistré' : ', client non enregistré')+(lotInfo ? ' — dossier rangé dans ORIGEN, rien téléchargé : '+lotInfo.n+' camion'+(lotInfo.n>1?'s':'')+' dans la liste. Trace les suivants, puis « Télécharger tout le dossier complet ».' : (dl ? ' — un seul fichier : '+dl.nomZip+(dl.pdfOk ? '.' : ' (connaissement en HTML : le PDF n\'a pas pu être fait).') : '.')), rt.ok && (dl || lotInfo) && !echecsFiche.length && clientOk ? 'success' : '');
+    const { rt, dl, lotInfo, echecsFiche, clientOk } = R;
+    showToast(R.msg+(lotInfo ? ' — dossier rangé dans ORIGEN, rien téléchargé : '+lotInfo.n+' camion'+(lotInfo.n>1?'s':'')+' dans la liste. Trace les suivants, puis « Télécharger tout le dossier complet ».' : (dl ? ' — un seul fichier : '+dl.nomZip+(dl.pdfOk ? '.' : ' (connaissement en HTML : le PDF n\'a pas pu être fait).') : '.')), rt.ok && (dl || lotInfo) && !echecsFiche.length && clientOk ? 'success' : '');
   }catch(e){ showToast('Génération automatique impossible : '+(e && e.message ? e.message : e), 'error'); }
   finally{ _ocAutoEnCours = false; }
 }
@@ -40367,6 +40529,7 @@ function _renderBrut(){
   }
 
   if (state.modal && state.modal.type==='ecartsUsine') html += ocEcartsModalHtml();
+  if (state.modal && state.modal.type==='ocTraceLot') html += ocTraceLotModalHtml();
 
   if (state.modal && state.modal.type==='nomsComplets'){
     const pl = state.modal.payload;
