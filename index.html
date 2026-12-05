@@ -5841,7 +5841,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-05-785';
+const APP_VERSION = '2026-12-05-786';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -19620,34 +19620,49 @@ function ocTransfertInfos(f){
 const OC_TF_FERMES_CLE = 'origenTracagesFermes';
 function ocTfFermesLire(){ try{ const l = JSON.parse(localStorage.getItem(OC_TF_FERMES_CLE)||'[]'); return new Set(Array.isArray(l) ? l : []); }catch(e){ return new Set(); } }
 function ocTfFermesEcrire(set){ try{ localStorage.setItem(OC_TF_FERMES_CLE, JSON.stringify(Array.from(set).slice(-500))); }catch(e){} }
-function ocTfFermer(id){ const f = (state.transferts||[]).find(t=>t.id===id); if (!f) return; const x = ocTransfertInfos(f); if (!x.numero){ showToast('Ce traçage n\'est pas terminé : le connaissement de B n\'est pas encore généré.'); return; }
-  const set = ocTfFermesLire(); set.add(id); ocTfFermesEcrire(set); showToast('Dossier de traçage fermé : il est dans « Traçages effectués ».', 'success'); render(); }
-function ocTfRouvrir(id){ const set = ocTfFermesLire(); set.delete(id); ocTfFermesEcrire(set); showToast('Dossier de traçage rouvert.', 'success'); render(); }
-// Liasse documentaire d'un traçage : tous les fichiers rangés dans ORIGEN pour son connaissement (connaissement, ticket, fiche, feuille d'analyse), en un seul zip.
-async function ocTfTelecharger(id){
-  const f = (state.transferts||[]).find(t=>t.id===id); if (!f) return;
-  const x = ocTransfertInfos(f); if (!x.numero){ showToast('Ce traçage n\'a pas encore de connaissement : pas de liasse à télécharger.'); return; }
+// Boutons du dossier de traçage (barre de l'encadré rouge) : agissent sur TOUS les traçages terminés de la liste ; une fois fermé, le dossier se range sur une seule ligne « Dossier de traçage sur une autre coopérative » qui s'ouvre pour faire revenir le même tableau.
+function ocTfIdsTerminesOuverts(){ const fermes = ocTfFermesLire(); return (state.transferts||[]).map(f=>Object.assign({ f }, ocTransfertInfos(f))).filter(x=>(x.prods.length>0 || x.numero) && x.numero && !fermes.has(x.f.id)).map(x=>x.f.id); }
+function ocTfIdsFermes(){ const fermes = ocTfFermesLire(); return (state.transferts||[]).map(f=>Object.assign({ f }, ocTransfertInfos(f))).filter(x=>(x.prods.length>0 || x.numero) && fermes.has(x.f.id)).map(x=>x.f.id); }
+function ocTfFermerDossier(){
+  const ids = ocTfIdsTerminesOuverts(); if (!ids.length){ showToast('Aucun traçage terminé à ranger : le connaissement de B doit être généré.'); return; }
+  const set = ocTfFermesLire(); ids.forEach(i=>set.add(i)); ocTfFermesEcrire(set);
+  showToast('Dossier de traçage fermé ('+ids.length+' traçage'+(ids.length>1?'s':'')+'). « Ouvrir le dossier de traçage » le fait revenir.', 'success'); render();
+}
+function ocTfOuvrirDossier(){
+  const ids = ocTfIdsFermes(), set = ocTfFermesLire(); ids.forEach(i=>set.delete(i)); ocTfFermesEcrire(set);
+  showToast('Dossier de traçage ouvert.', 'success'); render();
+}
+// Liasse documentaire : tous les fichiers rangés dans ORIGEN pour chaque connaissement (connaissement, ticket, fiche, feuille d'analyse), en un seul zip, un dossier par connaissement.
+async function ocTfTelechargerListe(ids){
   if (typeof JSZip==='undefined'){ showToast('Outil de compression indisponible (connexion internet requise).'); return; }
+  const cibles = (ids||[]).map(id=>(state.transferts||[]).find(t=>t.id===id)).filter(Boolean).map(f=>({ f, x: ocTransfertInfos(f) })).filter(c=>c.x.numero);
+  if (!cibles.length){ showToast('Aucun traçage terminé : pas de liasse à télécharger.'); return; }
   try{
-    showToast('Préparation de la liasse documentaire…');
-    const propre = ocLotDossierNom(x.numero), base = f.cooperative_id+'/dossiers_connaissement/'+propre;
-    const lst = await supabaseClient.storage.from('documents-coop').list(base, { limit:100 });
-    const noms = ((lst && lst.data) || []).filter(e=>e && e.name && e.id!==null);
-    if (!noms.length){ showToast('Aucun dossier rangé dans ORIGEN pour le connaissement '+x.numero+' (traçage fait avant le rangement automatique). Génère de nouveau le connaissement et le ticket depuis la chaîne de traçage.', 'error'); return; }
-    const zip = new JSZip(); let n = 0;
-    for (const e of noms){ const d = await supabaseClient.storage.from('documents-coop').download(base+'/'+e.name); if (d && d.data){ zip.folder(propre).file(e.name, d.data); n++; } }
-    if (!n){ showToast('Les fichiers n\'ont pas pu être lus.', 'error'); return; }
+    showToast('Préparation de la liasse documentaire ('+cibles.length+' traçage'+(cibles.length>1?'s':'')+')…');
+    const zip = new JSZip(); let n = 0; const sans = [];
+    for (const c of cibles){
+      const propre = ocLotDossierNom(c.x.numero), base = c.f.cooperative_id+'/dossiers_connaissement/'+propre;
+      const lst = await supabaseClient.storage.from('documents-coop').list(base, { limit:100 });
+      const noms = ((lst && lst.data) || []).filter(e=>e && e.name && e.id!==null);
+      let k = 0;
+      for (const e of noms){ const d = await supabaseClient.storage.from('documents-coop').download(base+'/'+e.name); if (d && d.data){ zip.folder(propre).file(e.name, d.data); n++; k++; } }
+      if (!k) sans.push(c.x.numero);
+    }
+    if (!n){ showToast('Aucun dossier rangé dans ORIGEN pour ces connaissements (traçages faits avant le rangement automatique). Génère de nouveau le connaissement et le ticket depuis la chaîne de traçage.', 'error'); return; }
     const blob = await zip.generateAsync({ type:'blob', compression:'DEFLATE' });
-    telechargerBlob(blob, 'Liasse_documentaire_'+propre+'.zip');
-    showToast('Liasse documentaire de '+x.numero+' téléchargée ('+n+' fichier'+(n>1?'s':'')+').', 'success');
+    const B = coopById(cibles[0].f.cooperative_id), nomB = String((B && B.nom) || 'traçages').replace(/[^A-Za-z0-9]+/g,'_').replace(/^_+|_+$/g,'');
+    telechargerBlob(blob, 'Liasse_documentaire_'+(cibles.length===1 ? ocLotDossierNom(cibles[0].x.numero) : nomB+'_'+cibles.length+'_tracages')+'.zip');
+    showToast('Liasse documentaire téléchargée : '+n+' fichier'+(n>1?'s':'')+', '+(cibles.length-sans.length)+' connaissement'+(cibles.length-sans.length>1?'s':'')+'.'+(sans.length ? ' Sans dossier rangé : '+sans.join(', ')+'.' : ''), sans.length ? 'info' : 'success');
   }catch(e){ showToast('Échec du téléchargement : '+((e && e.message)||e), 'error'); }
 }
-function ocTransfertLigneHtml(x, ferme, tr){
+function ocTfTelechargerOuverts(){ return ocTfTelechargerListe(ocTfIdsTerminesOuverts()); }
+function ocTfTelechargerFermes(){ return ocTfTelechargerListe(ocTfIdsFermes()); }
+function ocTransfertLigneHtml(x, tr){
   const f = x.f, B = coopById(f.cooperative_id), A = f.origine_coop_id ? coopById(f.origine_coop_id) : null;
   const nomA = (A && A.nom) || f.origine_nom || '', enCours = !!(tr && tr.ficheGenerationId===f.id);
   const fini = !!x.numero, bloque = !!(x.achatConn && (x.achatConn.obc_saisi_le || x.achatConn.declaration_ra_le || x.achatConn.declaration_ft_le || x.achatConn.bordereau_groupe_le));
   const id = escJs(f.id);
-  return '<div style="display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;padding:10px 12px;border:1px solid '+(ferme?'var(--border)':'rgba(214,69,65,.35)')+';border-radius:10px;'+(ferme?'background:rgba(255,255,255,.6);':'')+'">'
+  return '<div style="display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;padding:10px 12px;border:1px solid rgba(214,69,65,.35);border-radius:10px;">'
     + '<div style="min-width:240px;flex:1;font-size:13px;line-height:1.5;">'
     +   '<b>'+(nomA ? esc(nomA) : 'Origine non enregistrée')+'</b>'+(f.origine_code ? ' <span style="color:var(--ink-soft)">('+esc(f.origine_code)+')</span>' : '')
     +   ' <span style="color:#C0392B;font-weight:700;">→</span> <b>'+esc(B ? B.nom : f.cooperative_id)+'</b><br>'
@@ -19657,9 +19672,6 @@ function ocTransfertLigneHtml(x, ferme, tr){
     +   (bloque ? '<br><span style="color:#C0392B;">Déjà saisi dans OBC ou déclaré : annulation impossible ici.</span>' : '')
     + '</div>'
     + '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">'
-    +   '<button type="button" class="btn"'+(fini?'':' disabled')+' onclick="ocTfTelecharger(\''+id+'\')" title="Télécharge en un zip tous les documents rangés pour ce connaissement">⬇ Télécharger la liasse documentaire</button>'
-    +   (ferme ? '<button type="button" class="btn" onclick="ocTfRouvrir(\''+id+'\')">↩ Rouvrir le dossier</button>'
-               : '<button type="button" class="btn"'+(fini?'':' disabled title="Le connaissement de B n\'est pas encore généré"')+' onclick="ocTfFermer(\''+id+'\')">✔ Fermer le dossier de traçage</button>')
     +   '<button type="button" class="btn" style="background:#C0392B;color:#fff;border-color:#C0392B;"'+(bloque?' disabled title="Déjà saisi dans OBC ou déclaré"':'')+' onclick="ocTransfertAnnuler(\''+id+'\')">Annuler ce traçage</button>'
     + '</div></div>';
 }
@@ -19668,19 +19680,28 @@ function ocTransfertsHtml(){
   const tous = (state.transferts||[]).map(f=>Object.assign({ f }, ocTransfertInfos(f))).filter(x=>x.prods.length>0 || x.numero);
   if (!tous.length) return '';
   const fermes = ocTfFermesLire(), liste = tous.filter(x=>!fermes.has(x.f.id)), effectues = tous.filter(x=>fermes.has(x.f.id));
-  const tr = ocTracageCourant();
+  const tr = ocTracageCourant(), nTermines = liste.filter(x=>x.numero).length;
   let html = '';
   if (liste.length){
     html += '<div class="panel" style="background:rgba(214,69,65,.10);border:1px solid rgba(214,69,65,.45);">'
     + '<div class="panel-head"><div><h2 style="color:#C0392B;">Volumes tracés sur une autre coopérative ('+liste.length+')</h2>'
-    + '<p style="margin:2px 0 0;font-size:13px;">Chaque ligne montre la coopérative d\'origine (A), la coopérative sur laquelle le volume est tracé (B) et le connaissement de B. Télécharge la liasse documentaire, puis « Fermer le dossier de traçage » pour le ranger dans « Traçages effectués ». « Annuler ce traçage » retire les producteurs tracés, la fiche et le connaissement de B, et le connaissement de A revient dans la liste à tracer.</p></div>'
-    + (liste.length>1 ? '<div class="trc-actions"><button type="button" class="btn" style="background:#C0392B;color:#fff;border-color:#C0392B;" onclick="ocTransfertsAnnulerTous()" title="Annule d\'un coup tous les traçages de cette liste (sauf ceux déjà saisis dans OBC ou déclarés)">↩ Annuler tous les traçages ('+liste.length+')</button></div>' : '')
+    + '<p style="margin:2px 0 0;font-size:13px;">Chaque ligne montre la coopérative d\'origine (A), la coopérative sur laquelle le volume est tracé (B) et le connaissement de B. « Télécharger la liasse documentaire » récupère tous les documents en un zip ; « Fermer le dossier de traçage » range ce tableau sur une seule ligne (« Ouvrir le dossier de traçage » le fait revenir). « Annuler ce traçage » retire les producteurs tracés, la fiche et le connaissement de B, et le connaissement de A revient dans la liste à tracer.</p></div></div>'
+    + '<div class="trc-actions" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">'
+    +   (liste.length>1 ? '<button type="button" class="btn" style="background:#C0392B;color:#fff;border-color:#C0392B;" onclick="ocTransfertsAnnulerTous()" title="Annule d\'un coup tous les traçages de cette liste (sauf ceux déjà saisis dans OBC ou déclarés)">↩ Annuler tous les traçages ('+liste.length+')</button>' : '')
+    +   '<button type="button" class="btn"'+(nTermines?'':' disabled')+' onclick="ocTfTelechargerOuverts()" title="Télécharge en un seul zip les documents rangés pour tous les connaissements de cette liste">⬇ Télécharger la liasse documentaire'+(nTermines>1?' ('+nTermines+')':'')+'</button>'
+    +   '<button type="button" class="btn"'+(nTermines?'':' disabled title="Aucun connaissement de B généré"')+' onclick="ocTfFermerDossier()">✔ Fermer le dossier de traçage</button>'
     + '</div>'
-    + '<div style="display:flex;flex-direction:column;gap:8px;">'+liste.map(x=>ocTransfertLigneHtml(x, false, tr)).join('')+'</div></div>';
+    + '<div style="display:flex;flex-direction:column;gap:8px;margin-top:10px;">'+liste.map(x=>ocTransfertLigneHtml(x, tr)).join('')+'</div></div>';
   }
   if (effectues.length){
-    html += '<details class="panel" style="margin-top:10px"'+(state.tfEffectuesOuvert?' open':'')+' ontoggle="state.tfEffectuesOuvert=this.open"><summary style="cursor:pointer;font-weight:700;font-size:15px">🗂 Traçages effectués ('+effectues.length+') <span class="hint" style="font-weight:400">— dossiers fermés ; télécharger, annuler ou rouvrir</span></summary>'
-    + '<div style="display:flex;flex-direction:column;gap:8px;margin-top:10px">'+effectues.map(x=>ocTransfertLigneHtml(x, true, tr)).join('')+'</div></details>';
+    const kg = effectues.reduce((t,x)=>t+(Number(x.f.volume_total_kg)||0),0), B = coopById(effectues[0].f.cooperative_id);
+    html += '<div class="panel" style="margin-top:10px;display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;">'
+    + '<div style="min-width:240px;flex:1;"><b style="font-size:15px;">📁 Dossier de traçage sur une autre coopérative</b>'
+    + '<div class="hint" style="margin-top:2px">'+effectues.length+' traçage'+(effectues.length>1?'s':'')+' · '+fmtKg(kg)+(B ? ' · '+esc(B.nom) : '')+' — dossier fermé</div></div>'
+    + '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">'
+    +   '<button type="button" class="btn" onclick="ocTfTelechargerFermes()" title="Télécharge en un seul zip les documents rangés pour tous les connaissements de ce dossier">⬇ Télécharger la liasse documentaire</button>'
+    +   '<button type="button" class="btn-primary" onclick="ocTfOuvrirDossier()">↩ Ouvrir le dossier de traçage</button>'
+    + '</div></div>';
   }
   return html;
 }
