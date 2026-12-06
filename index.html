@@ -5844,7 +5844,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-06-812';
+const APP_VERSION = '2026-12-06-813';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -7218,6 +7218,7 @@ async function exportMultiLancer(){
   const pl = state.modal && state.modal.type==='exportMulti' ? state.modal.payload : null; if (!pl || !pl.sel.length) return;
   if (typeof JSZip === 'undefined'){ showToast("La bibliothèque de compression n'a pas pu se charger (connexion internet requise). Réessaie dans un instant."); return; }
   const propre = t=>String(t||'').normalize('NFD').replace(/[̀-ͯ]/g,'').replace(/[^a-z0-9]+/gi,'_').replace(/^_+|_+$/g,'');
+  if (pl.cle==='product_movements' && !(await ocExportAutorise(ocItemsTracesDe(pl.sel), 'Fiches de traçabilité des coopératives cochées'))) return;
   const btn = document.getElementById('exm-go'); if (btn){ btn.disabled = true; btn.textContent = 'Préparation…'; }
   try{
     const zip = new JSZip(), alleger = state.stockageAllegerPdf!==false;
@@ -16568,6 +16569,14 @@ function lotsModalsHtml(){
       + '</tbody></table></div></div>'
       + '<div class="actions"><button class="btn" id="exm-touton"'+(pl.sel.length ? '' : ' disabled')+' onclick="exportMultiToutonLancer()" title="Un seul classeur au modèle Touton (registre, traçage, usinage) pour les coopératives cochées, quels que soient leurs clients">📗 Classeur Touton ('+pl.sel.length+')</button><button class="btn btn-primary" id="exm-go"'+(pl.sel.length ? '' : ' disabled')+' onclick="exportMultiLancer()">⬇ Exporter ('+pl.sel.length+' coopérative'+(pl.sel.length>1?'s':'')+')</button><button class="btn" onclick="closeModal()">Fermer</button></div></div></div>';
   }
+  if (m.type==='ocControleExport'){
+    const pl = m.payload, P = pl.problemes || [];
+    return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal" style="max-width:980px;width:96vw"><h3>Contrôle final : export bloqué</h3><div id="modal-fields">'
+      + '<div class="hint" style="margin:0 0 8px"><b>Aucun fichier n\'a été téléchargé.</b> '+P.length+' camion'+(P.length>1?'s':'')+' sur '+pl.n+' ne respecte'+(P.length>1?'nt':'')+' pas les règles de traçage. Retrace ces camions (« Refaire de zéro » dans le dossier de la coopérative) puis relance l\'export.</div>'
+      + '<div style="overflow:auto;max-height:55vh"><table class="data-table" style="width:100%;font-size:12.5px"><thead><tr><th>Coopérative</th><th>Camion</th><th>Écarts constatés</th></tr></thead><tbody>'
+      + P.slice(0,200).map(x=>'<tr><td>'+esc(x.nom)+'</td><td>'+esc(x.code)+'</td><td>'+x.msgs.map(esc).join(' · ')+'</td></tr>').join('')
+      + '</tbody></table></div></div><div class="actions"><button class="btn btn-primary" onclick="closeModal()">Fermer</button></div></div></div>';
+  }
   if (m.type==='ocFormatFiche'){
     const pl = m.payload, n = pl.items.length;
     return '<div class="modal-overlay" onclick="if(event.target===this)ocFormatFicheFermer()"><div class="modal"><h3>Fiche de traçabilité : quel format ?</h3>'
@@ -18948,6 +18957,7 @@ function exportMultiClientsParCoop(){
 }
 async function exportMultiToutonLancer(){
   const pl = state.modal && state.modal.type==='exportMulti' ? state.modal.payload : null; if (!pl || !pl.sel.length){ showToast('Coche au moins une coopérative.'); return; }
+  if (!(await ocExportAutorise(ocItemsTracesDe(pl.sel), 'Classeur Touton'))) return;
   const btn = document.getElementById('exm-touton'); if (btn){ btn.disabled = true; btn.textContent = 'Préparation…'; }
   try{
     const R = rdueRapportDe((state.lotsUsinage||[]).filter(l=>rdueNumLot(l)!=null).sort(rdueParNum));
@@ -18966,6 +18976,9 @@ async function rdueTelechargerTout(client, formatFiche){
   if (client!==rdueEtat().client && !apercu){ showToast('Aperçu pas encore prêt : réessaie dans un instant.'); return; }
   const R = apercu ? apercu.R : rdueRapport();
   if (!R.lots.length){ showToast('Aucun lot sélectionné pour ce client.'); return; }
+  { const idsT = new Set((state.achats||[]).filter(a=>a.producteur_id && a.connaissement).map(a=>a.cooperative_id+'|'+String(a.connaissement).trim()));
+    const itemsT = []; R.cams.forEach(c=>{ const k = c.a.cooperative_id+'|'+String(c.a.connaissement||'').trim(); if (c.a.connaissement && idsT.has(k)) itemsT.push({ coopId:c.a.cooperative_id, code:String(c.a.connaissement).trim() }); });
+    if (!(await ocExportAutorise(itemsT, 'Dossier RDUE '+client))) return; }
   const propre = t=>String(t||'').normalize('NFD').replace(/[̀-ͯ]/g,'').replace(/[^a-z0-9]+/gi,'_').replace(/^_+|_+$/g,'');
   const nums = R.lots.map(o=>rdueNumLot(o.l)).filter(n=>n!=null);
   const mn = nums.length ? Math.min.apply(null,nums) : '', mx = nums.length ? Math.max.apply(null,nums) : '';
@@ -20167,7 +20180,7 @@ function renderTracageTab(){
     return '<div class="panel" style="padding-bottom:6px"><div class="panel-head"><div><h2>Traçage &amp; dossier RDUE</h2></div></div>' + ocEtapeStepperHtml() + '</div>' + renderDossierRdue();
   }
   const actif = ocTracageSousActif();
-  let html = ocUrgenceHtml() + '<div class="panel" style="padding-bottom:6px"><div class="panel-head"><div><h2>Traçage &amp; dossier RDUE</h2><p style="margin:2px 0 0;color:var(--ink-soft);font-size:13px">Une suite en 3 étapes, dans l\'ordre : qui trace, le traçage (dossiers par traitant, ce qu\'il reste à tracer), puis le dossier de conformité RDUE.</p></div></div>'
+  let html = '<div class="panel" style="padding-bottom:6px"><div class="panel-head"><div><h2>Traçage &amp; dossier RDUE</h2><p style="margin:2px 0 0;color:var(--ink-soft);font-size:13px">Une suite en 3 étapes, dans l\'ordre : qui trace, le traçage (dossiers par traitant, ce qu\'il reste à tracer), puis le dossier de conformité RDUE.</p></div></div>'
     + ocEtapeStepperHtml()
     + '</div>';
   if (actif==='qui-trace') html += '<div class="panel">' + ocPartenairesHtml() + '</div>';
@@ -22652,6 +22665,7 @@ async function ocFormatFicheChoisir(choix){
   // Le format choisi ici (normal / cargill / deux) s'applique sans filtrage à tous les éléments de la sélection (décision de Nabi, pas devinée
   // à partir du champ « client »). En sens inverse : télécharger au format Cargill FAIT du client de ces camions « Cargill » (ocMarquerClientCargill).
   const pl = state.modal && state.modal.type==='ocFormatFiche' ? state.modal.payload : null; if (!pl || !pl.items.length) return;
+  if (!(await ocExportAutorise(pl.items, 'Fiches de traçabilité'))) return;
   const faits = [], ko = [];
   try{
     const z = pl.items.length>1 ? new JSZip() : null; let un = null;
@@ -22684,6 +22698,7 @@ async function ocCargillTousDossier(coopId, cle){
     const D = ocDossierDonnees(coopId, cle); if (!D) return;
     const codes = D.lignes.filter(l=>l.nous && l.st==='trace' && ocCargillEstCamion(coopId, l.code)).map(l=>l.code);
     if (!codes.length){ showToast('Aucun camion Cargill déjà tracé dans cette série.'); return; }
+    if (!(await ocExportAutorise(codes.map(code=>({ coopId, code })), 'Fiches Cargill'))) return;
     const z = new JSZip(); let n = 0, kg = 0;
     for (const code of codes){ const f = await ocConstruireFicheCargill(coopId, code); z.file(f.nomFichier, f.blob); n++; kg += f.kg; }
     const c = coopById(coopId);
@@ -23587,6 +23602,84 @@ async function ocTracageRelire(coopId, code, attendu){
   if (L.some(r=>!(Number(r.nombre_sacs)>=1) || Number(r.nombre_sacs)!==Math.round(Number(r.nombre_sacs)))) ecarts.push('ligne sans sac ou avec un nombre de sacs non entier');
   if (attendu.sacs>0){ const Bd = ocBandeKgSac(attendu.kg, attendu.sacs), hors = L.filter(r=>{ const q = (Number(r.quantite_kg)||0)/(Number(r.nombre_sacs)||1); return q<Bd.lo*0.95 || q>Bd.hi*1.05; }).length; if (hors) ecarts.push(hors+' ligne(s) avec un poids par sac illogique'); }
   return { ecarts, lignes:L.length, kg, ids:L.map(r=>r.id) };
+}
+// ===== Contrôle FINAL avant tout export de fichiers (règle de Nabi, 06/12/2026) =====
+// Avant de sortir la moindre fiche ou le moindre dossier, ORIGEN RELIT en base tout ce qui est tracé pour les camions concernés et le recontrôle avec les règles :
+// poids = connaissement, sacs = connaissement (entiers, ≥ 1 par ligne), aucun producteur en double, producteurs présents, camion non refoulé, plafond respecté,
+// au plus 1 producteur pour 2 sacs et poids par sac dans la fourchette. Au moindre écart l'export est BLOQUÉ et la liste des écarts s'affiche.
+// Camions déjà transmis à un client (Touton), conservés tels quels sur ordre de Nabi (06/12/2026) : poids, sacs, doublons, producteurs et plafond sont contrôlés, pas le poids par sac.
+const OC_TRACAGES_FIGES = new Set(['SC120491-2026-2-19','SC120491-2026-2-20','SC101590-2026-2-1','SC100670-2026-2-5','SC110940-2026-2-10','SC111345-2026-2-12','SC070498-2026-2-46']);
+function ocItemsTracesDe(coopIds){
+  const vus = new Map();
+  const ids = new Set(coopIds||[]);
+  (state.achats||[]).forEach(a=>{ if (a.producteur_id && a.connaissement && ids.has(a.cooperative_id)) vus.set(a.cooperative_id+'|'+String(a.connaissement).trim(), { coopId:a.cooperative_id, code:String(a.connaissement).trim() }); });
+  return Array.from(vus.values());
+}
+async function ocControleAvantExport(items){
+  const vus = new Map();
+  (items||[]).forEach(it=>{ if (it && it.coopId && it.code) vus.set(it.coopId+'|'+String(it.code).trim(), { coopId:it.coopId, code:String(it.code).trim() }); });
+  const parCoop = new Map(); vus.forEach(x=>{ if (!parCoop.has(x.coopId)) parCoop.set(x.coopId, []); parCoop.get(x.coopId).push(x.code); });
+  const problemes = [];
+  const ajoute = (coopId, code, msgs)=>{ if (msgs.length){ const c = coopById(coopId); problemes.push({ coopId, nom:c ? c.nom : coopId, code, msgs }); } };
+  const farmsParCoop = new Map();
+  (state.producteurs||[]).forEach(p=>{ if (!p.farm_id) return; if (!farmsParCoop.has(p.cooperative_id)) farmsParCoop.set(p.cooperative_id, new Map()); farmsParCoop.get(p.cooperative_id).set(p.farm_id, p); });
+  for (const [coopId, codes] of parCoop){
+    const parCode = new Map(codes.map(c=>[c, { camion:null, lignes:[] }]));
+    let lectureOk = true;
+    for (let i=0; i<codes.length && lectureOk; i+=20){
+      const lot = codes.slice(i, i+20);
+      for (let from=0; lectureOk; from+=1000){
+        const r = await supabaseClient.from('achats').select('id,producteur_id,quantite_kg,nombre_sacs,connaissement,refoulee,campagne_id,periode').eq('cooperative_id', coopId).in('connaissement', lot).order('id').range(from, from+999);
+        if (r.error){ lectureOk = false; codes.forEach(c=>ajoute(coopId, c, ['relecture en base impossible : '+r.error.message])); break; }
+        (r.data||[]).forEach(a=>{ const e = parCode.get(String(a.connaissement).trim()); if (!e) return; if (a.producteur_id) e.lignes.push(a); else e.camion = a; });
+        if (!r.data || r.data.length<1000) break;
+      }
+    }
+    if (!lectureOk) continue;
+    const farms = farmsParCoop.get(coopId) || new Map();
+    // Plafond : cumul réel en base (toutes les lignes de la campagne, période principale) pour les producteurs de ces camions.
+    const cumuls = new Map();
+    const parCamp = new Map();
+    parCode.forEach(e=>e.lignes.forEach(l=>{ if ((l.periode||'principale')==='principale' && l.campagne_id){ if (!parCamp.has(l.campagne_id)) parCamp.set(l.campagne_id, new Set()); parCamp.get(l.campagne_id).add(l.producteur_id); } }));
+    for (const [camp, set] of parCamp){ try{ cumuls.set(camp, await ocTracageCumulBase(coopId, camp, Array.from(set))); }catch(e){ cumuls.set(camp, null); } }
+    for (const code of codes){
+      const e = parCode.get(code), msgs = [], fige = OC_TRACAGES_FIGES.has(code), L = e.lignes, n = L.length;
+      if (!e.camion) msgs.push('camion introuvable en base');
+      else if (e.camion.refoulee) msgs.push('camion refoulé : il ne doit pas être tracé');
+      if (!n){ msgs.push('aucun producteur tracé en base'); ajoute(coopId, code, msgs); continue; }
+      const kgL = L.reduce((t,r)=>t+(Number(r.quantite_kg)||0),0), sacsL = L.reduce((t,r)=>t+(Number(r.nombre_sacs)||0),0);
+      const kgC = e.camion ? (Number(e.camion.quantite_kg)||0) : 0, sacsC = e.camion ? Math.round(Number(e.camion.nombre_sacs)||0) : 0;
+      if (e.camion && Math.abs(kgL-kgC)>1) msgs.push('poids tracé '+fmtKg(kgL)+' ≠ poids du connaissement '+fmtKg(kgC));
+      if (e.camion && sacsC>0 && Math.abs(sacsL-sacsC)>0.001) msgs.push(sacsL+' sacs tracés ≠ '+sacsC+' sacs du connaissement');
+      if (new Set(L.map(r=>r.producteur_id)).size!==n) msgs.push('producteur en double');
+      if (L.some(r=>!(Number(r.nombre_sacs)>=1) || Number(r.nombre_sacs)!==Math.round(Number(r.nombre_sacs)))) msgs.push('ligne sans sac ou nombre de sacs non entier');
+      if (farms.size){ const abs = L.filter(r=>!farms.has(r.producteur_id)).length; if (abs) msgs.push(abs+' producteur(s) absent(s) de la base de la coopérative'); }
+      if (!fige && sacsC>0){
+        if (n>Math.floor(sacsC/2)) msgs.push(n+' producteurs pour '+sacsC+' sacs (plus d\'un producteur pour 2 sacs)');
+        const Bd = ocBandeKgSac(kgC, sacsC), hors = L.filter(r=>{ const q = (Number(r.quantite_kg)||0)/(Number(r.nombre_sacs)||1); return q<Bd.lo*0.95 || q>Bd.hi*1.05; }).length;
+        if (hors) msgs.push(hors+' ligne(s) avec un poids par sac illogique (hors '+Math.round(Bd.lo)+' à '+Math.round(Bd.hi)+' kg/sac)');
+      }
+      { const camps = new Set(L.map(r=>r.campagne_id).filter(Boolean)); let depasse = 0, nonLu = false;
+        L.forEach(r=>{ if ((r.periode||'principale')!=='principale' || !r.campagne_id) return; const cm = cumuls.get(r.campagne_id); if (!cm){ nonLu = true; return; }
+          const p = farms.get(r.producteur_id); if (!p) return; const plaf = effectiveCeiling(p, r.campagne_id, 'principale'); if (plaf>0 && (cm.get(r.producteur_id)||0) > plaf+1) depasse++; });
+        if (nonLu) msgs.push('plafond non vérifiable (lecture des achats impossible)');
+        if (depasse) msgs.push(depasse+' producteur(s) au-dessus de leur plafond ('+plafondPctLib(coopId)+')'); }
+      ajoute(coopId, code, msgs);
+    }
+  }
+  return { ok: problemes.length===0, n: vus.size, problemes };
+}
+// À appeler en tête de chaque export : renvoie true si tout est conforme, sinon affiche les écarts et renvoie false (l'export ne part pas).
+async function ocExportAutorise(items, libelle){
+  try{
+    if (!items || !items.length) return true;
+    showToast('Contrôle final du traçage avant export…');
+    const R = await ocControleAvantExport(items);
+    if (R.ok){ showToast('Contrôle final conforme : '+R.n+' camion'+(R.n>1?'s':'')+' vérifié'+(R.n>1?'s':'')+' en base.', 'success'); return true; }
+    state.modal = { type:'ocControleExport', payload:{ n:R.n, problemes:R.problemes, libelle:libelle||'' } }; render(); return false;
+  }catch(e){
+    showToast('Contrôle final impossible, export annulé : '+(e && e.message ? e.message : e), 'error'); return false;
+  }
 }
 async function ocAppliquerSimCamion(coopId, code, opt){
   opt = opt||{}; const cle = coopId+'|'+String(code||'').trim().toUpperCase();
