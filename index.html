@@ -5844,7 +5844,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-06-804';
+const APP_VERSION = '2026-12-06-805';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -16543,7 +16543,7 @@ function lotsModalsHtml(){
         rows.push('<tr style="opacity:.8"><td>'+(nb>1 ? plage[0].seq+'–'+plage[nb-1].seq : plage[0].seq)+'</td><td>Ailleurs</td><td class="hint">'+nb+' camion'+(nb>1?'s':'')+' livré'+(nb>1?'s':'')+' ailleurs'+(toutSim ? '' : ' — non simulé'+(nb>1?'s':'')+' (client inconnu)')+'</td><td></td><td class="num">'+(toutSim ? '≈ '+fmtKg(nb*35000) : '—')+'</td><td>'+(toutSim ? badge('simule') : '<span class="hint" style="margin:0">ignoré</span>')+'</td><td class="num">'+(toutSim ? plage.reduce((t,x)=>t+x.nProd,0) : '—')+'</td><td></td></tr>');
         i = j+1;
       }
-      corps = '<div style="display:flex;gap:18px;flex-wrap:wrap;margin:10px 0;font-size:13.5px"><span><b>'+D.nNous+'</b> chez nous</span><span><b>'+D.nTrace+'</b> tracé'+(D.nTrace>1?'s':'')+'</span><span><b>'+D.nSimule+'</b> simulé'+(D.nSimule>1?'s':'')+'</span><span style="color:'+(D.nATracer?'#b36b00':'#1e8449')+'"><b>'+D.nATracer+'</b> à tracer</span><span>série <b>'+esc(D.g.cle)+'</b> · n° 1 à '+D.g.max+'</span></div>'
+      corps = '<div style="display:flex;gap:18px;flex-wrap:wrap;margin:10px 0;font-size:13.5px"><span><b>'+D.nNous+'</b> chez nous</span><span><b>'+D.nTrace+'</b> tracé'+(D.nTrace>1?'s':'')+' chez nous</span><span><b>'+D.nSimule+'</b> simulé'+(D.nSimule>1?'s':'')+'</span>'+(D.nExtTot ? '<span style="color:#6B4E9B"><b>'+D.nExtTrace+' / '+D.nExtTot+'</b> camion'+(D.nExtTot>1?'s':'')+' externe'+(D.nExtTot>1?'s':'')+' tracé'+(D.nExtTrace>1?'s':'')+' (chez le traitant, hors de nos volumes)</span>' : '')+'<span style="color:'+(D.nATracer?'#b36b00':'#1e8449')+'"><b>'+D.nATracer+'</b> à tracer</span><span>série <b>'+esc(D.g.cle)+'</b> · n° 1 à '+D.g.max+'</span></div>'
         + (!nP ? '<div class="hint" style="color:#b9770e;margin:0 0 8px">Cette coopérative n\'a aucun producteur dans ORIGEN : sa base doit être importée avant de tracer.</div>' : '')
         + '<div class="achats-defile" style="max-height:50vh;overflow:auto"><table class="tbl-fiches tbl-dense"><thead><tr><th>N°</th><th>Origine</th><th>Connaissement</th><th>Date</th><th class="num">Poids</th><th>Statut</th><th class="num">Producteurs</th><th></th></tr></thead><tbody>'+rows.join('')+'</tbody></table></div>';
     }
@@ -19909,6 +19909,19 @@ async function ocPlafondEnregistrer(coopId){
   if (state.limitesLignes) ocLimitesCalculer(); else render();
 }
 // Limites de livraison : ce que chaque coopérative peut encore livrer chez nous, sous le plafond de 70 % du potentiel, une fois déduits ses camions tracés (chez nous et chez le traitant) et simulés (livrés ailleurs).
+// Tracé chez nous = camions dont le connaissement existe dans ORIGEN (déchargé chez nous). Un camion du fichier d'un traitant, même tracé producteur par producteur, n'est jamais « chez nous ».
+function ocTraceRepartition(coopId, campId){
+  const norm = v=>String(v||'').trim().toUpperCase();
+  const orig = new Set((state.achats||[]).filter(a=>a.cooperative_id===coopId && !a.producteur_id && a.connaissement).map(a=>norm(a.connaissement)));
+  let nous = 0, externe = 0;
+  (state.achats||[]).forEach(a=>{
+    if (a.cooperative_id!==coopId || !a.producteur_id) return;
+    if (campId && a.campagne_id!==campId) return;
+    const kg = Number(a.quantite_kg)||0;
+    if (a.connaissement && orig.has(norm(a.connaissement))) nous += kg; else externe += kg;
+  });
+  return { nous, externe };
+}
 function ocLimitesCalculer(){
   const coopIds = new Set();
   (state.achats||[]).forEach(a=>{ if (a.producteur_id && a.cooperative_id) coopIds.add(a.cooperative_id); });
@@ -19920,8 +19933,7 @@ function ocLimitesCalculer(){
     const camp = (as.filter(a=>a.producteur_id && a.campagne_id).slice(-1)[0] || as.filter(a=>a.campagne_id).slice(-1)[0] || {}).campagne_id || (((state.tracaSim||[]).find(r=>r.cooperative_id===coopId))||{}).campagne_id;
     if (!camp) return;
     const pc = ocPotentielCoop(coopId, camp, 0); if (!(pc.pot>0)) return;
-    const tracé = as.filter(a=>a.producteur_id && a.campagne_id===camp).reduce((t,a)=>t+(Number(a.quantite_kg)||0),0);
-    const exterieur = (state.connExt||[]).filter(e=>e.cooperative_id===coopId).reduce((t,e)=>t+(Number(e.kg)||0),0);
+    const rp = ocTraceRepartition(coopId, camp), tracé = rp.nous, exterieur = rp.externe;
     const simule = (state.tracaSim||[]).filter(r=>r.cooperative_id===coopId && r.campagne_id===camp && !r.reel).reduce((t,r)=>t+(Number(r.kg)||0),0);
     lignes.push({ coopId, nom:c.nom, pot:pc.pot, plafond:pc.plafond, trace:tracé, exterieur, simule, marge:pc.marge, camions:Math.floor(pc.marge/40000), pctUtilise:pc.pctUtilise });
   });
@@ -19939,7 +19951,7 @@ function ocLimitesHtml(){
   return '<details class="panel" style="margin-top:10px"'+(state.limitesOuvert?' open':'')+' ontoggle="state.limitesOuvert=this.open">'+tete
     + '<div style="margin:10px 0 8px;font-size:13px;color:var(--ink-soft)">Limite chez nous = marge restante sous le plafond du potentiel (70 % par défaut, modifiable pour chaque coopérative). Quand elle est atteinte, ORIGEN refuse de tracer d\'autres camions sur la coopérative. Un camion ≈ 40 t. <button type="button" class="btn btn-compact" style="margin-left:8px" onclick="ocLimitesCalculer()">↻ Recalculer</button></div>'
     + '<div style="overflow:auto"><table class="tbl" style="width:100%;font-size:13.5px;border-collapse:collapse"><thead><tr style="text-align:left;background:var(--surface-2)">'
-    + ['Coopérative','Potentiel','Plafond (réglable)','Plafond en kg','Déjà tracé','dont chez le traitant','Simulé (livré ailleurs)','Limite chez nous','Camions encore possibles','État'].map((h,i)=>'<th style="padding:8px 10px;white-space:nowrap;'+(i>0&&i<9&&i!==2?'text-align:right':'')+'">'+h+'</th>').join('')+'</tr></thead><tbody>'
+    + ['Coopérative','Potentiel','Plafond (réglable)','Plafond en kg','Tracé chez nous','Camions externes tracés (hors chez nous)','Simulé (livré ailleurs)','Limite chez nous','Camions encore possibles','État'].map((h,i)=>'<th style="padding:8px 10px;white-space:nowrap;'+(i>0&&i<9&&i!==2?'text-align:right':'')+'">'+h+'</th>').join('')+'</tr></thead><tbody>'
     + L.map(l=>'<tr style="border-top:1px solid var(--border)"><td style="padding:8px 10px;font-weight:600">'+esc(l.nom)+'</td>'
       + '<td style="padding:8px 10px;text-align:right">'+fmtKg(l.pot)+'</td><td style="padding:8px 10px">'+ocPlafondEditeurHtml(l.coopId)+'</td>'
       + [l.plafond,l.trace,l.exterieur,l.simule].map(x=>'<td style="padding:8px 10px;text-align:right">'+fmtKg(x)+'</td>').join('')
@@ -20057,7 +20069,7 @@ function ocPartenaireHtml(){
     h += '<div class="panel" style="border-left:6px solid #6B4E9B"><div class="panel-head"><div><h2 style="color:#6B4E9B">Livrées ailleurs — simulation et marge</h2><p style="margin:2px 0 0;font-size:13px;color:var(--ink-soft)">Ces camions comptent dans le potentiel de la coopérative mais pas dans nos volumes. La marge dit ce qu\'elle peut encore nous livrer sous les 70 % ; ORIGEN refuse de tracer au-delà.</p></div></div><div style="padding:0 18px 16px;display:flex;flex-direction:column;gap:10px">'
       + B.map(g=>{
         const pc = ocPotentielCoop(g.coopId, g.campagneId, 0);
-        const tracé = (state.achats||[]).filter(a=>a.cooperative_id===g.coopId && a.producteur_id && (!g.campagneId || a.campagne_id===g.campagneId)).reduce((t,a)=>t+(Number(a.quantite_kg)||0),0);
+        const rp = ocTraceRepartition(g.coopId, g.campagneId), tracé = rp.nous, tracéExt = rp.externe;
         const simule = (state.tracaSim||[]).filter(r=>r.cooperative_id===g.coopId && (!g.campagneId || r.campagne_id===g.campagneId)).reduce((t,r)=>t+(Number(r.kg)||0),0);
         const coul = pc.marge<=40000 ? '#C0392B' : (pc.marge<200000 ? '#B36B00' : '#1E8449'), lib = pc.marge<=40000 ? 'Limite atteinte' : (pc.marge<200000 ? 'Bientôt atteinte' : 'Marge confortable');
         const cel = (k,v,st)=>'<div style="min-width:120px"><div style="font-size:12px;color:var(--ink-soft)">'+k+'</div><div style="font-size:15px;font-weight:700;'+(st||'')+'">'+v+'</div></div>';
@@ -20065,7 +20077,7 @@ function ocPartenaireHtml(){
         + '<div style="font-size:14px"><b>'+esc(g.nom)+'</b> <span style="color:var(--ink-soft)">· '+g.items.length+' camions · '+fmtKg(g.kg)+(g.clients.length ? ' · '+esc(g.clients.join(', ')) : '')+(g.traitants.length ? ' · via '+esc(g.traitants.join(', ')) : '')+'</span> '
         + '<span style="display:inline-block;padding:3px 10px;border-radius:999px;font-weight:700;font-size:12.5px;color:#fff;background:'+coul+'">'+lib+'</span></div>'
         + '<button type="button" class="btn" style="background:#6B4E9B;color:#fff;border-color:#6B4E9B;font-weight:700" onclick="ocPartFichesChoisir(\''+escJs(g.coopId)+'\')">⬇ Fiches de traçabilité</button></div>'
-        + '<div style="display:flex;gap:18px;flex-wrap:wrap;margin-top:10px">'+cel('Potentiel', fmtKg(pc.pot))+cel('Plafond '+plafondPctLib(g.coopId), fmtKg(pc.plafond))+cel('Régler le plafond', ocPlafondEditeurHtml(g.coopId))+cel('Déjà tracé chez nous', fmtKg(tracé))+cel('Simulé (livré ailleurs)', fmtKg(simule))
+        + '<div style="display:flex;gap:18px;flex-wrap:wrap;margin-top:10px">'+cel('Potentiel', fmtKg(pc.pot))+cel('Plafond '+plafondPctLib(g.coopId), fmtKg(pc.plafond))+cel('Régler le plafond', ocPlafondEditeurHtml(g.coopId))+cel('Tracé chez nous', fmtKg(tracé))+cel('Camions externes tracés', fmtKg(tracéExt))+cel('Simulé (livré ailleurs)', fmtKg(simule))
         + cel('Limite chez nous', fmtKg(pc.marge), 'color:'+coul)+cel('Camions encore possibles', fmtNum(Math.floor(pc.marge/40000)))+'</div>'+detail(g)+'</div>'; }).join('')
       + '</div></div>';
   }
@@ -23050,8 +23062,9 @@ function ocDossierDonnees(coopId, cle){
     if (extCommun && st!=='trace') st = sim.has(seq) ? 'simule' : 'extatracer';
     lignes.push({ seq, code, nous: !!c && (!ext || extCommun), ext, extCommun, clientFinal: c ? (c.clientFinal||'') : '', awa, usine: c ? c.usine : '', kg:c ? c.kg : 0, iso:c ? c.iso : '', st, nProd: c ? (nParCode.get(code)||0) : (sim.has(seq) ? (sim.get(seq).alloc||[]).length : 0) });
   }
-  const ours = lignes.filter(l=>l.nous);
-  return { g, campId, lignes, groupes:gs, nNous:ours.length, nTrace:ours.filter(l=>l.st==='trace').length, nSimule:ours.filter(l=>l.st==='simule').length, nATracer:ours.filter(l=>l.st==='atracer').length, nAutre:ours.filter(l=>l.st==='autre').length, nExt:ours.filter(l=>l.extCommun && l.st!=='trace').length };
+  // « Chez nous » = connaissement présent dans ORIGEN (déchargé chez nous). Les camions du fichier d'un traitant (même client final) sont comptés à part : jamais « chez nous ».
+  const ours = lignes.filter(l=>l.nous && !l.ext), exts = lignes.filter(l=>l.ext && l.extCommun);
+  return { g, campId, lignes, groupes:gs, nExtTot:exts.length, nExtTrace:exts.filter(l=>l.st==='trace').length, nNous:ours.length, nTrace:ours.filter(l=>l.st==='trace').length, nSimule:ours.filter(l=>l.st==='simule').length, nATracer:ours.filter(l=>l.st==='atracer').length, nAutre:ours.filter(l=>l.st==='autre').length, nExt:ours.filter(l=>l.extCommun && l.st!=='trace').length };
 }
 // Toutes les coopératives qui ont au moins un connaissement chez nous (au format CCC-année-saison-n°) : le dossier vaut pour tout le monde,
 // car une coopérative qui livre chez nous peut aussi livrer ailleurs puis revenir.
@@ -23064,7 +23077,7 @@ function ocDossiersListe(){
     const gs = ocSimGroupes(c.id); if (!gs.length) return;
     const d = gs.map(g=>ocDossierDonnees(c.id, g.cle)).filter(Boolean); if (!d.length) return;
     const usines = Array.from(new Set((state.achats||[]).filter(a=>a.cooperative_id===c.id && !a.producteur_id && !a.refoulee && a.connaissement && a.usine_dechargement).map(a=>{ const st = sachSiteDe(a.usine_dechargement); return st ? st.nom : String(a.usine_dechargement).trim(); })));
-    liste.push({ c, nAutre:d.reduce((t,x)=>t+x.nAutre,0), nNous:d.reduce((t,x)=>t+x.nNous,0), nTrace:d.reduce((t,x)=>t+x.nTrace,0), nSimule:d.reduce((t,x)=>t+x.nSimule,0), nATracer:d.reduce((t,x)=>t+x.nATracer,0), nExt:d.reduce((t,x)=>t+x.nExt,0), usines,
+    liste.push({ c, nAutre:d.reduce((t,x)=>t+x.nAutre,0), nNous:d.reduce((t,x)=>t+x.nNous,0), nTrace:d.reduce((t,x)=>t+x.nTrace,0), nSimule:d.reduce((t,x)=>t+x.nSimule,0), nATracer:d.reduce((t,x)=>t+x.nATracer,0), nExt:d.reduce((t,x)=>t+x.nExt,0), nExtTrace:d.reduce((t,x)=>t+(x.nExtTrace||0),0), usines,
       awahus:(state.achats||[]).some(a=>a.cooperative_id===c.id && !a.producteur_id && !a.refoulee && a.connaissement && ocATracerSite(a)),
       awahusSeul:(state.achats||[]).some(a=>a.cooperative_id===c.id && !a.producteur_id && !a.refoulee && a.connaissement && ocAwahusSite(a)),
       nProd:(state.producteurs||[]).filter(p=>p.cooperative_id===c.id && p.farm_id).length });
@@ -23198,7 +23211,7 @@ function renderDossiersTab(){
       + '<td class="num">'+x.nNous+'</td><td class="num">'+x.nTrace+'</td><td class="num">'+x.nSimule+'</td>'
       + '<td class="num">'+(x.nATracer ? '<span class="badge warn" style="font-weight:700;font-size:13px">'+x.nATracer+' à tracer</span>'
         : x.nSimule ? '<span class="badge warn" style="font-weight:700;font-size:13px">'+x.nSimule+' simulé'+(x.nSimule>1?'s':'')+', pas tracé'+(x.nSimule>1?'s':'')+'</span>'
-        : '<span class="badge ok">à jour</span>'+((x.nAutre||x.nExt) ? ' <span class="hint">· '+((x.nAutre||0)+(x.nExt||0))+' tracé'+(((x.nAutre||0)+(x.nExt||0))>1?'s':'')+' par le partenaire</span>' : ''))+'</td>'
+        : '<span class="badge ok">à jour</span>'+(x.nAutre ? ' <span class="hint">· '+x.nAutre+' tracé'+(x.nAutre>1?'s':'')+' par le partenaire</span>' : '')+(x.nExtTrace ? ' <span class="hint">· '+x.nExtTrace+' camion'+(x.nExtTrace>1?'s':'')+' externe'+(x.nExtTrace>1?'s':'')+' tracé'+(x.nExtTrace>1?'s':'')+' (hors chez nous)</span>' : '')+(x.nExt ? ' <span class="hint">· '+x.nExt+' camion'+(x.nExt>1?'s':'')+' externe'+(x.nExt>1?'s':'')+' à tracer</span>' : ''))+'</td>'
       + '<td style="white-space:nowrap"><button class="btn btn-primary btn-compact" onclick="ocDossierOuvrir(\''+escJs(x.c.id)+'\')">Ouvrir le dossier</button></td></tr>';
     const entete = (titre, detail)=>'<tr class="tr-grp"><td colspan="10">'+titre+' <span class="d">'+detail+'</span></td></tr>';
     html += '<div class="achats-defile"><table class="tbl-fiches"><thead><tr><th>Coopérative</th><th>N° CCC</th><th>Usine(s)</th><th class="num">Producteurs</th><th class="num" title="Camions de cette coopérative à tracer pour les lots de ce '+(groupe==='traitant'?'traitant':'client')+'">'+libColonne+'</th><th class="num">Chez nous</th><th class="num">Tracés</th><th class="num">Simulés</th><th class="num">Reste à tracer</th><th></th></tr></thead><tbody>'
