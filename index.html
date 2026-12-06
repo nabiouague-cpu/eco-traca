@@ -5844,7 +5844,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-06-811';
+const APP_VERSION = '2026-12-06-812';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -22255,7 +22255,9 @@ function ocAllouerVolume(eligibles, volumeTotalKg, nbDemande, maxProd, minLigne)
 // chaque ligne producteur doit rester proche de r (de 0,75 r à 1,5 r : pour r ≈ 65 kg, de 49 à 98 kg par sac).
 function ocBandeKgSac(kg, sacs){
   const S = Math.max(1, Math.round(Number(sacs)||0)), r = (Number(kg)||0)/S;
-  return { r:r, lo:0.75*r, hi:1.5*r };   // hi = 2 × lo : tout poids de ligne ≥ lo a au moins un nombre de sacs entier qui reste dans la bande
+  // Fourchette LARGE (un sac réel peut peser 30, 40, 60, 80 kg…) avec un plafond dur de 95 kg par sac : aucune ligne n'a un poids par sac illogique,
+  // mais les lignes ne se ressemblent pas. Si la moyenne du camion sort de cette plage (camion très léger ou très lourd), la plage suit la moyenne.
+  return { r:r, lo:Math.min(30, 0.5*r), hi:Math.max(95, 1.3*r) };
 }
 // Bornes de sacs de chaque ligne (entier ≥ 1, kg/sacs dans la bande) et faisabilité : la somme des sacs doit pouvoir tomber exactement sur le total du connaissement.
 function ocSacsBornes(allocations, N){
@@ -22266,7 +22268,7 @@ function ocSacsBornes(allocations, N){
 }
 function ocSacsFaisable(allocations, N){ N = Math.round(Number(N)||0); return allocations.length>0 && N>=allocations.length && ocSacsBornes(allocations, N).faisable; }
 // Répartit le nombre de sacs (entier, connu par le connaissement) sur les lignes producteurs : au prorata des kg, avec un léger aléa,
-// chaque ligne ≥ 1 sac et à un poids par sac logique (bande ci-dessus). La somme tombe exactement sur le total.
+// chaque ligne ≥ 1 sac et à un poids par sac logique (bande ci-dessus), avec des poids par sac bien différents d'une ligne à l'autre. La somme tombe exactement sur le total.
 function ocRepartirSacs(allocations, nombreSacsTotal){
   const N = Math.max(0, Math.round(Number(nombreSacsTotal)||0));
   const n = allocations.length;
@@ -22276,7 +22278,7 @@ function ocRepartirSacs(allocations, nombreSacsTotal){
     const Bo = ocSacsBornes(allocations, N);
     if (Bo.faisable){
       const r = Bo.B.r;
-      allocations.forEach((a,i)=>{ const u = 0.9 + 0.2*Math.random(); res[i] = Math.min(Bo.mx[i], Math.max(Bo.mn[i], Math.round((Number(a.kg)||0)/(r*u)))); });
+      allocations.forEach((a,i)=>{ const u = 0.55 + 0.9*Math.random(); res[i] = Math.min(Bo.mx[i], Math.max(Bo.mn[i], Math.round((Number(a.kg)||0)/(r*u)))); });
       let tot = res.reduce((t,x)=>t+x,0);
       for (let g=0; tot!==N && g<200000; g++){
         if (tot<N){ const c = []; res.forEach((x,i)=>{ if (x<Bo.mx[i]) c.push(i); }); if (!c.length) break; res[c[Math.floor(Math.random()*c.length)]]++; tot++; }
@@ -39449,10 +39451,17 @@ async function rattraperFichesRecues(){
   const demandeById = {};
   (state.demandesCoop||[]).forEach(d=>{ demandeById[d.id]=d; });
   const avecParcelles = new Set((state.achats||[]).filter(a=>a.producteur_id && a.connaissement).map(a=>a.cooperative_id+'|'+String(a.connaissement).toUpperCase()));
-  const aTraiter = (state.demandeFichiers||[]).filter(f=>{
+  const aTraiterBrut = (state.demandeFichiers||[]).filter(f=>{
     const d = demandeById[f.demande_id];
     return f.type==='product_movements' && f.connaissement && d && d.statut==='acceptee' && !avecParcelles.has(d.cooperative_id+'|'+String(f.connaissement).toUpperCase());
   });
+  // Un camion dont le traçage a été réinitialisé (archive « Reset général ») n'est PAS réenregistré tout seul : il se retrace avec les contrôles.
+  const aTraiter = [];
+  for (const f of aTraiterBrut){
+    let reinit = false;
+    try{ const rr = await supabaseClient.from('achats_tracage_archive').select('id').eq('connaissement', f.connaissement).like('motif','Reset général%').limit(1); reinit = !!(rr && rr.data && rr.data.length); }catch(e){}
+    if (!reinit) aTraiter.push(f);
+  }
   if (aTraiter.length===0){ await alertesPlafondManquantesAdmin(); return; }
   state._rattrapageFiches = true;
   let nb = 0, kg = 0; const echecs = [];
