@@ -5844,7 +5844,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-06-808';
+const APP_VERSION = '2026-12-06-809';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -16717,6 +16717,7 @@ function lotsModalsHtml(){
   if (m.type==='liasseBordRapport') return renderLiasseBordRapportModal(m);
   if (m.type==='potentielCoops') return renderPotentielCoopsModal(m);
   if (m.type==='controleTracage') return renderControleTracageModal(m);
+  if (m.type==='tracageLot') return renderTracageLotModal(m);
   if (m.type==='bordereauParticulier') return renderBordereauParticulierModal(m);
   if (m.type==='liasseCompil') return renderLiasseCompilModal(m);
   if (m.type==='liasseTri') return renderLiasseTriModal(m);
@@ -19394,14 +19395,7 @@ function rdueVerifAppliquerSims(){
   const V = state.rdueVerif, r = V && V.res[1], liste = r && r.simules ? r.simules : [];
   if (!liste.length) return;
   askConfirm('Appliquer la simulation ?\n\n'+liste.length+' camion'+(liste.length>1?'s':'')+' ('+liste.map(x=>x.code).join(', ')+') passe'+(liste.length>1?'nt':'')+' en vrai traçage : la répartition simulée devient les achats des producteurs et la fiche de traçabilité est enregistrée.', async ()=>{
-    let ok = 0; const ko = [];
-    for (const x of liste){
-      try{ const res = await ocAppliquerSimCamion(x.coopId, x.code); if (res.ok) ok++; else ko.push(x.code+' : '+res.ko); }
-      catch(e){ ko.push(x.code+' : '+(e && e.message ? e.message : e)); }
-    }
-    state.fichesTracabilite = null;
-    showToast(ok+' camion'+(ok>1?'s':'')+' tracé'+(ok>1?'s':'')+' pour de bon'+(ko.length ? ' · non appliqué : '+ko.join(' ; ') : '')+'.', ko.length ? 'error' : 'success');
-    rdueVerifLancer();
+    await ocTracageLot(liste.map(x=>({ coopId:x.coopId, code:x.code })), { apres:()=>{ state.fichesTracabilite = null; rdueVerifLancer(); } });
   });
 }
 // Boutons de la vérification : ils emmènent directement là où se règle le problème.
@@ -23458,18 +23452,101 @@ function ocRefaireDossier(){
   ocRefaireDemander([{ coopId:pl.coopId, codes:ocRefaireCodes(pl.coopId, pl.cle, false) }], 'Refaire de zéro la traçabilité de '+(c ? c.nom : 'cette coopérative')+' (série '+pl.cle+') ?');
 }
 // ---- Appliquer la simulation enregistrée aux camions chez nous : la répartition simulée devient un VRAI traçage (achats producteurs + fiche rangée dans le dossier) ----
-// Garde-fou anti-doublon : un camion ne se trace qu'UNE fois. On regarde la BASE (pas la mémoire de l'écran, qui peut être périmée : deuxième onglet, double clic,
-// rechargement partiel) et on bloque un second traçage du même camion lancé pendant que le premier tourne encore.
+// ============ TRAÇAGE SÉCURISÉ (un camion ou un lot) ============
+// Règle unique pour TOUS les chemins de traçage (un camion, « Appliquer », « Tout tracer », lot) :
+//  1. avant d'écrire : camion connu et pas déjà tracé EN BASE, simulation complète, poids réparti = poids du camion, producteurs existants et sans doublon,
+//     plafond de chaque producteur respecté d'après les achats LUS EN BASE (pas la mémoire de l'écran) ;
+//  2. écriture ;
+//  3. après avoir écrit : relecture en base (lignes, poids, doublons) ; au moindre écart le camion est annulé (archivé puis retiré) ;
+//  4. tout est inscrit dans le journal (tracage_journal). La base refuse en plus un second traçage du même camion (verrou).
 const _tracEnCours = new Set();
-async function ocAppliquerSimCamion(coopId, code){
-  const cle = coopId+'|'+String(code||'').trim().toUpperCase();
+async function ocTracageJournal(entrees){
+  try{ const uid = state.session && state.session.user ? state.session.user.id : null;
+    await supabaseClient.from('tracage_journal').insert((entrees||[]).map(e=>({ lot_id:e.lot||null, cooperative_id:e.coopId, connaissement:e.code, statut:e.statut, kg:e.kg==null?null:Math.round(e.kg), lignes:e.lignes==null?null:e.lignes, producteurs:e.producteurs==null?null:e.producteurs, detail:Object.assign({ par:uid }, e.detail||{}) })));
+  }catch(e){ console.warn('Journal de traçage non enregistré :', e && e.message); }
+}
+// Cumul LU EN BASE des producteurs d'une coopérative pour la campagne (période principale), par paquets pour ne pas dépasser la taille d'une requête.
+async function ocTracageCumulBase(coopId, campagneId, farms){
+  const m = new Map(); const ids = Array.from(new Set(farms));
+  for (let i=0;i<ids.length;i+=80){
+    const { data, error } = await supabaseClient.from('achats').select('producteur_id,quantite_kg').eq('cooperative_id', coopId).eq('campagne_id', campagneId).eq('periode','principale').in('producteur_id', ids.slice(i,i+80)).limit(5000);
+    if (error) throw new Error(error.message);
+    (data||[]).forEach(r=>m.set(r.producteur_id, (m.get(r.producteur_id)||0)+(Number(r.quantite_kg)||0)));
+  }
+  return m;
+}
+// Contrôle d'un camion AVANT écriture. consomme = kg déjà prévus pour ces producteurs par les camions précédents du même lot.
+async function ocTracageVerifier(coopId, code, consomme, opt){
+  opt = opt||{}; const pb = [], al = [], cs = ocSimAnalyseCode(code);
+  const res = { coopId, code, pb, al, kg:0, nProd:0, allocs:null, ok:false };
+  if (!cs){ pb.push('numéro de connaissement non reconnu'); return res; }
+  const it = ocTvCandidats(coopId).find(x=>x.code===code);
+  const x = it ? null : (state.connExt||[]).find(r=>r.cooperative_id===coopId && String(r.code).trim()===String(code).trim());
+  if (!it && !x){ pb.push('ce connaissement n\'est ni à tracer chez nous ni dans le fichier du traitant (ou il est refoulé / déjà tracé)'); return res; }
+  const kgRef = Math.round(Number(it ? it.kg : x.kg)||0); res.kg = kgRef;
+  if (!(kgRef>0)) pb.push('poids du camion inconnu ou nul');
+  const campagneId = (x && x.campagne_id) || (it ? ocTvPrefillItem(it, coopId).campagneId : '') || (state.campagneFilter && state.campagneFilter!=='all' ? state.campagneFilter : '');
+  if (!campagneId){ pb.push('campagne non reconnue'); return res; }
+  const dejaTrace = await supabaseClient.from('achats').select('id', { count:'exact', head:true }).eq('cooperative_id', coopId).eq('connaissement', String(code).trim()).not('producteur_id','is',null);
+  if (dejaTrace.error){ pb.push('vérification en base impossible : '+dejaTrace.error.message); return res; }
+  if ((dejaTrace.count||0)>0){ pb.push('déjà tracé en base ('+dejaTrace.count+' lignes)'); return res; }
+  const row = (state.tracaSim||[]).find(r=>r.cooperative_id===coopId && r.serie===cs.cle && r.seq===cs.seq && (r.campagne_id||'')===campagneId);
+  if (!row){ if (opt.simulationOptionnelle) al.push('simulation à créer au moment du traçage'); else pb.push('pas de simulation enregistrée pour ce camion'); res.ok = pb.length===0; return res; }
+  if (Number(row.manque_kg)>0) pb.push('limite du potentiel atteinte : '+fmtKg(row.manque_kg)+' sans producteur');
+  const alloc = (row.alloc||[]).map(a=>({ farm:a.farm, kg:Math.round(Number(a.kg)||0) }));
+  if (!alloc.length){ pb.push('simulation vide'); return res; }
+  res.nProd = alloc.length; res.allocs = alloc;
+  const farms = alloc.map(a=>a.farm);
+  if (new Set(farms).size!==farms.length) pb.push('un producteur apparaît deux fois dans la répartition');
+  if (alloc.some(a=>!(a.kg>0))) pb.push('une ligne de la répartition a un poids nul');
+  const prods = (state.producteurs||[]).filter(p=>p.cooperative_id===coopId && p.farm_id), pm = new Map(prods.map(p=>[p.farm_id,p]));
+  const absents = farms.filter(f=>!pm.has(f)); if (absents.length) pb.push(absents.length+' producteur(s) introuvable(s) dans la base de la coopérative');
+  const somme = alloc.reduce((t,a)=>t+a.kg,0), ecart = Math.abs(somme-kgRef);
+  if (ecart>5) pb.push('poids réparti '+fmtKg(somme)+' ≠ poids du camion '+fmtKg(kgRef)+' (écart '+fmtKg(ecart)+')'); else if (ecart>0) al.push('écart d\'arrondi de '+ecart+' kg');
+  if (!absents.length){
+    let cumulBase; try{ cumulBase = await ocTracageCumulBase(coopId, campagneId, farms); }catch(e){ pb.push('lecture des achats en base impossible : '+e.message); return res; }
+    const depasse = [];
+    alloc.forEach(a=>{ const p = pm.get(a.farm), plafond = effectiveCeiling(p, campagneId, 'principale'), deja = (cumulBase.get(a.farm)||0)+((consomme&&consomme.get(a.farm))||0);
+      if (!(plafond>0)) depasse.push(a.farm+' (sans potentiel)'); else if (deja + a.kg > plafond + 1) depasse.push(a.farm+' (+'+Math.round(deja + a.kg - plafond)+' kg)'); });
+    if (depasse.length) pb.push(depasse.length+' producteur(s) dépasseraient leur plafond ('+plafondPctLib(coopId)+') : '+depasse.slice(0,3).join(', ')+(depasse.length>3?'…':''));
+  }
+  res.ok = pb.length===0; return res;
+}
+// Relecture en base après écriture : nombre de lignes, poids, doublons. Retourne la liste des écarts (vide = conforme).
+async function ocTracageRelire(coopId, code, attendu){
+  const { data, error } = await supabaseClient.from('achats').select('id,producteur_id,quantite_kg').eq('cooperative_id', coopId).eq('connaissement', String(code).trim()).not('producteur_id','is',null).limit(5000);
+  if (error) return { ecarts:['relecture impossible : '+error.message], lignes:0 };
+  const L = data||[], kg = L.reduce((t,r)=>t+(Number(r.quantite_kg)||0),0), ecarts = [];
+  if (L.length!==attendu.lignes) ecarts.push(L.length+' lignes en base au lieu de '+attendu.lignes);
+  if (Math.abs(kg-attendu.kg)>1) ecarts.push(fmtKg(kg)+' en base au lieu de '+fmtKg(attendu.kg));
+  if (new Set(L.map(r=>r.producteur_id)).size!==L.length) ecarts.push('producteur en double');
+  return { ecarts, lignes:L.length, kg, ids:L.map(r=>r.id) };
+}
+async function ocAppliquerSimCamion(coopId, code, opt){
+  opt = opt||{}; const cle = coopId+'|'+String(code||'').trim().toUpperCase();
   if (_tracEnCours.has(cle)) return { ko:'traçage déjà en cours pour ce camion' };
   _tracEnCours.add(cle);
   try{
-    const { data, error } = await supabaseClient.from('achats').select('id').eq('cooperative_id', coopId).eq('connaissement', String(code).trim()).not('producteur_id','is',null).limit(1);
-    if (error) return { ko:'vérification impossible, rien n\'a été tracé : '+error.message };
-    if (data && data.length) return { ko:'ce camion est déjà tracé en base : rien n\'a été ajouté (pour le refaire, supprime d\'abord son traçage)' };
-    return await ocAppliquerSimCamionCoeur(coopId, code);
+    const V = await ocTracageVerifier(coopId, code, opt.consomme, { simulationOptionnelle:false });
+    if (!V.ok){ await ocTracageJournal([{ lot:opt.lot, coopId, code, statut:'refuse', kg:V.kg, detail:{ problemes:V.pb } }]); return { ko:V.pb.join(' ; ') }; }
+    const r = await ocAppliquerSimCamionCoeur(coopId, code);
+    if (!r || !r.ok){ await ocTracageJournal([{ lot:opt.lot, coopId, code, statut:'refuse', kg:V.kg, detail:{ problemes:[(r && r.ko) || 'échec'] } }]); return r; }
+    const R = await ocTracageRelire(coopId, code, { lignes:r.nProd, kg:r.kg });
+    if (R.ecarts.length){
+      // Écart après écriture : on annule ce camion (archivé puis retiré) et on le signale.
+      try{
+        const { data } = await supabaseClient.from('achats').select('*').eq('cooperative_id', coopId).eq('connaissement', String(code).trim()).not('producteur_id','is',null).limit(5000);
+        const rows = data||[];
+        for (let i=0;i<rows.length;i+=200) await supabaseClient.from('achats_tracage_archive').insert(rows.slice(i,i+200).map(a=>({ cooperative_id:coopId, connaissement:code, motif:'traçage annulé : écart constaté à la relecture ('+R.ecarts.join(' ; ')+')', achat:a })));
+        const ids = rows.map(a=>a.id); for (let i=0;i<ids.length;i+=200) await supabaseClient.from('achats').delete().in('id', ids.slice(i,i+200));
+        const fiches = Array.from(new Set(rows.map(a=>a.fiche_generation_id).filter(Boolean))); if (fiches.length){ await supabaseClient.from('fiches_tracabilite_generees').delete().in('id', fiches); }
+        state.achats = (state.achats||[]).filter(a=>!(a.cooperative_id===coopId && a.connaissement===code && a.producteur_id));
+      }catch(e){ console.warn('Annulation du camion', e); }
+      await ocTracageJournal([{ lot:opt.lot, coopId, code, statut:'annule', kg:r.kg, lignes:R.lignes, detail:{ ecarts:R.ecarts } }]);
+      return { ko:'annulé après relecture en base : '+R.ecarts.join(' ; ') };
+    }
+    await ocTracageJournal([{ lot:opt.lot, coopId, code, statut:'trace', kg:r.kg, lignes:r.nProd, producteurs:r.nProd, detail:{ alertes:V.al } }]);
+    r.alertes = V.al; return r;
   } finally { _tracEnCours.delete(cle); }
 }
 async function ocAppliquerSimCamionCoeur(coopId, code){
@@ -23509,20 +23586,76 @@ async function ocAppliquerSimCamionCoeur(coopId, code){
   await ocSimSupprimer(coopId, campagneId, cs.cle, cs.seq);   // ce camion est tracé pour de bon : sa ligne de simulation disparaît pour ne pas compter deux fois
   return { ok:true, nProd:allocations.length, kg:volumeKg };
 }
+// ---- Traçage en lot : 1) contrôle complet de tous les camions, 2) tu valides la liste, 3) écriture camion par camion avec relecture, 4) rapport ----
+async function ocTracageLot(items, opt){
+  opt = opt||{};
+  const lot = genId('lot'), liste = [], vus = new Set();
+  (items||[]).forEach(x=>{ const k = x.coopId+'|'+String(x.code).trim().toUpperCase(); if (vus.has(k)) return; vus.add(k); liste.push({ coopId:x.coopId, code:x.code }); });
+  if (!liste.length){ showToast('Aucun camion à tracer.'); return; }
+  const ordre = (a,b)=>String(a.coopId).localeCompare(String(b.coopId)) || (((ocSimAnalyseCode(a.code)||{}).seq||0)-((ocSimAnalyseCode(b.code)||{}).seq||0));
+  liste.sort(ordre);
+  state.modal = { type:'tracageLot', payload:{ lot, etape:'controle', liste, res:[], opt, rapport:null } }; render();
+  const consomme = new Map(), resultats = [];
+  for (const x of liste){
+    let V; try{ V = await ocTracageVerifier(x.coopId, x.code, consomme.get(x.coopId), { simulationOptionnelle:!!opt.simulationOptionnelle }); }catch(e){ V = { coopId:x.coopId, code:x.code, pb:[(e && e.message) || String(e)], al:[], kg:0, ok:false }; }
+    if (V.ok && V.allocs){ const m = consomme.get(x.coopId) || new Map(); V.allocs.forEach(a=>m.set(a.farm, (m.get(a.farm)||0)+a.kg)); consomme.set(x.coopId, m); }
+    resultats.push(V);
+    if (state.modal && state.modal.type==='tracageLot' && state.modal.payload.lot===lot){ state.modal.payload.res = resultats.slice(); render(); }
+  }
+  const pl = state.modal && state.modal.type==='tracageLot' && state.modal.payload.lot===lot ? state.modal.payload : null;
+  if (pl){ pl.etape = 'valider'; pl.res = resultats; render(); }
+  await ocTracageJournal(resultats.filter(r=>!r.ok).map(r=>({ lot, coopId:r.coopId, code:r.code, statut:'bloque', kg:r.kg, detail:{ problemes:r.pb } })));
+}
+async function ocTracageLotLancer(){
+  const pl = state.modal && state.modal.type==='tracageLot' ? state.modal.payload : null; if (!pl || pl.etape!=='valider') return;
+  const aFaire = pl.res.filter(r=>r.ok); if (!aFaire.length){ showToast('Aucun camion conforme à tracer.'); return; }
+  pl.etape = 'ecriture'; pl.fait = 0; pl.total = aFaire.length; pl.rapport = []; render();
+  const consomme = new Map(), okCodes = [];
+  for (const r of aFaire){
+    let out; try{ out = await (pl.opt.executer || ocAppliquerSimCamion)(r.coopId, r.code, { lot:pl.lot }); }catch(e){ out = { ko:(e && e.message) ? e.message : String(e) }; }
+    if (out && out.ok){ okCodes.push({ coopId:r.coopId, code:r.code }); pl.rapport.push({ code:r.code, coopId:r.coopId, ok:true, kg:out.kg, nProd:out.nProd, al:out.alertes||[] }); }
+    else pl.rapport.push({ code:r.code, coopId:r.coopId, ok:false, motif:(out && out.ko) || 'échec' });
+    pl.fait++; if (state.modal && state.modal.payload===pl) render();
+  }
+  _dossCache = null; state.fichesTracabilite = null; pl.etape = 'rapport'; pl.okCodes = okCodes; render();
+}
+function ocTracageLotFermer(){
+  const pl = state.modal && state.modal.type==='tracageLot' ? state.modal.payload : null; const okCodes = pl && pl.okCodes;
+  const apres = pl && pl.opt && pl.opt.apres;
+  closeModal();
+  if (apres) apres(okCodes||[]);
+  else if (okCodes && okCodes.length) ocFormatFicheProposer(okCodes);
+}
+function renderTracageLotModal(m){
+  const pl = m.payload, nom = id=>{ const c = coopById(id); return c ? c.nom : id; };
+  const ligne = (r, i)=>'<tr style="background:'+(r.ok?'#F2F8F4':'#FDECEA')+'"><td>'+esc(nom(r.coopId))+'</td><td><b>'+esc(r.code)+'</b></td><td style="text-align:right">'+(r.kg?fmtKg(r.kg):'—')+'</td><td style="text-align:right">'+(r.nProd||'—')+'</td><td>'+(r.ok ? '<span class="badge ok">conforme</span>'+(r.al&&r.al.length ? ' <span class="hint" style="margin:0">'+esc(r.al.join(' ; '))+'</span>' : '') : '<span class="badge danger">bloqué</span> '+esc(r.pb.join(' ; ')))+'</td></tr>';
+  let corps = '';
+  if (pl.etape==='controle' || pl.etape==='valider'){
+    const ok = pl.res.filter(r=>r.ok).length, ko = pl.res.length-ok;
+    corps = '<div class="hint" style="margin:0 0 8px">'+(pl.etape==='controle' ? 'Contrôle en cours : '+pl.res.length+' / '+pl.liste.length+' camion(s)…' : 'Contrôle terminé : <b>'+ok+'</b> camion(s) conforme(s)'+(ko ? ', <b style="color:#B42318">'+ko+' bloqué(s)</b> (rien ne sera écrit pour eux)' : '')+'. Rien n\'est encore enregistré.')+'</div>'
+      + '<div class="achats-defile" style="max-height:48vh;overflow:auto"><table class="tbl-fiches tbl-dense"><thead><tr><th>Coopérative</th><th>Camion</th><th style="text-align:right">Poids</th><th style="text-align:right">Producteurs</th><th>Contrôle</th></tr></thead><tbody>'+pl.res.map(ligne).join('')+'</tbody></table></div>'
+      + '<div class="hint" style="margin:8px 0 0">Contrôlé pour chaque camion : pas déjà tracé (lu en base), simulation complète, poids réparti = poids du camion, producteurs existants et sans doublon, plafond de chaque producteur respecté d\'après les achats lus en base. Après écriture, chaque camion est relu en base ; au moindre écart il est annulé.</div>';
+  } else if (pl.etape==='ecriture'){
+    corps = '<div style="margin:6px 0 10px;font-size:14px">Écriture en cours : <b>'+pl.fait+' / '+pl.total+'</b> camion(s). Ne ferme pas cette fenêtre.</div><div style="height:8px;background:#E7ECEA;border-radius:6px;overflow:hidden"><div style="height:8px;width:'+Math.round(pl.fait/Math.max(1,pl.total)*100)+'%;background:#1F6E5C"></div></div>';
+  } else {
+    const ok = pl.rapport.filter(r=>r.ok), ko = pl.rapport.filter(r=>!r.ok), bloq = pl.res.filter(r=>!r.ok);
+    corps = '<div style="display:flex;gap:18px;flex-wrap:wrap;margin:6px 0 10px;font-size:14px"><span><b style="color:#1F6E5C">'+ok.length+'</b> tracé(s) et relu(s) en base</span><span><b style="color:#B42318">'+ko.length+'</b> refusé(s) / annulé(s) à l\'écriture</span><span><b>'+bloq.length+'</b> bloqué(s) au contrôle</span><span><b>'+fmtKg(ok.reduce((t,r)=>t+(r.kg||0),0))+'</b> tracés</span></div>'
+      + '<div class="achats-defile" style="max-height:44vh;overflow:auto"><table class="tbl-fiches tbl-dense"><thead><tr><th>Coopérative</th><th>Camion</th><th style="text-align:right">Poids</th><th>Résultat</th></tr></thead><tbody>'
+      + pl.rapport.map(r=>'<tr style="background:'+(r.ok?'#F2F8F4':'#FDECEA')+'"><td>'+esc(nom(r.coopId))+'</td><td><b>'+esc(r.code)+'</b></td><td style="text-align:right">'+(r.kg?fmtKg(r.kg):'—')+'</td><td>'+(r.ok ? '<span class="badge ok">tracé · '+r.nProd+' producteurs</span>' : '<span class="badge danger">non tracé</span> '+esc(r.motif))+'</td></tr>').join('')
+      + bloq.map(r=>'<tr style="background:#FFF6E0"><td>'+esc(nom(r.coopId))+'</td><td><b>'+esc(r.code)+'</b></td><td style="text-align:right">'+(r.kg?fmtKg(r.kg):'—')+'</td><td><span class="badge warn">bloqué au contrôle</span> '+esc(r.pb.join(' ; '))+'</td></tr>').join('')
+      + '</tbody></table></div><div class="hint" style="margin:8px 0 0">Tout est inscrit dans le journal de traçage (réussi, refusé, annulé, bloqué).</div>';
+  }
+  const actions = pl.etape==='valider'
+    ? '<button class="btn btn-primary" onclick="ocTracageLotLancer()"'+(pl.res.some(r=>r.ok)?'':' disabled')+'>Tracer les '+pl.res.filter(r=>r.ok).length+' camion(s) conforme(s)</button><button class="btn" onclick="closeModal()">Annuler</button>'
+    : pl.etape==='rapport' ? '<button class="btn btn-primary" onclick="ocTracageLotFermer()">Terminer</button>' : (pl.etape==='controle' ? '<button class="btn" onclick="closeModal()">Annuler</button>' : '');
+  return '<div class="modal-overlay"><div class="modal xl"><h3>🛡️ Traçage en lot — contrôle avant écriture</h3><div id="modal-fields">'+corps+'</div><div class="actions">'+actions+'</div></div></div>';
+}
 function ocDossierAppliquer(coopId, code){
   const D = ocDossierDonnees(coopId, (state.modal && state.modal.payload && state.modal.payload.cle) || ''); if (!D) return;
   const liste = D.lignes.filter(l=>l.nous && l.st==='simule' && (!code || l.code===code)).sort((a,b)=>a.seq-b.seq);
   if (!liste.length){ showToast('Aucun camion simulé à appliquer.'); return; }
   askConfirm('Appliquer la simulation ?\n\n'+liste.length+' camion'+(liste.length>1?'s':'')+' chez nous ('+liste.map(l=>l.code).join(', ')+') passe'+(liste.length>1?'nt':'')+' en VRAI traçage : la répartition simulée devient les achats des producteurs (leur potentiel est consommé) et chaque fiche est rangée dans le dossier « Fiches de traçabilité » de la coopérative.\n\nLes camions et leurs poids ne sont pas modifiés.', async ()=>{
-    let ok = 0, nProd = 0; const ko = [], okCodes = [];
-    for (const l of liste){
-      try{ const r = await ocAppliquerSimCamion(coopId, l.code); if (r.ok){ ok++; nProd += r.nProd; okCodes.push({ coopId, code:l.code }); } else ko.push(l.code+' : '+r.ko); }
-      catch(e){ ko.push(l.code+' : '+(e && e.message ? e.message : e)); }
-    }
-    _dossCache = null; state.fichesTracabilite = null;
-    showToast(ok+' camion(s) tracé(s) pour de bon ('+nProd+' lignes producteurs)'+(ko.length ? ' · non appliqué(s) : '+ko.join(' ; ') : '')+'.', ko.length ? 'error' : 'success');
-    render();
-    if (okCodes.length) ocFormatFicheProposer(okCodes);
+    await ocTracageLot(liste.map(l=>({ coopId, code:l.code })));
   });
 }
 function ocDossierSupprimerTracage(coopId, code){
@@ -23550,7 +23683,7 @@ function extATracerListe(){
   return res.sort((a,b)=>String((a.coop||{}).nom||'').localeCompare(String((b.coop||{}).nom||''),'fr') || (ocSimAnalyseCode(a.x.code)||{seq:0}).seq - (ocSimAnalyseCode(b.x.code)||{seq:0}).seq);
 }
 // S'assure que la simulation enregistrée contient ce camion (sinon la série de la coopérative est resimulée), puis la transforme en vrai traçage.
-async function ocExtTracerCamion(coopId, code){
+async function ocExtTracerCamion(coopId, code, opt){
   const cs = ocSimAnalyseCode(code); if (!cs) return { ko:'numéro de connaissement non reconnu' };
   const x = (state.connExt||[]).find(r=>r.cooperative_id===coopId && String(r.code).trim()===String(code).trim()); if (!x) return { ko:'camion introuvable dans le fichier du traitant' };
   const campagneId = x.campagne_id || (state.campagneFilter && state.campagneFilter!=='all' ? state.campagneFilter : '');
@@ -23563,7 +23696,7 @@ async function ocExtTracerCamion(coopId, code){
     await ocSimSupprimer(coopId, campagneId, cs.cle, null);
     if (L.length){ const { error } = await supabaseClient.from('tracabilite_simulee').insert(L); if (error) return { ko:'simulation non enregistrée : '+error.message }; state.tracaSim = (state.tracaSim||[]).concat(L.map(l=>Object.assign({}, l))); }
   }
-  return await ocAppliquerSimCamion(coopId, code);
+  return await ocAppliquerSimCamion(coopId, code, opt);
 }
 async function ocExtTracerUn(coopId, code){
   const nom = (coopById(coopId)||{}).nom || coopId;
@@ -23577,14 +23710,7 @@ async function ocExtTracerUn(coopId, code){
 function ocExtTracerTous(){
   const liste = extATracerListe(); if (!liste.length){ showToast('Aucun camion à tracer.'); return; }
   askConfirm('Tracer pour de bon les '+liste.length+' camions livrés chez un traitant (même client final) ?\n\nIls sont traités dans l\'ordre des numéros de chaque coopérative : la répartition simulée devient un vrai traçage et chaque fiche est rangée dans le dossier de la coopérative. Rien n\'est ajouté aux achats ni aux ventes. Un camion qui ne peut pas être tracé (limite du potentiel atteinte, par exemple) est signalé et laissé tel quel.', async ()=>{
-    let ok = 0; const ko = [], okCodes = [];
-    for (const it of liste){
-      try{ const r = await ocExtTracerCamion(it.x.cooperative_id, it.x.code); if (r.ok){ ok++; okCodes.push({ coopId:it.x.cooperative_id, code:it.x.code }); } else ko.push(it.x.code+' : '+r.ko); }
-      catch(e){ ko.push(it.x.code+' : '+((e && e.message) ? e.message : e)); }
-    }
-    _dossCache = null; state.fichesTracabilite = null;
-    showToast(ok+' camion(s) tracé(s) pour de bon'+(ko.length ? ' · non tracé(s) : '+ko.slice(0,6).join(' ; ')+(ko.length>6 ? '…' : '') : '')+'.', ko.length ? 'error' : 'success'); render();
-    if (okCodes.length) ocFormatFicheProposer(okCodes);
+    await ocTracageLot(liste.map(it=>({ coopId:it.x.cooperative_id, code:it.x.code })), { simulationOptionnelle:true, executer:ocExtTracerCamion });
   });
 }
 // Même mécanisme que ocExtTracerTous, mais limité aux camions d'une seule coopérative (bouton « Tout tracer ce groupe » de l'étape 3, groupée par coopérative).
@@ -23592,14 +23718,7 @@ function ocExtTracerGroupe(coopId){
   const liste = extATracerListe().filter(it=>it.x.cooperative_id===coopId); if (!liste.length){ showToast('Aucun camion à tracer pour cette coopérative.'); return; }
   const nom = (coopById(coopId)||{}).nom || coopId;
   askConfirm('Tracer pour de bon les '+liste.length+' camion(s) de '+nom+' livrés chez un traitant (même client final) ?\n\nIls sont traités dans l\'ordre des numéros : la répartition simulée devient un vrai traçage et chaque fiche est rangée dans le dossier de la coopérative. Rien n\'est ajouté aux achats ni aux ventes. Un camion qui ne peut pas être tracé est signalé et laissé tel quel.', async ()=>{
-    let ok = 0; const ko = [], okCodes = [];
-    for (const it of liste){
-      try{ const r = await ocExtTracerCamion(it.x.cooperative_id, it.x.code); if (r.ok){ ok++; okCodes.push({ coopId:it.x.cooperative_id, code:it.x.code }); } else ko.push(it.x.code+' : '+r.ko); }
-      catch(e){ ko.push(it.x.code+' : '+((e && e.message) ? e.message : e)); }
-    }
-    _dossCache = null; state.fichesTracabilite = null;
-    showToast(ok+' camion(s) tracé(s) pour de bon'+(ko.length ? ' · non tracé(s) : '+ko.slice(0,6).join(' ; ')+(ko.length>6 ? '…' : '') : '')+'.', ko.length ? 'error' : 'success'); render();
-    if (okCodes.length) ocFormatFicheProposer(okCodes);
+    await ocTracageLot(liste.map(it=>({ coopId:it.x.cooperative_id, code:it.x.code })), { simulationOptionnelle:true, executer:ocExtTracerCamion });
   });
 }
 function extATracerHtml(listeForcee, coopIdGroupe){
