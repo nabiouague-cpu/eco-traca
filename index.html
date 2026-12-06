@@ -5844,7 +5844,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION='2026-12-06-818';
+const APP_VERSION = '2026-12-06-819';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -22268,9 +22268,9 @@ function ocAllouerVolume(eligibles, volumeTotalKg, nbDemande, maxProd, minLigne)
 // chaque ligne producteur doit rester proche de r (de 0,75 r à 1,5 r : pour r ≈ 65 kg, de 49 à 98 kg par sac).
 function ocBandeKgSac(kg, sacs){
   const S = Math.max(1, Math.round(Number(sacs)||0)), r = (Number(kg)||0)/S;
-  // Fourchette LARGE (un sac réel peut peser 30, 40, 60, 80 kg…) avec un plafond dur de 95 kg par sac : aucune ligne n'a un poids par sac illogique,
+  // Règle de Nabi (06/12/2026) : le poids d'un sac, pour tout le monde, est compris entre 60 et 125 kg (un producteur peut livrer jusqu'à 125 kg par sac) : aucune ligne n'a un poids par sac illogique,
   // mais les lignes ne se ressemblent pas. Si la moyenne du camion sort de cette plage (camion très léger ou très lourd), la plage suit la moyenne.
-  return { r:r, lo:Math.min(30, 0.5*r), hi:Math.max(95, 1.1*r) };
+  return { r:r, lo:Math.min(60, 0.9*r), hi:Math.max(125, 1.1*r) };
 }
 // Bornes de sacs de chaque ligne (entier ≥ 1, kg/sacs dans la bande) et faisabilité : la somme des sacs doit pouvoir tomber exactement sur le total du connaissement.
 function ocSacsBornes(allocations, N){
@@ -22311,10 +22311,10 @@ function ocRepartirSacs(allocations, nombreSacsTotal){
   parts.slice().sort((a,b)=>(b.q-Math.floor(b.q))-(a.q-Math.floor(a.q))).forEach(o=>{ if (reste>0){ res[o.i]++; reste--; } });
   return res;
 }
-// Répartition des kg sur les producteurs en tenant compte des sacs du connaissement : au plus 1 producteur pour 2 sacs, aucune ligne sous 0,75 poids de sac,
+// Répartition des kg sur les producteurs en tenant compte des sacs du connaissement : au plus 1 producteur par sac, chaque ligne entre 60 et 125 kg par sac,
 // et on réduit le nombre de producteurs tant que les sacs ne tombent pas juste dans la bande de poids par sac.
 function ocAllouerAvecSacs(eligibles, V, nbDemande, sacs){
-  const S = Math.max(1, Math.round(Number(sacs)||0)), Bd = ocBandeKgSac(V, S), minL = Math.ceil(Bd.lo), MP = Math.max(1, Math.floor(S/2));
+  const S = Math.max(1, Math.round(Number(sacs)||0)), Bd = ocBandeKgSac(V, S), minL = Math.ceil(Bd.lo), MP = Math.max(1, S);
   let nb = Math.min(Math.max(1, Math.round(Number(nbDemande)||1)), MP), derniere = null;
   for (let t=0; t<16; t++){
     const a = ocAllouerVolume(eligibles, V, nb, MP, minL);
@@ -22817,7 +22817,7 @@ function ocSimAllouer(prods, cumul, campagneId, kg, sacs){
   const V = Math.min(kg, capTot); res.manque = kg - V;
   if (V>=1){
     const S = Math.round(Number(sacs)||0) > 0 ? Math.round(Number(sacs)) : Math.max(1, Math.round(kg/65)), Bd = ocBandeKgSac(kg, S);
-    const MP = Math.max(1, Math.floor(S/2));   // au plus 1 producteur pour 2 sacs ; chaque ligne pèse au moins 0,75 poids de sac
+    const MP = Math.max(1, S);   // au plus 1 producteur par sac ; chaque ligne pèse entre 60 et 125 kg par sac
     const avg = capTot/caps.length, nb = Math.min(caps.length, MP, Math.max(1, Math.ceil(V/(avg*0.8))));
     const a = ocAllouerAvecSacs(elig, V, nb, Math.max(1, Math.round(S*V/Math.max(1,kg))));
     if (a.error) res.manque = kg;
@@ -23604,13 +23604,13 @@ async function ocTracageRelire(coopId, code, attendu){
   if (new Set(L.map(r=>r.producteur_id)).size!==L.length) ecarts.push('producteur en double');
   if (attendu.sacs!=null){ const sc = L.reduce((t,r)=>t+(Number(r.nombre_sacs)||0),0); if (sc!==attendu.sacs) ecarts.push(sc+' sacs en base au lieu de '+attendu.sacs); }
   if (L.some(r=>!(Number(r.nombre_sacs)>=1) || Number(r.nombre_sacs)!==Math.round(Number(r.nombre_sacs)))) ecarts.push('ligne sans sac ou avec un nombre de sacs non entier');
-  if (attendu.sacs>0){ const Bd = ocBandeKgSac(attendu.kg, attendu.sacs), hors = L.filter(r=>{ const q = (Number(r.quantite_kg)||0)/(Number(r.nombre_sacs)||1); return q<Bd.lo*0.95 || q>Bd.hi*1.05; }).length; if (hors) ecarts.push(hors+' ligne(s) avec un poids par sac illogique'); }
+  if (attendu.sacs>0){ const Bd = ocBandeKgSac(attendu.kg, attendu.sacs), hors = L.filter(r=>{ const q = (Number(r.quantite_kg)||0)/(Number(r.nombre_sacs)||1); return q<Bd.lo*0.999 || q>Bd.hi*1.001; }).length; if (hors) ecarts.push(hors+' ligne(s) avec un poids par sac illogique'); }
   return { ecarts, lignes:L.length, kg, ids:L.map(r=>r.id) };
 }
 // ===== Contrôle FINAL avant tout export de fichiers (règle de Nabi, 06/12/2026) =====
 // Avant de sortir la moindre fiche ou le moindre dossier, ORIGEN RELIT en base tout ce qui est tracé pour les camions concernés et le recontrôle avec les règles :
 // poids = connaissement, sacs = connaissement (entiers, ≥ 1 par ligne), aucun producteur en double, producteurs présents, camion non refoulé, plafond respecté,
-// au plus 1 producteur pour 2 sacs et poids par sac dans la fourchette. Au moindre écart l'export est BLOQUÉ et la liste des écarts s'affiche.
+// au plus 1 producteur par sac et poids par sac entre 60 et 125 kg. Au moindre écart l'export est BLOQUÉ et la liste des écarts s'affiche.
 // Camions déjà transmis à un client (Touton), conservés tels quels sur ordre de Nabi (06/12/2026) : poids, sacs, doublons, producteurs et plafond sont contrôlés, pas le poids par sac.
 const OC_TRACAGES_FIGES = new Set(['SC120491-2026-2-19','SC120491-2026-2-20','SC101590-2026-2-1','SC100670-2026-2-5','SC110940-2026-2-10','SC111345-2026-2-12','SC070498-2026-2-46']);
 function ocItemsTracesDe(coopIds){
@@ -23665,8 +23665,8 @@ async function ocControleAvantExport(items){
       if (L.some(r=>!(Number(r.nombre_sacs)>=1) || Number(r.nombre_sacs)!==Math.round(Number(r.nombre_sacs)))) msgs.push('ligne sans sac ou nombre de sacs non entier');
       if (farms.size){ const abs = L.filter(r=>!farms.has(r.producteur_id)).length; if (abs) msgs.push(abs+' producteur(s) absent(s) de la base de la coopérative'); }
       if (!fige && sacsC>0){
-        if (n>Math.floor(sacsC/2)) msgs.push(n+' producteurs pour '+sacsC+' sacs (plus d\'un producteur pour 2 sacs)');
-        const Bd = ocBandeKgSac(kgC, sacsC), hors = L.filter(r=>{ const q = (Number(r.quantite_kg)||0)/(Number(r.nombre_sacs)||1); return q<Bd.lo*0.95 || q>Bd.hi*1.05; }).length;
+        if (n>sacsC) msgs.push(n+' producteurs pour '+sacsC+' sacs (plus d\'un producteur par sac)');
+        const Bd = ocBandeKgSac(kgC, sacsC), hors = L.filter(r=>{ const q = (Number(r.quantite_kg)||0)/(Number(r.nombre_sacs)||1); return q<Bd.lo*0.999 || q>Bd.hi*1.001; }).length;
         if (hors) msgs.push(hors+' ligne(s) avec un poids par sac illogique (hors '+Math.round(Bd.lo)+' à '+Math.round(Bd.hi)+' kg/sac)');
       }
       { const camps = new Set(L.map(r=>r.campagne_id).filter(Boolean)); let depasse = 0, nonLu = false;
@@ -23999,7 +23999,7 @@ function ocTvTester(){
   if (d2<d1) return err('La date de fin doit être postérieure à la date de début.');
   const an = ocTvAnalyseProd(coopId, campagneId, V);
   if (an && !an.aucun && nb<Math.min(an.besoin, an.nElig)) return err('Trop peu de producteurs pour répartir ce volume : il en faut au moins '+Math.min(an.besoin, an.nElig)+'.');
-  { const mp = Math.max(1, Math.floor(sacs/2)); if (nb>mp) return err('Trop de producteurs pour '+sacs+' sacs (≈ '+Math.round(V/sacs)+' kg par sac) : au plus '+mp+' producteurs (1 pour 2 sacs), pour que chaque producteur ait au moins un sac et un poids par sac logique.'); }
+  { const mp = Math.max(1, sacs); if (nb>mp) return err('Trop de producteurs pour '+sacs+' sacs (≈ '+Math.round(V/sacs)+' kg par sac) : au plus '+mp+' producteurs (1 par sac), pour que chaque producteur ait au moins un sac et un poids par sac logique.'); }
   const eligT = ocProducteursEligibles(coopId, campagneId, 'principale'), remMap = new Map(eligT.map(e=>[e.p.farm_id, e.remaining]));
   const res = ocAllouerAvecSacs(eligT, V, nb, sacs);
   if (res.error) return err(res.error);
@@ -24195,7 +24195,7 @@ async function ocTracerCoeur(coopId, campagneId, volumeKg, nbSacs, nbProd, dateD
       if (Math.abs(L.reduce((t,r)=>t+(Number(r.quantite_kg)||0),0)-volumeKg)>5) ecarts.push('poids en base différent du volume');
       if (L.reduce((t,r)=>t+(Number(r.nombre_sacs)||0),0)!==Number(nbSacs)) ecarts.push('total de sacs en base différent de '+nbSacs);
       if (L.some(r=>!(Number(r.nombre_sacs)>=1))) ecarts.push('ligne sans sac');
-      { const Bd = ocBandeKgSac(volumeKg, nbSacs); if (L.some(r=>{ const q = (Number(r.quantite_kg)||0)/(Number(r.nombre_sacs)||1); return q<Bd.lo*0.95 || q>Bd.hi*1.05; })) ecarts.push('poids par sac illogique sur au moins une ligne'); }
+      { const Bd = ocBandeKgSac(volumeKg, nbSacs); if (L.some(r=>{ const q = (Number(r.quantite_kg)||0)/(Number(r.nombre_sacs)||1); return q<Bd.lo*0.999 || q>Bd.hi*1.001; })) ecarts.push('poids par sac illogique sur au moins une ligne'); }
       if (new Set(L.map(r=>r.producteur_id)).size!==L.length) ecarts.push('producteur en double');
     }
     if (ecarts.length){
