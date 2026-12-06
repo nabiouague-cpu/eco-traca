@@ -5844,7 +5844,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-06-810';
+const APP_VERSION = '2026-12-06-811';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -22176,7 +22176,7 @@ async function conformiteAppliquerDepuisRobot(coopId){
     return maj.length;
   }catch(e){ console.warn('conformiteAppliquerDepuisRobot', e); return 0; }
 }
-function ocAllouerVolume(eligibles, volumeTotalKg, nbDemande, maxProd){
+function ocAllouerVolume(eligibles, volumeTotalKg, nbDemande, maxProd, minLigne){
   const V = Math.round(Number(volumeTotalKg)||0);
   if (!(V>0)) return { error: 'Le volume doit être supérieur à 0 kg.' };
   // Règle des 6 livraisons : un producteur ne reçoit au plus que 1/6 de sa marge sous le plafond de 70 %, pour pouvoir livrer au moins 6 fois avant de l'atteindre.
@@ -22186,7 +22186,7 @@ function ocAllouerVolume(eligibles, volumeTotalKg, nbDemande, maxProd){
   const POIDS_NIV = { 1:3, 2:2, 3:1 };
   const fois = ocFoisPourVolume(eligibles, V);
   const pool = (eligibles||[]).map(e=>{ const niv = ocNiveauConformite(e.p); return { p: e.p, cap: ocCapProd(e.remaining, fois), niv, k: Math.pow(Math.random(), 1/(POIDS_NIV[niv]||1)) }; })
-    .filter(e=>e.cap>=1).sort((a,b)=>b.k-a.k);
+    .filter(e=>e.cap>=Math.max(1, minLigne||0)).sort((a,b)=>b.k-a.k);
   if (pool.length===0) return { error: "Aucun producteur de cette coopérative n'a de marge disponible sous le plafond." };
   const capTotal = pool.reduce((s,e)=>s+e.cap, 0);
   if (V>capTotal) return { error: 'Limite du potentiel atteinte : la marge restante sous le plafond du potentiel est de '+fmtNum(capTotal)+' kg ('+pool.length+' producteur(s) éligible(s)).' };
@@ -22236,15 +22236,57 @@ function ocAllouerVolume(eligibles, volumeTotalKg, nbDemande, maxProd){
     if (!bouge) break;
   }
   if (diff!==0) return { error: "Impossible de répartir ce volume sans dépasser les plafonds individuels." };
+  if (minLigne>0){   // aucune ligne en dessous du minimum logique : on prend aux lignes les plus grosses (ce qui ne peut que baisser leur cumul)
+    let ok = true;
+    for (let guard=0; guard<20000; guard++){
+      const iLow = kg.findIndex(x=>x<minLigne); if (iLow<0) break;
+      const need = Math.min(Math.ceil(minLigne-kg[iLow]), Math.floor(sel[iLow].cap-kg[iLow])); if (need<=0){ ok = false; break; }
+      let jMax = -1; kg.forEach((x,j)=>{ if (j!==iLow && x-need>=minLigne && (jMax<0 || x>kg[jMax])) jMax = j; });
+      if (jMax<0){ ok = false; break; }
+      kg[jMax] -= need; kg[iLow] += need;
+    }
+    if (!ok) return { error: "Impossible de donner au moins "+Math.ceil(minLigne)+" kg à chaque producteur sans dépasser les plafonds." };
+  }
   return { allocations: sel.map((e,i)=>({ p: e.p, kg: kg[i] })), nbUtilises: m, fois };
 }
 // Nombre entier de sacs reparti au prorata des kg (methode du plus fort reste) ;
 // la somme tombe exactement sur le total demande, au moins 1 sac par producteur si possible.
+// Bande logique de kg par sac pour UN camion : le nombre de sacs du connaissement est imposé, donc le poids moyen d'un sac (r = kg / sacs) l'est aussi ;
+// chaque ligne producteur doit rester proche de r (de 0,75 r à 1,5 r : pour r ≈ 65 kg, de 49 à 98 kg par sac).
+function ocBandeKgSac(kg, sacs){
+  const S = Math.max(1, Math.round(Number(sacs)||0)), r = (Number(kg)||0)/S;
+  return { r:r, lo:0.75*r, hi:1.5*r };   // hi = 2 × lo : tout poids de ligne ≥ lo a au moins un nombre de sacs entier qui reste dans la bande
+}
+// Bornes de sacs de chaque ligne (entier ≥ 1, kg/sacs dans la bande) et faisabilité : la somme des sacs doit pouvoir tomber exactement sur le total du connaissement.
+function ocSacsBornes(allocations, N){
+  const K = allocations.reduce((t,a)=>t+(Number(a.kg)||0),0), B = ocBandeKgSac(K, N);
+  const mn = allocations.map(a=>Math.max(1, Math.ceil((Number(a.kg)||0)/B.hi - 1e-9))), mx = allocations.map((a,i)=>Math.max(mn[i], Math.floor((Number(a.kg)||0)/B.lo + 1e-9)));
+  const smin = mn.reduce((t,x)=>t+x,0), smax = mx.reduce((t,x)=>t+x,0);
+  return { B, mn, mx, faisable: smin<=N && N<=smax && allocations.every(a=>(Number(a.kg)||0) >= B.lo*0.95) };   // une ligne plus légère qu'un sac logique n'est pas acceptable
+}
+function ocSacsFaisable(allocations, N){ N = Math.round(Number(N)||0); return allocations.length>0 && N>=allocations.length && ocSacsBornes(allocations, N).faisable; }
+// Répartit le nombre de sacs (entier, connu par le connaissement) sur les lignes producteurs : au prorata des kg, avec un léger aléa,
+// chaque ligne ≥ 1 sac et à un poids par sac logique (bande ci-dessus). La somme tombe exactement sur le total.
 function ocRepartirSacs(allocations, nombreSacsTotal){
   const N = Math.max(0, Math.round(Number(nombreSacsTotal)||0));
   const n = allocations.length;
   const res = new Array(n).fill(0);
   if (n===0 || N===0) return res;
+  if (N>=n){
+    const Bo = ocSacsBornes(allocations, N);
+    if (Bo.faisable){
+      const r = Bo.B.r;
+      allocations.forEach((a,i)=>{ const u = 0.9 + 0.2*Math.random(); res[i] = Math.min(Bo.mx[i], Math.max(Bo.mn[i], Math.round((Number(a.kg)||0)/(r*u)))); });
+      let tot = res.reduce((t,x)=>t+x,0);
+      for (let g=0; tot!==N && g<200000; g++){
+        if (tot<N){ const c = []; res.forEach((x,i)=>{ if (x<Bo.mx[i]) c.push(i); }); if (!c.length) break; res[c[Math.floor(Math.random()*c.length)]]++; tot++; }
+        else { const c = []; res.forEach((x,i)=>{ if (x>Bo.mn[i]) c.push(i); }); if (!c.length) break; res[c[Math.floor(Math.random()*c.length)]]--; tot--; }
+      }
+      if (tot===N) return res;
+      res.fill(0);
+    }
+  }
+  // Repli (répartition impossible dans la bande) : prorata des kg, plus fort reste ; le contrôle avant écriture refusera ce cas.
   let base = N;
   if (N>=n){ res.fill(1); base = N-n; }
   const totalKg = allocations.reduce((s,a)=>s+a.kg, 0) || 1;
@@ -22253,6 +22295,19 @@ function ocRepartirSacs(allocations, nombreSacsTotal){
   let reste = N - res.reduce((s,x)=>s+x, 0);
   parts.slice().sort((a,b)=>(b.q-Math.floor(b.q))-(a.q-Math.floor(a.q))).forEach(o=>{ if (reste>0){ res[o.i]++; reste--; } });
   return res;
+}
+// Répartition des kg sur les producteurs en tenant compte des sacs du connaissement : au plus 1 producteur pour 2 sacs, aucune ligne sous 0,75 poids de sac,
+// et on réduit le nombre de producteurs tant que les sacs ne tombent pas juste dans la bande de poids par sac.
+function ocAllouerAvecSacs(eligibles, V, nbDemande, sacs){
+  const S = Math.max(1, Math.round(Number(sacs)||0)), Bd = ocBandeKgSac(V, S), minL = Math.ceil(Bd.lo), MP = Math.max(1, Math.floor(S/2));
+  let nb = Math.min(Math.max(1, Math.round(Number(nbDemande)||1)), MP), derniere = null;
+  for (let t=0; t<16; t++){
+    const a = ocAllouerVolume(eligibles, V, nb, MP, minL);
+    if (a.error) return a;
+    if (ocSacsFaisable(a.allocations.map(x=>({ kg:x.kg })), S)) return a;
+    derniere = a; const suivant = Math.max(1, Math.floor(nb*0.85)); if (suivant===nb) break; nb = suivant;
+  }
+  return { error: 'Les '+S+' sacs ne se répartissent pas avec un poids par sac logique (≈ '+Math.round(V/S)+' kg) sur cette répartition de producteurs.' };
 }
 // Date aleatoire uniforme dans [dateDebut, dateFin] (YYYY-MM-DD).
 function ocDateAleatoireDansIntervalle(dateDebut, dateFin){
@@ -22744,9 +22799,10 @@ function ocSimAllouer(prods, cumul, campagneId, kg, sacs){
   const res = { alloc:[], manque:0, capTot };
   const V = Math.min(kg, capTot); res.manque = kg - V;
   if (V>=1){
-    const MP = Math.round(Number(sacs)||0) > 0 ? Math.round(Number(sacs)) : Math.max(1, Math.round(kg/65));   // au plus 1 producteur par sac
+    const S = Math.round(Number(sacs)||0) > 0 ? Math.round(Number(sacs)) : Math.max(1, Math.round(kg/65)), Bd = ocBandeKgSac(kg, S);
+    const MP = Math.max(1, Math.floor(S/2));   // au plus 1 producteur pour 2 sacs ; chaque ligne pèse au moins 0,75 poids de sac
     const avg = capTot/caps.length, nb = Math.min(caps.length, MP, Math.max(1, Math.ceil(V/(avg*0.8))));
-    const a = ocAllouerVolume(elig, V, nb, MP);
+    const a = ocAllouerAvecSacs(elig, V, nb, Math.max(1, Math.round(S*V/Math.max(1,kg))));
     if (a.error) res.manque = kg;
     else a.allocations.forEach(x=>{ cumul.set(x.p.farm_id, (cumul.get(x.p.farm_id)||0)+x.kg); res.alloc.push({ farm:x.p.farm_id, nom:x.p.nom||'', kg:x.kg }); });
   }
@@ -23505,6 +23561,7 @@ async function ocTracageVerifier(coopId, code, consomme, opt){
   const absents = farms.filter(f=>!pm.has(f)); if (absents.length) pb.push(absents.length+' producteur(s) introuvable(s) dans la base de la coopérative');
   const sacsRef = Math.round(Number(it ? it.sacs : x.nombre_sacs)||0), sacsEff = sacsRef>0 ? sacsRef : Math.max(1, Math.round(kgRef/65)); res.sacs = sacsEff;
   if (alloc.length>sacsEff) pb.push(alloc.length+' producteurs pour '+sacsEff+' sacs : un producteur ne peut pas avoir 0 sac (refaire la simulation)');
+  else if (!ocSacsFaisable(alloc, sacsEff)) pb.push('les '+sacsEff+' sacs du connaissement ne se répartissent pas avec un poids par sac logique (≈ '+Math.round(kgRef/sacsEff)+' kg) sur cette simulation');
   const somme = alloc.reduce((t,a)=>t+a.kg,0), ecart = Math.abs(somme-kgRef);
   if (ecart>5) pb.push('poids réparti '+fmtKg(somme)+' ≠ poids du camion '+fmtKg(kgRef)+' (écart '+fmtKg(ecart)+')'); else if (ecart>0) al.push('écart d\'arrondi de '+ecart+' kg');
   if (!absents.length){
@@ -23526,6 +23583,7 @@ async function ocTracageRelire(coopId, code, attendu){
   if (new Set(L.map(r=>r.producteur_id)).size!==L.length) ecarts.push('producteur en double');
   if (attendu.sacs!=null){ const sc = L.reduce((t,r)=>t+(Number(r.nombre_sacs)||0),0); if (sc!==attendu.sacs) ecarts.push(sc+' sacs en base au lieu de '+attendu.sacs); }
   if (L.some(r=>!(Number(r.nombre_sacs)>=1) || Number(r.nombre_sacs)!==Math.round(Number(r.nombre_sacs)))) ecarts.push('ligne sans sac ou avec un nombre de sacs non entier');
+  if (attendu.sacs>0){ const Bd = ocBandeKgSac(attendu.kg, attendu.sacs), hors = L.filter(r=>{ const q = (Number(r.quantite_kg)||0)/(Number(r.nombre_sacs)||1); return q<Bd.lo*0.95 || q>Bd.hi*1.05; }).length; if (hors) ecarts.push(hors+' ligne(s) avec un poids par sac illogique'); }
   return { ecarts, lignes:L.length, kg, ids:L.map(r=>r.id) };
 }
 async function ocAppliquerSimCamion(coopId, code, opt){
@@ -23574,6 +23632,7 @@ async function ocAppliquerSimCamionCoeur(coopId, code){
   const volumeKg = allocations.reduce((t,a)=>t+a.kg,0);
   const nbSacs = Math.round(Number(it.sacs)||0) || Math.max(1, Math.round(volumeKg/65));
   if (allocations.length>nbSacs) return { ko: allocations.length+' producteurs pour '+nbSacs+' sacs : un producteur ne peut pas avoir 0 sac (refaire la simulation)' };
+  if (!ocSacsFaisable(allocations.map(a=>({ kg:a.kg })), nbSacs)) return { ko:'les sacs du connaissement ('+nbSacs+') ne peuvent pas se répartir avec un poids par sac logique sur ces producteurs (refaire la simulation)' };
   const sacsArr = ocRepartirSacs(allocations, nbSacs), datesArr = allocations.map(()=>ocDateAleatoireDansIntervalle(pf.dateDebut, pf.dateFin));
   const coopFiche = coopById(coopId), sigleConn = String((it.vu && it.vu.fournisseur_saigic) || (it.achat && it.achat.fournisseur_saigic) || '').trim(), oc_ = ocFicheOrigineClient(it, coopFiche);
   const entete = { fournisseur: sigleConn || (coopFiche ? (coopFiche.nom_complet || coopFiche.nom || '') : ''), ville: oc_.ville, client: oc_.client,
@@ -23830,9 +23889,9 @@ function ocTvTester(){
   if (d2<d1) return err('La date de fin doit être postérieure à la date de début.');
   const an = ocTvAnalyseProd(coopId, campagneId, V);
   if (an && !an.aucun && nb<Math.min(an.besoin, an.nElig)) return err('Trop peu de producteurs pour répartir ce volume : il en faut au moins '+Math.min(an.besoin, an.nElig)+'.');
-  if (nb>sacs) return err('Il faut au moins un sac par producteur : '+nb+' producteurs pour '+sacs+' sacs.');
+  { const mp = Math.max(1, Math.floor(sacs/2)); if (nb>mp) return err('Trop de producteurs pour '+sacs+' sacs (≈ '+Math.round(V/sacs)+' kg par sac) : au plus '+mp+' producteurs (1 pour 2 sacs), pour que chaque producteur ait au moins un sac et un poids par sac logique.'); }
   const eligT = ocProducteursEligibles(coopId, campagneId, 'principale'), remMap = new Map(eligT.map(e=>[e.p.farm_id, e.remaining]));
-  const res = ocAllouerVolume(eligT, V, nb, sacs);
+  const res = ocAllouerAvecSacs(eligT, V, nb, sacs);
   if (res.error) return err(res.error);
   const sacsArr = ocRepartirSacs(res.allocations, sacs);
   const datesArr = res.allocations.map(()=>ocDateAleatoireDansIntervalle(d1, d2));
@@ -23962,11 +24021,12 @@ async function submitTracerVolumeDirecte(){
 // l'appelant : cette fonction part du principe qu'elles ont déjà été faites et se contente d'écrire.
 async function ocTracerCoeur(coopId, campagneId, volumeKg, nbSacs, nbProd, dateDebut, dateFin, itSrc, mode, coopSrc, dejaTeste){
   const eligibles = ocProducteursEligibles(coopId, campagneId, 'principale');
-  const resultat = dejaTeste ? dejaTeste.res : ocAllouerVolume(eligibles, volumeKg, nbProd, nbSacs);
+  const resultat = dejaTeste ? dejaTeste.res : ocAllouerAvecSacs(eligibles, volumeKg, nbProd, nbSacs);
   if (resultat.error) return { ok:false, error: resultat.error };
   // Contrôles avant écriture (lus en base) : sacs entiers, 1 sac minimum par producteur, poids réparti = volume, plafond de chaque producteur.
   if (!(Number.isInteger(Number(nbSacs)) && Number(nbSacs)>0)) return { ok:false, error:'le nombre de sacs doit être un entier supérieur à 0' };
   if (resultat.allocations.length>Number(nbSacs)) return { ok:false, error: resultat.allocations.length+' producteurs pour '+nbSacs+' sacs : un producteur ne peut pas avoir 0 sac' };
+  if (!ocSacsFaisable(resultat.allocations.map(a=>({ kg:a.kg })), nbSacs)) return { ok:false, error:'les '+nbSacs+' sacs ne peuvent pas se répartir avec un poids par sac logique (≈ '+Math.round(volumeKg/nbSacs)+' kg) sur '+resultat.allocations.length+' producteurs : réduis le nombre de producteurs' };
   { const somme = resultat.allocations.reduce((t,a)=>t+a.kg,0); if (Math.abs(somme-volumeKg)>5) return { ok:false, error:'poids réparti '+fmtKg(somme)+' différent du volume '+fmtKg(volumeKg) };
     try{ const cb = await ocTracageCumulBase(coopId, campagneId, resultat.allocations.map(a=>a.p.farm_id));
       const dep = resultat.allocations.filter(a=>(cb.get(a.p.farm_id)||0)+a.kg > effectiveCeiling(a.p, campagneId, 'principale')+1);
@@ -24024,6 +24084,7 @@ async function ocTracerCoeur(coopId, campagneId, volumeKg, nbSacs, nbProd, dateD
       if (Math.abs(L.reduce((t,r)=>t+(Number(r.quantite_kg)||0),0)-volumeKg)>5) ecarts.push('poids en base différent du volume');
       if (L.reduce((t,r)=>t+(Number(r.nombre_sacs)||0),0)!==Number(nbSacs)) ecarts.push('total de sacs en base différent de '+nbSacs);
       if (L.some(r=>!(Number(r.nombre_sacs)>=1))) ecarts.push('ligne sans sac');
+      { const Bd = ocBandeKgSac(volumeKg, nbSacs); if (L.some(r=>{ const q = (Number(r.quantite_kg)||0)/(Number(r.nombre_sacs)||1); return q<Bd.lo*0.95 || q>Bd.hi*1.05; })) ecarts.push('poids par sac illogique sur au moins une ligne'); }
       if (new Set(L.map(r=>r.producteur_id)).size!==L.length) ecarts.push('producteur en double');
     }
     if (ecarts.length){
