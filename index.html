@@ -5844,7 +5844,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-06-807';
+const APP_VERSION = '2026-12-06-808';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -7560,6 +7560,49 @@ function coopsPotentielEtat(){
   _potCache = { cle, val:{ liste, sans, camp:camp ? camp.nom : '' } };
   return _potCache.val;
 }
+// ---- Contrôle de cohérence du traçage : repère à l'écran les camions tracés deux fois, en surplus, sous-tracés, avec un producteur en double ou introuvable. Rien n'est modifié. ----
+let _ctlCache = null;
+function ocControleTracage(){
+  const cle = [(state.achats||[]).length, (state.producteurs||[]).length, (state.connExt||[]).length].join('|');
+  if (_ctlCache && _ctlCache.cle===cle) return _ctlCache.res;
+  const norm = v=>String(v||'').trim().toUpperCase(), farms = new Set((state.producteurs||[]).map(p=>p.cooperative_id+'|'+p.farm_id));
+  const ref = new Map(), tr = new Map();
+  (state.connExt||[]).forEach(e=>{ if (e.code) ref.set(e.cooperative_id+'|'+norm(e.code), Number(e.kg)||0); });
+  (state.achats||[]).forEach(a=>{
+    if (!a.connaissement) return;
+    const k = a.cooperative_id+'|'+norm(a.connaissement);
+    if (!a.producteur_id){ ref.set(k, (Number(a.quantite_kg)||0) || (Number(a.poids_net_produit)||0)); return; }
+    let t = tr.get(k); if (!t){ t = { coop:a.cooperative_id, code:a.connaissement, kg:0, n:0, prods:new Map(), lots:new Set(), introuvables:0 }; tr.set(k, t); }
+    t.kg += Number(a.quantite_kg)||0; t.n++; t.prods.set(a.producteur_id, (t.prods.get(a.producteur_id)||0)+1); t.lots.add(String(a.created_at||'').slice(0,16));
+    if (!farms.has(a.cooperative_id+'|'+a.producteur_id)) t.introuvables++;
+  });
+  const out = { surplus:[], sous:[], doublons:[], multi:[], introuvables:[] };
+  tr.forEach((t,k)=>{
+    const r = ref.get(k), c = coopById(t.coop), base = { coop:c ? c.nom : t.coop, code:t.code, kg:t.kg, ref:r||0, n:t.n };
+    const dup = Array.from(t.prods.values()).filter(v=>v>1).length;
+    if (r>0 && t.kg > r*1.02) out.surplus.push(base); else if (r>0 && t.kg < r*0.98) out.sous.push(base);
+    if (dup) out.doublons.push(Object.assign({ dup }, base));
+    if (t.lots.size>1) out.multi.push(Object.assign({ lots:t.lots.size }, base));
+    if (t.introuvables) out.introuvables.push(Object.assign({ introuvables:t.introuvables }, base));
+  });
+  out.total = out.surplus.length + out.doublons.length + out.multi.length + out.introuvables.length;
+  _ctlCache = { cle, res:out }; return out;
+}
+function ocControleOuvrir(){ ocFermerSurcouches(); state.modal = { type:'controleTracage' }; render(); }
+function renderControleTracageModal(m){
+  const R = ocControleTracage();
+  const bloc = (titre, aide, rows, col)=>'<h4 style="margin:14px 0 4px">'+titre+' <span class="badge '+(rows.length ? 'warn' : 'ok')+'">'+rows.length+'</span></h4><div class="hint" style="margin:0 0 6px">'+aide+'</div>'
+    + (rows.length ? '<div style="overflow:auto;max-height:200px"><table class="data-table" style="width:100%;font-size:12.5px"><thead><tr><th>Coopérative</th><th>Camion</th><th style="text-align:right">Tracé</th><th style="text-align:right">Camion / fichier</th><th>Détail</th></tr></thead><tbody>'
+      + rows.slice(0,60).map(x=>'<tr><td>'+esc(x.coop)+'</td><td>'+esc(x.code)+'</td><td style="text-align:right">'+fmtKg(x.kg)+'</td><td style="text-align:right">'+(x.ref ? fmtKg(x.ref) : '—')+'</td><td>'+esc(col(x))+'</td></tr>').join('')+'</tbody></table></div>' : '<div class="hint" style="margin:0">Rien à signaler.</div>');
+  return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal" style="max-width:980px;width:96vw"><h3>Contrôle de cohérence du traçage</h3><div id="modal-fields">'
+    + '<div class="hint" style="margin:0 0 6px">Rien n\'est modifié ici : ORIGEN compare, camion par camion, ce qui est tracé chez les producteurs avec le poids du camion (ORIGEN ou fichier du traitant).</div>'
+    + bloc('Camions tracés en trop', 'Le poids tracé dépasse de plus de 2 % celui du camion : souvent un camion tracé deux fois.', R.surplus, x=>'+'+Math.round((x.kg/x.ref-1)*100)+' % · '+x.n+' lignes')
+    + bloc('Producteur en double dans un même camion', 'Le même producteur apparaît plusieurs fois pour un seul camion.', R.doublons, x=>x.dup+' producteur(s) en double')
+    + bloc('Camion tracé en plusieurs fois', 'Les lignes d\'un même camion ont été créées à des moments différents.', R.multi, x=>x.lots+' traçages distincts')
+    + bloc('Producteur introuvable dans la base', 'Le producteur tracé n\'existe plus dans la base de la coopérative (base remplacée après le traçage).', R.introuvables, x=>x.introuvables+' ligne(s)')
+    + bloc('Camions sous-tracés (information)', 'Moins de 98 % du poids du camion est réparti sur des producteurs (potentiel épuisé ou traçage partiel).', R.sous, x=>Math.round((x.kg/x.ref-1)*100)+' %')
+    + '</div><div class="actions"><button class="btn" onclick="closeModal()">Fermer</button></div></div></div>';
+}
 function ocPotentielOuvrir(){ ocFermerSurcouches(); state.modal = { type:'potentielCoops' }; render(); }
 function renderPotentielCoopsModal(m){
   const E = coopsPotentielEtat(), vus = E.liste.filter(x=>x.pct>=POT_APPROCHE);
@@ -7608,6 +7651,7 @@ function _ocNotificationsBrut(){
     const dec = x=>x.coop.nom+' '+Math.round(x.pct)+' %'+(x.plusieursClients ? ' (plusieurs clients)' : '')+(x.aTracer>0 ? ' · '+Math.round(x.aTracer/1000)+' t à tracer' : '');
     if (at.length) items.push({ ic:'🌱', titre:'Coopératives à '+POT_ALERTE+' % de leur potentiel', detail:at.slice(0,3).map(dec).join(' · ')+(at.length>3?' · …':''), nb:at.length, niveau:at.some(x=>x.pct>=POT_DANGER)?'danger':'warn', action:'ocPotentielOuvrir()' });
     else if (pr.length) items.push({ ic:'🌱', titre:'Coopératives proches de '+POT_ALERTE+' % de leur potentiel', detail:pr.slice(0,3).map(dec).join(' · ')+(pr.length>3?' · …':''), nb:pr.length, niveau:'info', action:'ocPotentielOuvrir()' }); }
+  { const C = ocControleTracage(); if (C.total) items.push({ ic:'🔎', titre:'Incohérences de traçage', detail:[C.surplus.length&&C.surplus.length+' camion(s) en trop', C.doublons.length&&C.doublons.length+' producteur(s) en double', C.multi.length&&C.multi.length+' camion(s) tracé(s) en plusieurs fois', C.introuvables.length&&C.introuvables.length+' avec producteur introuvable'].filter(Boolean).join(' · '), nb:C.total, niveau:'warn', action:'ocControleOuvrir()' }); }
   const nNc = (state.nonconformites||[]).filter(n=>n.statut!=='resolue').length;
   if (nNc) items.push({ ic:'⚠️', titre:'Non-conformités ouvertes', detail:nNc+' non-conformité(s) à traiter', nb:nNc, niveau:'danger', action:"ocAllerOnglet('conformite')" });
   return items;
@@ -16672,6 +16716,7 @@ function lotsModalsHtml(){
   if (m.type==='liasseExport') return renderLiasseExportModal(m);
   if (m.type==='liasseBordRapport') return renderLiasseBordRapportModal(m);
   if (m.type==='potentielCoops') return renderPotentielCoopsModal(m);
+  if (m.type==='controleTracage') return renderControleTracageModal(m);
   if (m.type==='bordereauParticulier') return renderBordereauParticulierModal(m);
   if (m.type==='liasseCompil') return renderLiasseCompilModal(m);
   if (m.type==='liasseTri') return renderLiasseTriModal(m);
@@ -23413,7 +23458,21 @@ function ocRefaireDossier(){
   ocRefaireDemander([{ coopId:pl.coopId, codes:ocRefaireCodes(pl.coopId, pl.cle, false) }], 'Refaire de zéro la traçabilité de '+(c ? c.nom : 'cette coopérative')+' (série '+pl.cle+') ?');
 }
 // ---- Appliquer la simulation enregistrée aux camions chez nous : la répartition simulée devient un VRAI traçage (achats producteurs + fiche rangée dans le dossier) ----
+// Garde-fou anti-doublon : un camion ne se trace qu'UNE fois. On regarde la BASE (pas la mémoire de l'écran, qui peut être périmée : deuxième onglet, double clic,
+// rechargement partiel) et on bloque un second traçage du même camion lancé pendant que le premier tourne encore.
+const _tracEnCours = new Set();
 async function ocAppliquerSimCamion(coopId, code){
+  const cle = coopId+'|'+String(code||'').trim().toUpperCase();
+  if (_tracEnCours.has(cle)) return { ko:'traçage déjà en cours pour ce camion' };
+  _tracEnCours.add(cle);
+  try{
+    const { data, error } = await supabaseClient.from('achats').select('id').eq('cooperative_id', coopId).eq('connaissement', String(code).trim()).not('producteur_id','is',null).limit(1);
+    if (error) return { ko:'vérification impossible, rien n\'a été tracé : '+error.message };
+    if (data && data.length) return { ko:'ce camion est déjà tracé en base : rien n\'a été ajouté (pour le refaire, supprime d\'abord son traçage)' };
+    return await ocAppliquerSimCamionCoeur(coopId, code);
+  } finally { _tracEnCours.delete(cle); }
+}
+async function ocAppliquerSimCamionCoeur(coopId, code){
   let it = ocTvCandidats(coopId).find(x=>x.code===code);
   if (!it){   // camion livré chez un traitant (même client final) : pas de connaissement SAIGIC chez nous, il vient du fichier du traitant
     const x = (state.connExt||[]).find(r=>r.cooperative_id===coopId && String(r.code).trim()===String(code).trim());
