@@ -5844,7 +5844,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-06-813';
+const APP_VERSION = '2026-12-06-814';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -23734,7 +23734,7 @@ async function ocAppliquerSimCamionCoeur(coopId, code){
     dateConnaissement: it.iso ? dateFr(it.iso) : '', numero: code, coopFichier: coopId };
   const fiche = await ocConstruireFicheTracabiliteDirecte(allocations, sacsArr, datesArr, coopId, campagneId, entete);
   const genId_ = genId('gen');
-  const lignes = allocations.map((a,i)=>({ id:genId('a'), cooperative_id:coopId, producteur_id:a.p.farm_id, date:datesArr[i], quantite_kg:a.kg, nombre_sacs:sacsArr[i], connaissement:code, type_cacao:'', campagne_id:campagneId, periode:'principale', fiche_generation_id:genId_ }));
+  const lignes = allocations.map((a,i)=>({ id:genId('a'), cooperative_id:coopId, producteur_id:a.p.farm_id, date:datesArr[i], quantite_kg:a.kg, nombre_sacs:sacsArr[i], connaissement:code, type_cacao:'', campagne_id:campagneId, periode:'principale', fiche_generation_id:genId_, tracage_marque:'origen-v814' }));
   { const uid = state.session && state.session.user ? state.session.user.id : null;
     const { error: errFiche } = await supabaseClient.from('fiches_tracabilite_generees').insert({ id:genId_, cooperative_id:coopId, campagne_id:campagneId, periode:'principale', date_debut:pf.dateDebut, date_fin:pf.dateFin,
       volume_total_kg:volumeKg, nombre_sacs_total:nbSacs, nombre_producteurs_demande:allocations.length, nombre_producteurs_utilises:allocations.length, created_by:uid });
@@ -24154,6 +24154,7 @@ async function ocTracerCoeur(coopId, campagneId, volumeKg, nbSacs, nbProd, dateD
     campagne_id: campagneId,
     periode: 'principale',
     fiche_generation_id: genId_,
+    tracage_marque: 'origen-v814',   // marque exigée par le verrou de la base : seule la chaîne de traçage ORIGEN la pose
   }));
   // La base exige que la fiche existe avant les achats qui s'y rattachent (clé étrangère achats.fiche_generation_id).
   { const uid = state.session && state.session.user ? state.session.user.id : null;
@@ -39481,6 +39482,8 @@ function lireFicheTracabiliteVolumes(buf){
   return { connaissement, dateIso: dateIsoDepuisCelluleFiche((rows[6]||[])[8]), parFarmId, sacsParFarmId, total, sacs };
 }
 async function enregistrerVolumesFiche(coop, fiche, tentative){
+  // v814 : plus aucune ligne producteur n'est créée à partir d'une fiche reçue. Le traçage se fait uniquement par ORIGEN (contrôles, relecture, journal) et la base refuse le reste.
+  return { ok:false, erreur:'enregistrement automatique désactivé : le traçage se fait uniquement dans ORIGEN' };
   const g = campagnePeriodePourDate(fiche.dateIso);
   if (!g.campagneId) return { ok:false, erreur:"aucune campagne ne correspond à la date de la fiche" };
   const { data: existantes, error: errEx } = await supabaseClient.from('achats').select('id,producteur_id').eq('cooperative_id', coop.id).eq('connaissement', fiche.connaissement).limit(5000);
@@ -39540,7 +39543,11 @@ async function alertesPlafondManquantesAdmin(){
   }
 }
 async function rattraperFichesRecues(){
-  if (state._rattrapageFiches || typeof XLSX==='undefined') return;
+  // v814 : le rattrapage automatique est supprimé (il ré-importait d'anciennes données de coopératives). Il ne reste que l'alerte plafond.
+  if (state._rattrapageFiches) return;
+  await alertesPlafondManquantesAdmin();
+  return;
+  if (typeof XLSX==='undefined') return;
   const demandeById = {};
   (state.demandesCoop||[]).forEach(d=>{ demandeById[d.id]=d; });
   const avecParcelles = new Set((state.achats||[]).filter(a=>a.producteur_id && a.connaissement).map(a=>a.cooperative_id+'|'+String(a.connaissement).toUpperCase()));
