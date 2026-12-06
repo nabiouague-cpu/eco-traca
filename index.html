@@ -5844,7 +5844,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-06-805';
+const APP_VERSION = '2026-12-06-806';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -6587,11 +6587,11 @@ function fichiersParTypePourCoop(coopId){
   // Fiches generees par ECORIGINE (Tracer un volume) : rangees dans le dossier de la cooperative, sans demande
   // Les camions livrés chez un traitant (fichier du traitant) ne sont PAS les nôtres : leurs fiches vont dans un dossier à part, « Camions externes »,
   // gardées pour nos besoins de traçabilité et rappelables à tout moment (visibles de la coopérative si elle a un portail).
-  const codesExternes = new Set((state.connExt||[]).filter(e=>e.cooperative_id===coopId).map(e=>String(e.code).trim()));
+  const codesExternes = new Set((state.connExt||[]).filter(e=>e.cooperative_id===coopId).map(e=>String(e.code).trim().toUpperCase()));
   dossiers['camions_externes'] = { label:'Camions externes — fiches de traçabilité', fichiers: [] };
   (state.fichesGenerees||[]).filter(f=>f.cooperative_id===coopId).forEach(f=>{
-    const externe = !!f.connaissement && codesExternes.has(String(f.connaissement).trim());
-    dossiers[externe ? 'camions_externes' : 'product_movements'].fichiers.push({ path:f.path, nom:f.nom||f.path.split('/').pop(), date:f.uploaded_at, titre: externe ? 'Camion livré chez un traitant (traçabilité interne)' : undefined, source:'demande_fichiers', sourceId:f.id, origine:'ecorigine', fiche:true });
+    const externe = !!f.connaissement && codesExternes.has(String(f.connaissement).trim().toUpperCase());
+    dossiers[externe ? 'camions_externes' : 'product_movements'].fichiers.push({ path:f.path, nom:f.nom||f.path.split('/').pop(), date:f.uploaded_at, titre: externe ? 'Camion livré chez un traitant (traçabilité interne)' : undefined, source:'demande_fichiers', sourceId:f.id, origine:'ecorigine', fiche:true, connaissement:f.connaissement||'' });
   });
   // Documents de conformite (checklist doc_check) -- source distincte de
   // demande_fichiers, oubliee jusqu'ici : ces fichiers sont deposes directement
@@ -7221,28 +7221,52 @@ async function exportMultiLancer(){
   const btn = document.getElementById('exm-go'); if (btn){ btn.disabled = true; btn.textContent = 'Préparation…'; }
   try{
     const zip = new JSZip(), alleger = state.stockageAllegerPdf!==false;
-    let ok = 0, ko = 0, nbC = 0, label = '';
+    let ok = 0, ko = 0, nbC = 0, label = '', nLiaM = 0, koLiaM = 0;
+    // Fiches de NOS camions : les liasses documentaires du même connaissement sont jointes juste à côté (jamais pour les camions externes).
+    const avecLia = pl.cle==='product_movements' && pl.avecLiasses!==false;
+    let graphOkM = false; if (avecLia){ try{ await graphJeton(true); graphOkM = true; }catch(e){ graphOkM = false; } }
+    const parCnLiaM = {}; if (avecLia) (state.liasseFichiers||[]).filter(f=>f.source!=='serge').forEach(f=>{ const k = liasseCleFichier(f); if (k) (parCnLiaM[k]=parCnLiaM[k]||[]).push(f); });
     const coops = pl.sel.map(id=>coopById(id)).filter(Boolean).sort((a,b)=>String(a.nom||'').localeCompare(String(b.nom||''),'fr',{sensitivity:'base'}));
     for (let i=0;i<coops.length;i++){
       const c = coops[i], d = fichiersParTypePourCoop(c.id)[pl.cle]; if (!d || !d.fichiers.length) continue;
       label = d.label; nbC++;
-      const dossier = propre(c.nom) || c.id, utilises = new Set();
+      const dossier = propre(c.nom) || c.id, utilises = new Set(), dFic = avecLia ? dossier+'/3 - Fiches de traçabilité' : dossier, cnsLia = new Set();
       for (const f of d.fichiers){
         if (btn) btn.textContent = 'Préparation… '+(i+1)+'/'+coops.length+' · '+c.nom;
         const { data, error } = await supabaseClient.storage.from('documents-coop').download(f.path);
         if (error){ ko++; continue; }
         let name = f.nom || f.path.split('/').pop();
+        if (avecLia && f.connaissement){   // même nom que la liasse du connaissement, seule l'extension change
+          const kf = liasseCnNorm(f.connaissement), li = (parCnLiaM[kf]||[])[0]; if (kf) cnsLia.add(kf);
+          if (li && li.nom){ const pL = String(li.nom).split('.'), pN = name.split('.'); name = (pL.length>1 ? pL.slice(0,-1).join('.') : li.nom) + (pN.length>1 ? '.'+pN.pop() : ''); }
+        }
         if (utilises.has(name)){ const parts = name.split('.'), ext = parts.length>1 ? '.'+parts.pop() : ''; name = parts.join('.')+'_'+Math.random().toString(36).slice(2,7)+ext; }
         utilises.add(name);
         const prep = await preparerFichierPourZip(name, data, alleger);
-        zip.file(dossier+'/'+name, prep.donnees, optionsCompressionZip(name)); ok++;
+        zip.file(dFic+'/'+name, prep.donnees, optionsCompressionZip(name)); ok++;
+      }
+      if (avecLia && cnsLia.size){
+        const vusL = new Set();
+        for (const k of cnsLia){
+          const fs = parCnLiaM[k]||[];
+          if (!graphOkM || !fs.length){ koLiaM++; continue; }
+          for (const lf of fs){
+            try{
+              let blob = await (await graphFetchAvecReprise('/me/drive/items/'+lf.id+'/content')).blob();
+              let nm = lf.nom || (k+'.pdf'); if (vusL.has(nm)){ const q = nm.split('.'), ex = q.length>1 ? '.'+q.pop() : ''; nm = q.join('.')+'_'+Math.random().toString(36).slice(2,7)+ex; } vusL.add(nm);
+              if (/\.pdf$/i.test(nm)){ const rb = await retirerBordereauLiasse(blob); if (rb.retire) blob = rb.donnees; }
+              const pr = await preparerFichierPourZip(nm, blob, alleger);
+              zip.file(dossier+'/2 - Liasses documentaires/'+nm, pr.donnees, optionsCompressionZip(nm)); nLiaM++;
+            }catch(e){ koLiaM++; }
+          }
+        }
       }
     }
     if (!ok){ showToast("Aucun fichier n'a pu être récupéré."); if (btn){ btn.disabled = false; btn.textContent = '⬇ Exporter'; } return; }
     const blob = await zip.generateAsync({type:'blob'}), url = URL.createObjectURL(blob);
     const a = document.createElement('a'); a.href = url; a.download = propre(label||pl.cle)+'_'+nbC+'_cooperatives_'+new Date().toISOString().slice(0,10)+'.zip';
     document.body.appendChild(a); a.click(); document.body.removeChild(a); URL.revokeObjectURL(url);
-    showToast(ok+' fichier(s) de '+nbC+' coopérative(s) exporté(s)'+(ko ? ' · '+ko+' non récupéré(s)' : '')+'.', ko ? undefined : 'success');
+    showToast(ok+' fiche(s) de '+nbC+' coopérative(s) exporté(s)'+(avecLia ? ' · '+nLiaM+' liasse(s) documentaire(s) jointe(s)'+(koLiaM ? ' · '+koLiaM+' liasse(s) introuvable(s) ou OneDrive indisponible' : '') : '')+(ko ? ' · '+ko+' non récupéré(s)' : '')+'.', (ko||koLiaM) ? undefined : 'success');
   }catch(e){ showToast('Échec de l\'export : '+(e && e.message ? e.message : e)); }
   if (btn){ btn.disabled = false; btn.textContent = '⬇ Exporter ('+pl.sel.length+' coopérative'+(pl.sel.length>1?'s':'')+')'; }
 }
@@ -16493,7 +16517,8 @@ function lotsModalsHtml(){
       + '<button class="btn btn-compact" onclick="exportMultiPreset(\'auto\')">✓ Auto : ont livré + fichiers disponibles ('+nbAuto+')</button>'
       + '<button class="btn btn-compact" onclick="exportMultiPreset(\'tous\')">Toutes celles qui ont des fichiers ('+nbAvec+')</button>'
       + '<button class="btn-compact" onclick="exportMultiPreset(\'plusieurs\')" title="Coopératives dont les camions alimentent les lots de plusieurs clients (par exemple ECORIGINE et Touton)">Livrent pour plusieurs clients</button>'
-      + '<button class="btn-ghost btn-compact" onclick="exportMultiPreset(\'aucune\')">Aucune</button></div>'
+      + '<button class="btn-ghost btn-compact" onclick="exportMultiPreset(\'aucune\')">Aucune</button>'
+      + (pl.cle==='product_movements' ? '<label style="display:flex;gap:6px;align-items:center;font-size:13px" title="Pour nos camions : la liasse documentaire de chaque connaissement est rangée à côté de sa fiche (dossiers « 2 - Liasses documentaires » et « 3 - Fiches de traçabilité »), comme dans le dossier RDUE. Jamais de liasse pour les camions externes."><input type="checkbox"'+(pl.avecLiasses!==false ? ' checked' : '')+' onchange="state.modal.payload.avecLiasses=this.checked">Joindre les liasses documentaires</label>' : '')+'</div>'
       + '<div id="modal-fields"><div class="achats-defile" style="max-height:52vh;overflow:auto"><table class="tbl-fiches tbl-dense"><thead><tr><th></th><th>Coopérative</th><th>N° CCC</th><th>A livré chez nous</th><th class="num">Fichiers</th></tr></thead><tbody>'
       + D.map(x=>'<tr'+(x.n ? '' : ' style="opacity:.55"')+'><td><input type="checkbox"'+(pl.sel.indexOf(x.c.id)>=0 ? ' checked' : '')+' onchange="exportMultiBascule(\''+escJs(x.c.id)+'\', this.checked)"></td><td><b>'+esc(x.c.nom)+'</b></td><td>'+esc(x.c.ccc_num||'—')+'</td><td>'+(x.livre ? '<span class="badge ok">oui</span>' : '<span class="hint" style="margin:0">non</span>')+'</td><td class="num">'+(x.n || '—')+'</td></tr>').join('')
       + '</tbody></table></div></div>'
