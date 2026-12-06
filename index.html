@@ -5844,7 +5844,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-06-819';
+const APP_VERSION = '2026-12-06-820';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -22313,16 +22313,58 @@ function ocRepartirSacs(allocations, nombreSacsTotal){
 }
 // Répartition des kg sur les producteurs en tenant compte des sacs du connaissement : au plus 1 producteur par sac, chaque ligne entre 60 et 125 kg par sac,
 // et on réduit le nombre de producteurs tant que les sacs ne tombent pas juste dans la bande de poids par sac.
+// Répartition « sacs d'abord » (Nabi, 06/12/2026 : poids par sac entre 60 et 125 kg pour tous) : on choisit d'abord le nombre de sacs de chaque producteur (entier ≥ 1, total = sacs du connaissement),
+// puis les kg de chaque ligne entre sacs × 60 et sacs × 125 (sans dépasser la marge du producteur). Les arrondis de sacs ne peuvent plus bloquer le traçage.
+function ocAllouerSacsDabord(eligibles, V, S){
+  V = Math.round(Number(V)||0); S = Math.round(Number(S)||0);
+  if (!(V>0) || !(S>0)) return { error:'Volume ou nombre de sacs invalide.' };
+  const Bd = ocBandeKgSac(V, S), lo = Bd.lo, hi = Bd.hi, POIDS = { 1:3, 2:2, 3:1 };
+  const fois = ocFoisPourVolume(eligibles, V);
+  const base = (eligibles||[]).map(e=>({ p:e.p, cap:ocCapProd(e.remaining, fois), niv:ocNiveauConformite(e.p) })).filter(e=>e.cap>=Math.ceil(lo));
+  if (!base.length) return { error:"Aucun producteur de cette coopérative n'a de marge disponible sous le plafond." };
+  const capTot = base.reduce((t,e)=>t+e.cap,0);
+  if (V>capTot) return { error:'Limite du potentiel atteinte : la marge restante sous le plafond du potentiel est de '+fmtNum(capTot)+' kg ('+base.length+' producteur(s) éligible(s)).' };
+  const n0 = Math.max(1, Math.min(S, base.length, Math.ceil(V/((capTot/base.length)*0.8))));
+  for (let essai=0; essai<80; essai++){
+    const n = Math.min(S, base.length, Math.ceil(n0*(1+0.04*essai)));
+    const sel = base.map(e=>Object.assign({ k:Math.pow(Math.random(), 1/(POIDS[e.niv]||1)) }, e)).sort((a,b)=>b.k-a.k).slice(0, n);
+    const smax = sel.map(e=>Math.max(1, Math.floor(e.cap/lo + 1e-9)));
+    if (smax.reduce((t,x)=>t+x,0) < S) continue;
+    const w = sel.map(e=>e.cap*(0.6+0.8*Math.random())), sw = w.reduce((t,x)=>t+x,0);
+    const sc = sel.map((e,i)=>Math.min(smax[i], Math.max(1, Math.round(S*w[i]/sw))));
+    let tot = sc.reduce((t,x)=>t+x,0);
+    for (let g=0; tot!==S && g<200000; g++){
+      if (tot<S){ const c = []; sc.forEach((x,i)=>{ if (x<smax[i]) c.push(i); }); if (!c.length) break; sc[c[Math.floor(Math.random()*c.length)]]++; tot++; }
+      else { const c = []; sc.forEach((x,i)=>{ if (x>1) c.push(i); }); if (!c.length) break; sc[c[Math.floor(Math.random()*c.length)]]--; tot--; }
+    }
+    if (tot!==S) continue;
+    const bas = sc.map(x=>Math.ceil(x*lo - 1e-9)), haut = sel.map((e,i)=>Math.min(e.cap, Math.floor(sc[i]*hi + 1e-9)));
+    if (bas.some((b,i)=>b>haut[i])) continue;
+    const sb = bas.reduce((t,x)=>t+x,0), sh = haut.reduce((t,x)=>t+x,0);
+    if (V<sb || V>sh) continue;
+    const kg = bas.slice(); let reste = V - sb;
+    for (let r=0; r<6 && reste>0; r++){
+      const room = kg.map((x,i)=>haut[i]-x), wr = room.map(x=>x*Math.random()), swr = wr.reduce((t,x)=>t+x,0); if (!(swr>0)) break;
+      let donne = 0; kg.forEach((x,i)=>{ const d = Math.min(room[i], Math.floor(reste*wr[i]/swr)); kg[i] += d; donne += d; }); reste -= donne;
+    }
+    for (let g=0; reste>0 && g<200000; g++){ const c = []; kg.forEach((x,i)=>{ if (x<haut[i]) c.push(i); }); if (!c.length) break; kg[c[Math.floor(Math.random()*c.length)]]++; reste--; }
+    if (reste!==0) continue;
+    const allocations = sel.map((e,i)=>({ p:e.p, kg:kg[i] }));
+    if (!ocSacsFaisable(allocations.map(a=>({ kg:a.kg })), S)) continue;
+    return { allocations, nbUtilises:allocations.length, fois };
+  }
+  return { error:'Les '+S+' sacs ne se répartissent pas avec un poids par sac entre '+Math.round(lo)+' et '+Math.round(hi)+' kg sur les producteurs disponibles.' };
+}
 function ocAllouerAvecSacs(eligibles, V, nbDemande, sacs){
   const S = Math.max(1, Math.round(Number(sacs)||0)), Bd = ocBandeKgSac(V, S), minL = Math.ceil(Bd.lo), MP = Math.max(1, S);
-  let nb = Math.min(Math.max(1, Math.round(Number(nbDemande)||1)), MP), derniere = null;
+  let nb = Math.min(Math.max(1, Math.round(Number(nbDemande)||1)), MP);
   for (let t=0; t<16; t++){
     const a = ocAllouerVolume(eligibles, V, nb, MP, minL);
-    if (a.error) return a;
+    if (a.error) break;
     if (ocSacsFaisable(a.allocations.map(x=>({ kg:x.kg })), S)) return a;
-    derniere = a; const suivant = Math.max(1, Math.floor(nb*0.85)); if (suivant===nb) break; nb = suivant;
+    const suivant = Math.max(1, Math.floor(nb*0.85)); if (suivant===nb) break; nb = suivant;
   }
-  return { error: 'Les '+S+' sacs ne se répartissent pas avec un poids par sac logique (≈ '+Math.round(V/S)+' kg) sur cette répartition de producteurs.' };
+  return ocAllouerSacsDabord(eligibles, V, S);
 }
 // Date aleatoire uniforme dans [dateDebut, dateFin] (YYYY-MM-DD).
 function ocDateAleatoireDansIntervalle(dateDebut, dateFin){
