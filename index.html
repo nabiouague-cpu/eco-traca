@@ -5844,7 +5844,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-06-809';
+const APP_VERSION = '2026-12-06-810';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -22176,7 +22176,7 @@ async function conformiteAppliquerDepuisRobot(coopId){
     return maj.length;
   }catch(e){ console.warn('conformiteAppliquerDepuisRobot', e); return 0; }
 }
-function ocAllouerVolume(eligibles, volumeTotalKg, nbDemande){
+function ocAllouerVolume(eligibles, volumeTotalKg, nbDemande, maxProd){
   const V = Math.round(Number(volumeTotalKg)||0);
   if (!(V>0)) return { error: 'Le volume doit être supérieur à 0 kg.' };
   // Règle des 6 livraisons : un producteur ne reçoit au plus que 1/6 de sa marge sous le plafond de 70 %, pour pouvoir livrer au moins 6 fois avant de l'atteindre.
@@ -22191,7 +22191,8 @@ function ocAllouerVolume(eligibles, volumeTotalKg, nbDemande){
   const capTotal = pool.reduce((s,e)=>s+e.cap, 0);
   if (V>capTotal) return { error: 'Limite du potentiel atteinte : la marge restante sous le plafond du potentiel est de '+fmtNum(capTotal)+' kg ('+pool.length+' producteur(s) éligible(s)).' };
 
-  const n = Math.min(Math.max(1, Math.round(Number(nbDemande)||1)), pool.length, V);
+  const MP = maxProd>0 ? Math.floor(maxProd) : Infinity;   // jamais plus de producteurs que de sacs : chaque producteur doit avoir au moins 1 sac
+  const n = Math.min(Math.max(1, Math.round(Number(nbDemande)||1)), pool.length, V, MP);
   const sel = pool.slice(0, n);
   const reserve = pool.slice(n);
   const capSel = ()=>sel.reduce((s,e)=>s+e.cap, 0);
@@ -22200,9 +22201,9 @@ function ocAllouerVolume(eligibles, volumeTotalKg, nbDemande){
     let iMax = -1; reserve.forEach((e,i)=>{ if (iMax<0 || e.cap>reserve[iMax].cap) iMax = i; });
     if (iMax<0) break;
     if (reserve[iMax].cap > sel[iMin].cap){ const t = sel[iMin]; sel[iMin] = reserve[iMax]; reserve[iMax] = t; }
-    else { sel.push(reserve.splice(iMax,1)[0]); }
+    else { if (sel.length>=MP) break; sel.push(reserve.splice(iMax,1)[0]); }
   }
-  if (capSel()<V) return { error: "Impossible de répartir ce volume sans dépasser les plafonds individuels." };
+  if (capSel()<V) return { error: MP<Infinity ? "Impossible de répartir ce volume sur au plus "+MP+" producteurs (1 par sac) sans dépasser les plafonds individuels." : "Impossible de répartir ce volume sans dépasser les plafonds individuels." };
 
   // Parts aleatoires (poids 0.5 a 1.5), plafonnees a la marge de chacun, l'exces est
   // redistribue sur les autres producteurs.
@@ -22703,7 +22704,7 @@ function ocSimGroupes(coopId){
     if (!m.has(c.cle)) m.set(c.cle, { cle:c.cle, camions:[], max:0 });
     const g = m.get(c.cle), kg = Number(a.poids_net_produit)||Number(a.quantite_kg)||0;
     if (g.camions.some(x=>x.seq===c.seq)) return;
-    g.camions.push({ seq:c.seq, code:String(a.connaissement).trim(), kg, iso:String(a.date||'').slice(0,10), camp:a.campagne_id||'', usine:a.usine_dechargement||'' }); g.max = Math.max(g.max, c.seq);
+    g.camions.push({ seq:c.seq, code:String(a.connaissement).trim(), kg, iso:String(a.date||'').slice(0,10), camp:a.campagne_id||'', usine:a.usine_dechargement||'', sacs:Math.round(Number(a.nombre_sacs)||0) }); g.max = Math.max(g.max, c.seq);
   });
   // Connaissements déchargés chez un traitant (fichier renvoyé par le traitant) : ils prennent la place des numéros manquants, avec leur vrai poids
   let extCf = null;
@@ -22736,15 +22737,16 @@ function ocSimDates(g, campagne){
   };
 }
 // Répartit un camion de `kg` sur les producteurs qui ont encore de la marge (cumul modifié sur place).
-function ocSimAllouer(prods, cumul, campagneId, kg){
+function ocSimAllouer(prods, cumul, campagneId, kg, sacs){
   const elig = prods.map(p=>({ p, remaining: effectiveCeiling(p, campagneId, 'principale') - (cumul.get(p.farm_id)||0) })).filter(e=>e.remaining>=1);
   const foisSim = ocFoisPourVolume(elig, kg);
   const caps = elig.map(e=>ocCapProd(e.remaining, foisSim)).filter(x=>x>=1), capTot = caps.reduce((a,b)=>a+b,0);
   const res = { alloc:[], manque:0, capTot };
   const V = Math.min(kg, capTot); res.manque = kg - V;
   if (V>=1){
-    const avg = capTot/caps.length, nb = Math.min(caps.length, Math.max(1, Math.ceil(V/(avg*0.8))));
-    const a = ocAllouerVolume(elig, V, nb);
+    const MP = Math.round(Number(sacs)||0) > 0 ? Math.round(Number(sacs)) : Math.max(1, Math.round(kg/65));   // au plus 1 producteur par sac
+    const avg = capTot/caps.length, nb = Math.min(caps.length, MP, Math.max(1, Math.ceil(V/(avg*0.8))));
+    const a = ocAllouerVolume(elig, V, nb, MP);
     if (a.error) res.manque = kg;
     else a.allocations.forEach(x=>{ cumul.set(x.p.farm_id, (cumul.get(x.p.farm_id)||0)+x.kg); res.alloc.push({ farm:x.p.farm_id, nom:x.p.nom||'', kg:x.kg }); });
   }
@@ -22780,7 +22782,7 @@ function ocSimuler(pl){
     // Numéro manquant sans aucune info (absent du fichier d'un traitant) : on ne sait pas s'il est parti chez le même client, donc on ne le simule pas.
     if (!r){ ligne.ignore = true; ligne.kg = 0; camions.push(ligne); continue; }
     if (traces.has(code)){ ligne.trace = true; camions.push(ligne); continue; }   // déjà tracé pour de bon : il pèse déjà dans le cumul
-    const a = ocSimAllouer(prods, cumul, pl.campagneId, kg); ligne.alloc = a.alloc; ligne.manque = a.manque;
+    const a = ocSimAllouer(prods, cumul, pl.campagneId, kg, r ? r.sacs : 0); ligne.alloc = a.alloc; ligne.manque = a.manque;
     camions.push(ligne);
   }
   const plafond = prods.reduce((t,p)=>t+effectiveCeiling(p, pl.campagneId, 'principale'),0);
@@ -22912,7 +22914,7 @@ async function ocSimCombler(coopId, campagneId, code, courant, pminT){
     if (deja.has(seq) || traces.has(code_s)) continue;
     if (!r) continue;   // numéro manquant sans info : pas de simulation (client inconnu)
     const kg = r ? (Math.max(0, Math.round(r.kg)) || pmin) : pmin;
-    const a = ocSimAllouer(prods, cumul, campagneId, kg);
+    const a = ocSimAllouer(prods, cumul, campagneId, kg, r ? r.sacs : 0);
     lignes.push(ocSimLigneBase(coopId, campagneId, c.cle, { seq, code:code_s, kg, iso:dateDe(seq), reel:!!r && !r.externe, alloc:a.alloc, manque:a.manque }));
   }
   if (lignes.length){
@@ -23501,6 +23503,8 @@ async function ocTracageVerifier(coopId, code, consomme, opt){
   if (alloc.some(a=>!(a.kg>0))) pb.push('une ligne de la répartition a un poids nul');
   const prods = (state.producteurs||[]).filter(p=>p.cooperative_id===coopId && p.farm_id), pm = new Map(prods.map(p=>[p.farm_id,p]));
   const absents = farms.filter(f=>!pm.has(f)); if (absents.length) pb.push(absents.length+' producteur(s) introuvable(s) dans la base de la coopérative');
+  const sacsRef = Math.round(Number(it ? it.sacs : x.nombre_sacs)||0), sacsEff = sacsRef>0 ? sacsRef : Math.max(1, Math.round(kgRef/65)); res.sacs = sacsEff;
+  if (alloc.length>sacsEff) pb.push(alloc.length+' producteurs pour '+sacsEff+' sacs : un producteur ne peut pas avoir 0 sac (refaire la simulation)');
   const somme = alloc.reduce((t,a)=>t+a.kg,0), ecart = Math.abs(somme-kgRef);
   if (ecart>5) pb.push('poids réparti '+fmtKg(somme)+' ≠ poids du camion '+fmtKg(kgRef)+' (écart '+fmtKg(ecart)+')'); else if (ecart>0) al.push('écart d\'arrondi de '+ecart+' kg');
   if (!absents.length){
@@ -23514,12 +23518,14 @@ async function ocTracageVerifier(coopId, code, consomme, opt){
 }
 // Relecture en base après écriture : nombre de lignes, poids, doublons. Retourne la liste des écarts (vide = conforme).
 async function ocTracageRelire(coopId, code, attendu){
-  const { data, error } = await supabaseClient.from('achats').select('id,producteur_id,quantite_kg').eq('cooperative_id', coopId).eq('connaissement', String(code).trim()).not('producteur_id','is',null).limit(5000);
+  const { data, error } = await supabaseClient.from('achats').select('id,producteur_id,quantite_kg,nombre_sacs').eq('cooperative_id', coopId).eq('connaissement', String(code).trim()).not('producteur_id','is',null).limit(5000);
   if (error) return { ecarts:['relecture impossible : '+error.message], lignes:0 };
   const L = data||[], kg = L.reduce((t,r)=>t+(Number(r.quantite_kg)||0),0), ecarts = [];
   if (L.length!==attendu.lignes) ecarts.push(L.length+' lignes en base au lieu de '+attendu.lignes);
   if (Math.abs(kg-attendu.kg)>1) ecarts.push(fmtKg(kg)+' en base au lieu de '+fmtKg(attendu.kg));
   if (new Set(L.map(r=>r.producteur_id)).size!==L.length) ecarts.push('producteur en double');
+  if (attendu.sacs!=null){ const sc = L.reduce((t,r)=>t+(Number(r.nombre_sacs)||0),0); if (sc!==attendu.sacs) ecarts.push(sc+' sacs en base au lieu de '+attendu.sacs); }
+  if (L.some(r=>!(Number(r.nombre_sacs)>=1) || Number(r.nombre_sacs)!==Math.round(Number(r.nombre_sacs)))) ecarts.push('ligne sans sac ou avec un nombre de sacs non entier');
   return { ecarts, lignes:L.length, kg, ids:L.map(r=>r.id) };
 }
 async function ocAppliquerSimCamion(coopId, code, opt){
@@ -23531,7 +23537,7 @@ async function ocAppliquerSimCamion(coopId, code, opt){
     if (!V.ok){ await ocTracageJournal([{ lot:opt.lot, coopId, code, statut:'refuse', kg:V.kg, detail:{ problemes:V.pb } }]); return { ko:V.pb.join(' ; ') }; }
     const r = await ocAppliquerSimCamionCoeur(coopId, code);
     if (!r || !r.ok){ await ocTracageJournal([{ lot:opt.lot, coopId, code, statut:'refuse', kg:V.kg, detail:{ problemes:[(r && r.ko) || 'échec'] } }]); return r; }
-    const R = await ocTracageRelire(coopId, code, { lignes:r.nProd, kg:r.kg });
+    const R = await ocTracageRelire(coopId, code, { lignes:r.nProd, kg:r.kg, sacs:r.sacs });
     if (R.ecarts.length){
       // Écart après écriture : on annule ce camion (archivé puis retiré) et on le signale.
       try{
@@ -23566,7 +23572,8 @@ async function ocAppliquerSimCamionCoeur(coopId, code){
   const allocations = (row.alloc||[]).map(a=>({ p:prods.find(z=>z.farm_id===a.farm), kg:Math.round(Number(a.kg)||0) }));
   if (!allocations.length || allocations.some(a=>!a.p || !(a.kg>0))) return { ko:'simulation incomplète (producteur introuvable)' };
   const volumeKg = allocations.reduce((t,a)=>t+a.kg,0);
-  const nbSacs = Math.max(allocations.length, Math.round(Number(it.sacs)||0) || Math.round(volumeKg/65));
+  const nbSacs = Math.round(Number(it.sacs)||0) || Math.max(1, Math.round(volumeKg/65));
+  if (allocations.length>nbSacs) return { ko: allocations.length+' producteurs pour '+nbSacs+' sacs : un producteur ne peut pas avoir 0 sac (refaire la simulation)' };
   const sacsArr = ocRepartirSacs(allocations, nbSacs), datesArr = allocations.map(()=>ocDateAleatoireDansIntervalle(pf.dateDebut, pf.dateFin));
   const coopFiche = coopById(coopId), sigleConn = String((it.vu && it.vu.fournisseur_saigic) || (it.achat && it.achat.fournisseur_saigic) || '').trim(), oc_ = ocFicheOrigineClient(it, coopFiche);
   const entete = { fournisseur: sigleConn || (coopFiche ? (coopFiche.nom_complet || coopFiche.nom || '') : ''), ville: oc_.ville, client: oc_.client,
@@ -23584,7 +23591,7 @@ async function ocAppliquerSimCamionCoeur(coopId, code){
   await ocStockerFicheGeneree(fiche, coopId, genId_, code);
   if (it.vu){ await supabaseClient.from('saigic_connaissements_vus').update({ trace_le:new Date().toISOString() }).eq('id', it.vu.id); state.saigicATracer = (state.saigicATracer||[]).filter(x=>x.id!==it.vu.id); }
   await ocSimSupprimer(coopId, campagneId, cs.cle, cs.seq);   // ce camion est tracé pour de bon : sa ligne de simulation disparaît pour ne pas compter deux fois
-  return { ok:true, nProd:allocations.length, kg:volumeKg };
+  return { ok:true, nProd:allocations.length, kg:volumeKg, sacs:nbSacs };
 }
 // ---- Traçage en lot : 1) contrôle complet de tous les camions, 2) tu valides la liste, 3) écriture camion par camion avec relecture, 4) rapport ----
 async function ocTracageLot(items, opt){
@@ -23823,8 +23830,9 @@ function ocTvTester(){
   if (d2<d1) return err('La date de fin doit être postérieure à la date de début.');
   const an = ocTvAnalyseProd(coopId, campagneId, V);
   if (an && !an.aucun && nb<Math.min(an.besoin, an.nElig)) return err('Trop peu de producteurs pour répartir ce volume : il en faut au moins '+Math.min(an.besoin, an.nElig)+'.');
+  if (nb>sacs) return err('Il faut au moins un sac par producteur : '+nb+' producteurs pour '+sacs+' sacs.');
   const eligT = ocProducteursEligibles(coopId, campagneId, 'principale'), remMap = new Map(eligT.map(e=>[e.p.farm_id, e.remaining]));
-  const res = ocAllouerVolume(eligT, V, nb);
+  const res = ocAllouerVolume(eligT, V, nb, sacs);
   if (res.error) return err(res.error);
   const sacsArr = ocRepartirSacs(res.allocations, sacs);
   const datesArr = res.allocations.map(()=>ocDateAleatoireDansIntervalle(d1, d2));
@@ -23954,8 +23962,16 @@ async function submitTracerVolumeDirecte(){
 // l'appelant : cette fonction part du principe qu'elles ont déjà été faites et se contente d'écrire.
 async function ocTracerCoeur(coopId, campagneId, volumeKg, nbSacs, nbProd, dateDebut, dateFin, itSrc, mode, coopSrc, dejaTeste){
   const eligibles = ocProducteursEligibles(coopId, campagneId, 'principale');
-  const resultat = dejaTeste ? dejaTeste.res : ocAllouerVolume(eligibles, volumeKg, nbProd);
+  const resultat = dejaTeste ? dejaTeste.res : ocAllouerVolume(eligibles, volumeKg, nbProd, nbSacs);
   if (resultat.error) return { ok:false, error: resultat.error };
+  // Contrôles avant écriture (lus en base) : sacs entiers, 1 sac minimum par producteur, poids réparti = volume, plafond de chaque producteur.
+  if (!(Number.isInteger(Number(nbSacs)) && Number(nbSacs)>0)) return { ok:false, error:'le nombre de sacs doit être un entier supérieur à 0' };
+  if (resultat.allocations.length>Number(nbSacs)) return { ok:false, error: resultat.allocations.length+' producteurs pour '+nbSacs+' sacs : un producteur ne peut pas avoir 0 sac' };
+  { const somme = resultat.allocations.reduce((t,a)=>t+a.kg,0); if (Math.abs(somme-volumeKg)>5) return { ok:false, error:'poids réparti '+fmtKg(somme)+' différent du volume '+fmtKg(volumeKg) };
+    try{ const cb = await ocTracageCumulBase(coopId, campagneId, resultat.allocations.map(a=>a.p.farm_id));
+      const dep = resultat.allocations.filter(a=>(cb.get(a.p.farm_id)||0)+a.kg > effectiveCeiling(a.p, campagneId, 'principale')+1);
+      if (dep.length) return { ok:false, error: dep.length+' producteur(s) dépasseraient leur plafond d\'après les achats lus en base (ex. '+dep[0].p.farm_id+') : rien n\'a été enregistré' };
+    }catch(e){ return { ok:false, error:'lecture des achats en base impossible : '+e.message }; } }
   const sacsArr = dejaTeste ? dejaTeste.sacsArr : ocRepartirSacs(resultat.allocations, nbSacs);
   const datesArr = dejaTeste ? dejaTeste.datesArr : resultat.allocations.map(()=>ocDateAleatoireDansIntervalle(dateDebut, dateFin));
 
@@ -23997,6 +24013,26 @@ async function ocTracerCoeur(coopId, campagneId, volumeKg, nbSacs, nbProd, dateD
   if (error){
     await supabaseClient.from('fiches_tracabilite_generees').delete().eq('id', genId_);   // pas de fiche « fantome » sans achats
     return { ok:false, error: "Échec de l'enregistrement des achats : "+error.message };
+  }
+  // Relecture en base : lignes, poids, sacs. Au moindre écart, tout est retiré (achats + fiche).
+  { const L = []; let errLect = null;
+    for (let i=0;i<lignes.length;i+=200){ const r = await supabaseClient.from('achats').select('id,producteur_id,quantite_kg,nombre_sacs').in('id', lignes.slice(i,i+200).map(l=>l.id)); if (r.error){ errLect = r.error.message; break; } L.push.apply(L, r.data||[]); }
+    const ecarts = [];
+    if (errLect) ecarts.push('relecture impossible : '+errLect);
+    else {
+      if (L.length!==lignes.length) ecarts.push(L.length+' lignes en base au lieu de '+lignes.length);
+      if (Math.abs(L.reduce((t,r)=>t+(Number(r.quantite_kg)||0),0)-volumeKg)>5) ecarts.push('poids en base différent du volume');
+      if (L.reduce((t,r)=>t+(Number(r.nombre_sacs)||0),0)!==Number(nbSacs)) ecarts.push('total de sacs en base différent de '+nbSacs);
+      if (L.some(r=>!(Number(r.nombre_sacs)>=1))) ecarts.push('ligne sans sac');
+      if (new Set(L.map(r=>r.producteur_id)).size!==L.length) ecarts.push('producteur en double');
+    }
+    if (ecarts.length){
+      for (let i=0;i<lignes.length;i+=200) await supabaseClient.from('achats').delete().in('id', lignes.slice(i,i+200).map(l=>l.id));
+      await supabaseClient.from('fiches_tracabilite_generees').delete().eq('id', genId_);
+      await ocTracageJournal([{ coopId, code:(itSrc && itSrc.code)||'', statut:'annule', kg:volumeKg, lignes:lignes.length, detail:{ ecarts, voie: mode } }]);
+      return { ok:false, error:'annulé après relecture en base : '+ecarts.join(' ; ') };
+    }
+    await ocTracageJournal([{ coopId, code:(itSrc && itSrc.code)||'', statut:'trace', kg:volumeKg, lignes:lignes.length, producteurs:lignes.length, detail:{ voie: mode } }]);
   }
   lignes.forEach(l=>state.achats.push(l));
 
@@ -39302,9 +39338,14 @@ async function enregistrerVolumesFiche(coop, fiche, tentative){
     declare_par_coop: true, verification_tracabilite: 'concordant', ecart_kg: 0, poids_brut_accepte: 0, poids_net_produit: 0, nombre_sacs_accepte: 0 };
   const lignes = [];
   if (!aLigneConnaissement) lignes.push(Object.assign({ id:nouvelId(), producteur_id:null, quantite_kg:fiche.total, nombre_sacs:Math.round(fiche.sacs||0), usine_dechargement:'UA10 SUV/SITP' }, commun));
+  // Sacs ENTIERS : le total de sacs de la fiche est réparti au prorata des kg (1 sac minimum par producteur) ; jamais de fraction de sac ni de producteur à 0 sac.
+  const farms = Object.keys(fiche.parFarmId);
+  const totSacs = Math.round(Number(fiche.sacs)||0) || Math.round(farms.reduce((t,f)=>t+(fiche.sacsParFarmId[f]||0),0));
+  if (farms.length>0 && totSacs<farms.length) return { ok:false, erreur: farms.length+' producteurs pour '+totSacs+' sacs : un producteur ne peut pas avoir 0 sac. Corrige la fiche.' };
+  const sacsEnt = ocRepartirSacs(farms.map(f=>({ kg:Number(fiche.parFarmId[f])||0 })), totSacs), sacsDe = {}; farms.forEach((f,i)=>{ sacsDe[f] = sacsEnt[i]; });
   Object.entries(fiche.parFarmId).forEach(([fid,kg])=>{
     if (presentes.has(fid)) return;
-    lignes.push(Object.assign({ id:nouvelId(), producteur_id:fid, quantite_kg:kg, nombre_sacs:Math.round((fiche.sacsParFarmId[fid]||0)*100)/100 }, commun));
+    lignes.push(Object.assign({ id:nouvelId(), producteur_id:fid, quantite_kg:kg, nombre_sacs:sacsDe[fid] }, commun));
   });
   if (lignes.length===0) return { ok:true, dejaFait:true };
   for (let i=0; i<lignes.length; i+=200){
