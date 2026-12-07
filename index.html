@@ -5844,7 +5844,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-07-840';
+const APP_VERSION = '2026-12-07-841';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -9311,7 +9311,7 @@ function renderLiassesTabCorps(){
   // --- En-tête : titre, actions
   html += '<div class="ls-head"><div><h3>Liasses documentaires</h3><p>Un PDF par connaissement, rangé dans LIASSE DOCUMENTAIRE 26-27 (port › traitant › coopérative). Le client de chaque camion est déduit des lots d\'usinage, et l\'inventaire est comparé aux camions déchargés dans nos usines.'+(E.inventaire?' <span class="ls-maj">Inventaire du '+dateFr(E.inventaire)+' à '+String(E.inventaire).slice(11,16)+'</span>':'')+'</p></div>'
     + '<div class="ls-actions">'
-    + '<div class="ls-grp"><button class="btn btn-primary" onclick="liasseExportOuvrir(\'manquantes\')">⬇ Liasses manquantes</button><button class="btn" onclick="liasseExportOuvrir(\'tout\')">⬇ Tout l\'état</button><button class="btn btn-primary" onclick="lcOuvrir()" title="Assemble les liasses cochées (par coopérative, par traitant…) en un seul PDF : page blanche avec le nom de la coopérative et ses connaissements, puis ses liasses avec leur bordereau">📚 Liasses en un seul PDF</button><button class="btn" onclick="ltriOuvrir()" title="Ne garde dans chaque liasse que le bordereau, le connaissement, le ticket de pesée et le(s) bulletin(s) d\'analyse : les autres pages sont retirées dans OneDrive (original copié avant)">✂ Trier les pages</button><button class="btn" onclick="state.liasseCharge=false;render()" title="Relit l\'inventaire des liasses">↻ Actualiser</button></div>'
+    + '<div class="ls-grp"><button class="btn btn-primary" onclick="liasseExportOuvrir(\'manquantes\')">⬇ Liasses manquantes</button><button class="btn" onclick="liasseExportOuvrir(\'tout\')">⬇ Tout l\'état</button><button class="btn btn-primary" onclick="lcOuvrir()" title="Assemble les liasses cochées (par coopérative, par traitant…) en un seul PDF : page blanche avec le nom de la coopérative et ses connaissements, puis ses liasses avec leur bordereau">📚 Liasses en un seul PDF</button><button class="btn" onclick="afOuvrir()" title="Feuilles A4 à agrafer sur les dossiers papier : grand dossier par traitant, fiche de coopérative (connaissements), fiche de préfinancement">🗂 Fiches d\'archivage</button><button class="btn" onclick="ltriOuvrir()" title="Ne garde dans chaque liasse que le bordereau, le connaissement, le ticket de pesée et le(s) bulletin(s) d\'analyse : les autres pages sont retirées dans OneDrive (original copié avant)">✂ Trier les pages</button><button class="btn" onclick="state.liasseCharge=false;render()" title="Relit l\'inventaire des liasses">↻ Actualiser</button></div>'
     + '<div class="ls-grp">'+liasseOneDriveBoutons()+'<button class="btn" onclick="liasseBordereauxChoisir()" title="Dépose des PDF de liasse : ORIGEN ajoute le bordereau de réception en première page et le cachet RA (selon le niveau de traçabilité) sur chaque page">📎 Déposer des PDF à compléter</button><input type="file" id="liasseBordFichiers" accept="application/pdf,.pdf" multiple style="display:none" onchange="liasseBordereauxLancer(this.files);this.value=\'\'"></div>'
     + '</div></div><div class="hint" id="liasseBordStatut" style="margin:-4px 0 10px"></div>';
   // --- Indicateurs
@@ -9741,6 +9741,168 @@ function lcBasculeCoop(ni){
 }
 function lcToutCocher(){ const pl = state.modal.payload; lcAffiches.forEach(id=>{ if (pl.sel.indexOf(id)<0) pl.sel.push(id); }); lcMaj(); }
 function lcToutDecocher(){ state.modal.payload.sel = []; lcMaj(); }
+// ---- Fiches pour l'archivage physique (à agrafer sur les dossiers papier) ----
+// 1) Fiche « grand dossier » : le traitant (ECORIGINE : par programme RA / ORDINAIRE) et les coopératives réunies dans ce dossier.
+//    10 coopératives au plus par dossier ; au-delà, le traitant est réparti en parts égales sur 2 dossiers (ou plus).
+// 2) Fiche coopérative (liasses) : nom de la coopérative, traitant, numéros de connaissement (même présentation que la page blanche des liasses).
+// 3) Fiche préfinancement : coopérative, traitant, montant, personne qui a récupéré l'avance.
+const AF_A4 = [595.28, 841.89], AF_MAX_DOSSIER = 10;
+function afNum(n){ return String(Math.round(Number(n)||0)).replace(/\B(?=(\d{3})+(?!\d))/g,' '); }
+function afDateFr(iso){ const m = String(iso||'').match(/^(\d{4})-(\d{2})-(\d{2})/); return m ? m[3]+'/'+m[2]+'/'+m[1] : ''; }
+function afCategorie(traitant, K){
+  if (traitant!=='ECORIGINE') return traitant;
+  let prog = '';
+  K.lignes.forEach(l=>(l.fichiers||[]).forEach(f=>{ if (!prog && f.source!=='serge'){ const m = String(f.dossier_client||'').toUpperCase().match(/^ECORIGINE\/(RA|ORDINAIRE)/); if (m) prog = m[1]; } }));
+  if (!prog){ const c = (state.cooperatives||[]).find(x=>x.nom===K.coop); prog = c && prefTypeCacao(c)==='RA' ? 'RA' : 'ORDINAIRE'; }
+  return 'ECORIGINE — '+prog;
+}
+// Une entrée par catégorie : ses coopératives (toutes celles qui ont des camions déchargés dans la campagne) et, pour chacune, ses liasses présentes.
+function afInventaire(){
+  const E = liasseEtat(), cats = {};
+  Object.values(E.traitants).forEach(T=>Object.values(T.coops).forEach(K=>{
+    const cat = afCategorie(T.traitant, K), C = cats[cat] = cats[cat] || { cat, traitant:T.traitant, coops:[] };
+    const cns = K.lignes.filter(l=>!l.refoulee && l.statut==='present').map(l=>l.cn).sort((a,b)=>String(a).localeCompare(String(b),'fr',{numeric:true}));
+    C.coops.push({ nom:K.coop, cns });
+  }));
+  Object.values(cats).forEach(C=>C.coops.sort((a,b)=>a.nom.localeCompare(b.nom,'fr')));
+  return Object.values(cats).sort((a,b)=>a.cat.localeCompare(b.cat,'fr'));
+}
+// Répartition en dossiers : 10 coopératives ou moins = 1 dossier ; sinon parts égales (13 → 7 + 6).
+function afGroupes(noms){
+  const n = noms.length; if (!n) return [];
+  const k = Math.max(1, Math.ceil(n/AF_MAX_DOSSIER)), t = Math.ceil(n/k), out = [];
+  for (let i=0; i<n; i+=t) out.push(noms.slice(i, i+t));
+  return out;
+}
+function afCentre(page, police, txt, taille, y, couleur){ page.drawText(txt, { x:(AF_A4[0]-police.widthOfTextAtSize(txt,taille))/2, y, size:taille, font:police, color:couleur }); }
+// Nom en grand (3 lignes au plus, la taille diminue si besoin) ; renvoie la position y suivante.
+function afTitre(L, page, gras, texte, taille0, y, largeur){
+  const noir = L.rgb(0,0,0); let t = taille0, lignes = lcLignes(gras, texte, t, largeur);
+  while ((lignes.length>3 || lignes.some(l=>gras.widthOfTextAtSize(l,t)>largeur)) && t>16){ t -= 2; lignes = lcLignes(gras, texte, t, largeur); }
+  lignes.forEach(l=>{ afCentre(page, gras, l, t, y, noir); y -= t*1.2; });
+  return y;
+}
+function afFicheGrandDossier(L, out, gras, norm, d){
+  const noir = L.rgb(0,0,0), gris = L.rgb(0.32,0.32,0.32), W = AF_A4[0], page = out.addPage(AF_A4);
+  afCentre(page, gras, 'DOSSIER', 16, 790, gris);
+  let y = afTitre(L, page, gras, lcTexteSur(gras, d.cat), 44, 730, 480);
+  y -= 6; afCentre(page, norm, lcTexteSur(norm, (d.total>1 ? 'Dossier '+d.rang+' sur '+d.total : 'Dossier unique')+' · '+d.coops.length+' coopérative'+(d.coops.length>1?'s':'')), 15, y, gris);
+  y -= 24; page.drawLine({ start:{x:56,y}, end:{x:W-56,y}, thickness:0.8, color:gris });
+  y -= 42;
+  d.coops.forEach((nom,i)=>{
+    const txt = lcTexteSur(gras, (i+1)+'.  '+nom); let t = 20;
+    while (gras.widthOfTextAtSize(txt,t)>470 && t>11) t -= 1;
+    page.drawText(txt, { x:62, y, size:t, font:gras, color:noir }); y -= 38;
+  });
+  afCentre(page, norm, lcTexteSur(norm, d.pied||''), 10, 36, gris);
+}
+function afFicheCoop(L, out, gras, norm, c){
+  const noir = L.rgb(0,0,0), gris = L.rgb(0.32,0.32,0.32), W = AF_A4[0];
+  let page = out.addPage(AF_A4);
+  afCentre(page, gras, 'LIASSES DOCUMENTAIRES', 14, 790, gris);
+  let y = afTitre(L, page, gras, lcTexteSur(gras, c.nom), 38, 740, 480);
+  y -= 6; afCentre(page, norm, lcTexteSur(norm, (c.traitant ? c.traitant+' · ' : '')+c.cns.length+' liasse'+(c.cns.length>1?'s':'')), 14, y, gris);
+  y -= 22; page.drawLine({ start:{x:56,y}, end:{x:W-56,y}, thickness:0.8, color:gris });
+  y -= 24; page.drawText('Connaissements', { x:56, y, size:12, font:gras, color:noir });
+  y -= 22;
+  if (!c.cns.length) page.drawText('Aucune liasse reçue pour le moment.', { x:56, y, size:11, font:norm, color:gris });
+  const colX = [56, 226, 396], pas = 17, bas = 60; let col = 0, ligne0 = y, yy = y;
+  c.cns.forEach(cn=>{
+    if (yy < bas){ col++; yy = ligne0; if (col>2){ col = 0; page = out.addPage(AF_A4); ligne0 = yy = 790; page.drawText(lcTexteSur(gras, c.nom)+' (suite)', { x:56, y:812, size:12, font:gras, color:noir }); } }
+    page.drawText(lcTexteSur(norm, cn), { x:colX[col], y:yy, size:11, font:norm, color:noir });
+    yy -= pas;
+  });
+  afCentre(page, norm, lcTexteSur(norm, c.pied||''), 10, 36, gris);
+}
+function afFichePref(L, out, gras, norm, d){
+  const noir = L.rgb(0,0,0), gris = L.rgb(0.32,0.32,0.32), W = AF_A4[0], p = d.p, page = out.addPage(AF_A4);
+  afCentre(page, gras, 'PRÉFINANCEMENT', 30, 775, noir);
+  let y = afTitre(L, page, gras, lcTexteSur(gras, d.nom), 34, 720, 480);
+  y -= 6; if (d.traitant) afCentre(page, norm, lcTexteSur(norm, d.traitant), 15, y, gris);
+  y -= 24; page.drawLine({ start:{x:56,y}, end:{x:W-56,y}, thickness:0.8, color:gris });
+  const benef = (p.beneficiaire||'').trim()+(p.benef_fonction ? ' ('+p.benef_fonction+')' : '');
+  const reg = [p.banque, p.mode_reglement==='virement' ? 'Virement' : 'Chèque', p.reference ? 'n° '+p.reference : ''].filter(Boolean).join(' · ');
+  const lignes = [
+    ['Montant', afNum(p.montant)+' FCFA', 34],
+    ['Personne qui a récupéré l\'avance', benef || '—', 26],
+    ['Date du financement', afDateFr(p.date_financement) || '—', 20],
+    ['N° de fiche', p.numero || '—', 20],
+    ['Type d\'avance', PREF_TYPES[p.type_avance] || '—', 20],
+    ['Règlement', reg || '—', 20]
+  ];
+  y -= 40;
+  lignes.forEach(([lib, val, t0])=>{
+    page.drawText(lcTexteSur(norm, lib), { x:62, y, size:11, font:norm, color:gris });
+    const txt = lcTexteSur(gras, val); let t = t0; while (gras.widthOfTextAtSize(txt,t)>470 && t>10) t -= 1;
+    y -= t+8; page.drawText(txt, { x:62, y, size:t, font:gras, color:noir }); y -= 34;
+  });
+  afCentre(page, norm, lcTexteSur(norm, d.pied||''), 10, 36, gris);
+}
+async function afOuvrir(){
+  try{ if (!state.liasseCharge) await chargerLiasses(); }catch(e){ console.error('chargerLiasses', e); }
+  try{ if (!state.prefCharge) await chargerPrefinancements(); }catch(e){ console.error('chargerPrefinancements', e); }
+  state.liasseCharge = true;
+  state.modal = { type:'archFiches', payload:{ trait:'', gd:true, coop:true, pref:true } }; render();
+}
+async function afCreer(){
+  const pl = state.modal && state.modal.type==='archFiches' ? state.modal.payload : null; if (!pl || state.afEnCours) return;
+  if (!pl.gd && !pl.coop && !pl.pref){ showToast('Coche au moins un type de fiche.'); return; }
+  const btn = document.getElementById('af-ok'), txt = btn ? btn.textContent : '';
+  state.afEnCours = true; if (btn){ btn.disabled = true; btn.textContent = 'Création des fiches…'; }
+  try{
+    const L = await chargerPdfLib(), camp = campagneCourante(), jour = new Date().toISOString().slice(0,10);
+    const pied = (camp ? 'Campagne '+camp.nom+' · ' : '')+'fiche éditée le '+afDateFr(jour)+' par ORIGEN';
+    const inv = afInventaire(), invF = inv.filter(C=>!pl.trait || C.traitant===pl.trait), bilan = [];
+    const nouveau = async()=>{ const o = await L.PDFDocument.create(); return { o, gras:await o.embedFont(L.StandardFonts.HelveticaBold), norm:await o.embedFont(L.StandardFonts.Helvetica) }; };
+    const sortie = async(o, nom)=>{ const octets = await o.save(); telechargerBlob(new Blob([octets], { type:'application/pdf' }), nom+' '+jour+'.pdf'); await new Promise(r=>setTimeout(r,900)); };
+    if (pl.gd){
+      const D = await nouveau(); let n = 0;
+      invF.forEach(C=>{ const g = afGroupes(C.coops.map(k=>k.nom)); g.forEach((coops,i)=>{ afFicheGrandDossier(L, D.o, D.gras, D.norm, { cat:C.cat, rang:i+1, total:g.length, coops, pied }); n++; }); });
+      if (n){ await sortie(D.o, 'Fiches grands dossiers'); bilan.push(n+' fiche'+(n>1?'s':'')+' de grand dossier'); }
+    }
+    if (pl.coop){
+      const D = await nouveau(); let n = 0;
+      invF.forEach(C=>C.coops.forEach(k=>{ if (!k.cns.length) return; afFicheCoop(L, D.o, D.gras, D.norm, { nom:k.nom, traitant:C.cat, cns:k.cns, pied }); n++; }));
+      if (n){ await sortie(D.o, 'Fiches cooperatives liasses'); bilan.push(n+' fiche'+(n>1?'s':'')+' coopérative'+(n>1?'s':'')); }
+    }
+    if (pl.pref){
+      if (!state.prefCharge) await chargerPrefinancements();
+      const campId = prefCampagneActive(), catDe = {};
+      inv.forEach(C=>C.coops.forEach(k=>{ if (!catDe[k.nom]) catDe[k.nom] = C; }));
+      const liste = (state.prefinancements||[]).filter(p=>p.campagne_id===campId).map(p=>{
+        const c = coopById(p.cooperative_id), C = c ? catDe[c.nom] : null, lib = C ? C.cat : (c && c.client ? liasseTraitantLib(c.client) : '');
+        return { p, nom:c ? c.nom : '?', cat:lib, base:C ? C.traitant : lib };
+      }).filter(x=>!pl.trait || x.base===pl.trait)
+        .sort((x,y)=>x.cat.localeCompare(y.cat,'fr') || x.nom.localeCompare(y.nom,'fr') || String(x.p.date_financement||'').localeCompare(String(y.p.date_financement||'')));
+      if (liste.length){
+        const D = await nouveau();
+        liste.forEach(x=>afFichePref(L, D.o, D.gras, D.norm, { p:x.p, nom:x.nom, traitant:x.cat, pied }));
+        await sortie(D.o, 'Fiches prefinancement'); bilan.push(liste.length+' fiche'+(liste.length>1?'s':'')+' de préfinancement');
+      }
+    }
+    if (!bilan.length){ showToast('Aucune fiche à créer pour ce choix.'); if (btn){ btn.disabled = false; btn.textContent = txt; } }
+    else { closeModal(); showToast(bilan.join(' · ')+' — PDF téléchargé'+(bilan.length>1?'s':'')+'.', 'success'); }
+  }catch(e){
+    showToast('Impossible de créer les fiches : '+(e && e.message ? e.message : e));
+    if (btn){ btn.disabled = false; btn.textContent = txt; }
+  }finally{ state.afEnCours = false; }
+}
+function renderArchFichesModal(m){
+  const pl = m.payload, inv = afInventaire(), traits = Array.from(new Set(inv.map(C=>C.traitant))).sort((a,b)=>a.localeCompare(b,'fr'));
+  const opts = '<option value="">Tous les traitants</option>'+traits.map(t=>'<option value="'+esc(t)+'"'+(pl.trait===t?' selected':'')+'>'+esc(t)+'</option>').join('');
+  const lib = (cle, titre, detail)=>'<label style="display:flex;gap:8px;align-items:flex-start;margin:8px 0 0;font-size:13px;cursor:pointer"><input type="checkbox" '+(pl[cle]?'checked':'')+' style="margin-top:3px" onchange="state.modal.payload.'+cle+'=this.checked"> <span><b>'+titre+'</b><br><span style="opacity:.8">'+detail+'</span></span></label>';
+  const apercu = inv.length ? '<table class="data-table" style="margin-top:10px"><thead><tr><th>Traitant</th><th class="num">Coopératives</th><th>Dossiers</th></tr></thead><tbody>'
+    + inv.map(C=>{ const g = afGroupes(C.coops.map(k=>k.nom)); return '<tr><td><b>'+esc(C.cat)+'</b></td><td class="num">'+C.coops.length+'</td><td>'+(g.length>1 ? g.length+' dossiers ('+g.map(x=>x.length).join(' + ')+')' : '1 dossier')+'</td></tr>'; }).join('')
+    + '</tbody></table>' : '<div class="hint" style="margin-top:10px">Aucune coopérative avec des camions déchargés pour le moment.</div>';
+  return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal"><h3>🗂 Fiches pour l\'archivage physique</h3><div id="modal-fields">'
+    + '<p class="hint" style="margin:0">Des feuilles A4 à imprimer et agrafer sur les dossiers papier. Chaque type de fiche donne un PDF.</p>'
+    + lib('gd', 'Fiche de grand dossier', 'le traitant et les coopératives réunies dans le dossier (10 coopératives au plus ; au-delà, le traitant est réparti en parts égales sur 2 dossiers)')
+    + lib('coop', 'Fiche de coopérative (liasses documentaires)', 'nom de la coopérative, traitant, numéros de connaissement des liasses reçues')
+    + lib('pref', 'Fiche de préfinancement', 'coopérative, traitant, montant, personne qui a récupéré l\'avance (une fiche par préfinancement de la campagne choisie dans l\'onglet Préfinancements)')
+    + '<label class="field" style="margin:10px 0 0">Traitant<select onchange="state.modal.payload.trait=this.value">'+opts+'</select></label>'
+    + apercu
+    + '</div><div class="actions"><button class="btn" onclick="closeModal()">Annuler</button><button id="af-ok" class="btn btn-primary" onclick="afCreer()">⬇ Créer les fiches (PDF)</button></div></div></div>';
+}
 function renderLiasseCompilModal(m){
   const pl = m.payload, comptes = new Map(); lcItems().forEach(x=>comptes.set(x.traitant, (comptes.get(x.traitant)||0)+1));
   const opts = '<option value="">Tous les traitants</option>'+Array.from(comptes.keys()).sort((x,y)=>x.localeCompare(y,'fr')).map(k=>'<option value="'+esc(k)+'"'+(pl.trait===k?' selected':'')+'>'+esc(k)+' ('+comptes.get(k)+')</option>').join('');
@@ -11527,7 +11689,7 @@ function renderPrefinancementsTab(){
     + '<input type="file" id="pref-import-input" accept=".xlsx,.xls" style="display:none" onchange="prefImporterExcel(this)">'
     + '<button class="btn" onclick="document.getElementById(\'pref-import-input\').click()" title="Remplit les préfinancements à partir de la fiche de financement des achats (fichier Excel, une feuille par fiche).">📥 Importer une fiche Excel</button>'
     + '<button class="btn" onclick="pfOuvrirDossiers()" title="Protocole + avenant + convention de plusieurs coopératives dans un seul fichier Word">📄 Dossiers en un seul fichier</button>'
-    + '<button class="btn btn-primary" onclick="prefOuvrir()">+ Nouveau préfinancement</button></div></div>'
+    + '<button class="btn" onclick="afOuvrir()" title="Feuilles A4 à agrafer sur les dossiers papier (préfinancement : coopérative, traitant, montant, personne qui a récupéré)">🗂 Fiches d\'archivage</button><button class="btn btn-primary" onclick="prefOuvrir()">+ Nouveau préfinancement</button></div></div>'
     + '<div class="cards" style="grid-template-columns:repeat(4,1fr);margin:6px 18px 4px;">'
     + '<div class="card"><div class="label">Total préfinancé</div><div class="value">'+prefFmt(T.A)+' <small>FCFA</small></div></div>'
     + '<div class="card"><div class="label">Valeur livrée (net)</div><div class="value">'+prefFmt(T.V)+' <small>FCFA</small></div></div>'
@@ -16729,6 +16891,7 @@ function lotsModalsHtml(){
   if (m.type==='tracageLot') return renderTracageLotModal(m);
   if (m.type==='bordereauParticulier') return renderBordereauParticulierModal(m);
   if (m.type==='liasseCompil') return renderLiasseCompilModal(m);
+  if (m.type==='archFiches') return renderArchFichesModal(m);
   if (m.type==='liasseTri') return renderLiasseTriModal(m);
   if (m.type==='bicCorrection') return renderBicModal(m);
   if (m.type==='correction') return renderCorrectionModal(m);
