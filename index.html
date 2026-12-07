@@ -5844,7 +5844,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-07-835';
+const APP_VERSION = '2026-12-07-836';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -22278,7 +22278,7 @@ function ocBandeKgSac(kg, sacs){
   const S = Math.max(1, Math.round(Number(sacs)||0)), r = (Number(kg)||0)/S;
   // Règle de Nabi (07/12/2026) : plus aucune limite fixe sur les poids livrés (de 30 kg à 1 tonne et plus) ; seul le poids par sac doit rester logique, autour de la moyenne du camion
   // (imposée par le connaissement : kg ÷ sacs). Bande de CONTRÔLE large (de 0,55 à 1,6 fois la moyenne) : la répartition, elle, tire chaque ligne près de la moyenne (voir ocFacteurSac) sans jamais coller aux bornes.
-  return { r:r, lo:0.55*r, hi:1.6*r };
+  return { r:r, lo:0.5*r, hi:Math.max(1.6*r, 125) };
 }
 // Tirage gaussien (Box-Muller) et facteur « kg par sac » d'une ligne autour de la moyenne du camion : loi normale tronquée par REJET (jamais ramenée à la borne),
 // plus large pour les petites lignes (1 à 2 sacs : un sac entamé) que pour les grosses. Évite les poids par sac répétés ou collés aux bornes.
@@ -22339,6 +22339,30 @@ function ocRepartirSacs(allocations, nombreSacsTotal){
 // pondérée par la marge de chaque producteur : les mêmes producteurs ne livrent pas les mêmes quantités d'un camion à l'autre.
 // Une ligne producteur ne dépasse jamais 1,5 t sur un camion (Nabi, 07/12/2026).
 const OC_LIGNE_KG_MAX = 1500;
+// Rend tous les poids d'un même camion DIFFÉRENTS (Nabi, 07/12/2026 : aucune valeur répétée dans un camion) : on déplace quelques kg d'une ligne à une autre
+// (total inchangé), dans les bornes de chaque ligne. Retourne true quand plus aucun doublon ne reste.
+function ocRendreDistincts(kg, lo, hi){
+  const n = kg.length, cnt = new Map();
+  kg.forEach(x=>cnt.set(x, (cnt.get(x)||0)+1));
+  for (let pass=0; pass<80; pass++){
+    const vus = new Set(), dup = [];
+    kg.forEach((x,i)=>{ if (vus.has(x)) dup.push(i); else vus.add(x); });
+    if (!dup.length) return true;
+    for (const i of ocMelanger(dup)){
+      if ((cnt.get(kg[i])||0)<2) continue;
+      for (let t=0; t<60; t++){
+        const j = Math.floor(Math.random()*n); if (j===i) continue;
+        const d = 1 + Math.floor(Math.random()*9), s = Math.random()<0.5 ? 1 : -1;
+        const vi = kg[i]+s*d, vj = kg[j]-s*d;
+        if (vi<lo[i] || vi>hi[i] || vj<lo[j] || vj>hi[j] || vi===vj || cnt.get(vi) || cnt.get(vj)) continue;
+        cnt.set(kg[i], cnt.get(kg[i])-1); cnt.set(kg[j], cnt.get(kg[j])-1);
+        kg[i] = vi; kg[j] = vj; cnt.set(vi,1); cnt.set(vj,1);
+        break;
+      }
+    }
+  }
+  return new Set(kg).size===n;
+}
 function ocAllouerSacsDabord(eligibles, V, S, opts){
   opts = opts||{};
   V = Math.round(Number(V)||0); S = Math.round(Number(S)||0);
@@ -22368,7 +22392,8 @@ function ocAllouerSacsDabord(eligibles, V, S, opts){
         n = Math.max(Math.ceil(nMin*1.15), Math.round(V/moy));
       }
       n = Math.min(nMax, n);
-      const sel = base.map(e=>Object.assign({ k:Math.pow(Math.random(), 1/(POIDS[e.niv]||1)) }, e)).sort((a,b)=>b.k-a.k).slice(0, n);
+      const capRef = capsDesc[Math.floor(capsDesc.length/2)] || 1;   // les producteurs à grosse marge sont tirés plus souvent : moins de lignes à 1 sac (donc plus de poids différents) ; les petits restent pour les derniers camions
+      const sel = base.map(e=>Object.assign({ k:Math.pow(Math.random(), 1/((POIDS[e.niv]||1)*Math.pow(Math.max(0.15, e.cap/capRef), 0.7))) }, e)).sort((a,b)=>b.k-a.k).slice(0, n);
       if (sel.reduce((t,e)=>t+e.cap,0) < V) continue;
       // sacs de chaque ligne : au moins 1, au plus ce que son plafond permet ; le reste (S − n) est réparti selon des poids à longue queue
       const smax = sel.map(e=>Math.max(1, Math.floor(e.cap/(Bd.r*1.15))));
@@ -22383,6 +22408,7 @@ function ocAllouerSacsDabord(eligibles, V, S, opts){
         if (donne===0){ let x = Math.random()*sw, j = libres[libres.length-1]; for (const i of libres){ x -= w[i]; if (x<=0){ j = i; break; } } sc[j]++; reste--; }
       }
       if (reste!==0) continue;
+      { const c1 = sc.filter(x=>x===1).length, plage1 = Math.floor(Bd.hi*0.998) - Math.ceil(Bd.lo*1.002) + 1; if (c1 > 0.75*plage1 && essai<60) continue; }   // pas plus de lignes à 1 sac que de poids possibles pour 1 sac (sinon doublons inévitables)
       // kg de chaque ligne : sacs × moyenne du camion × facteur tiré ; remise à l'échelle sur le poids exact ; plafonds respectés
       const raw = sc.map(x=>x*r*ocFacteurSac(x)), sraw = raw.reduce((t,x)=>t+x,0);
       const kgf = raw.map(x=>x*V/sraw), fixe = new Array(n).fill(false);
@@ -22402,6 +22428,7 @@ function ocAllouerSacsDabord(eligibles, V, S, opts){
         if (!bouge) break;
       }
       if (diff!==0) continue;
+      if (!ocRendreDistincts(kg, lo, hi) && essai<60) continue;   // poids tous différents dans le camion ; sans solution après 60 tirages, on accepte quelques doublons plutôt que d'échouer
       const allocations = sel.map((e,i)=>({ p:e.p, kg:kg[i], sacs:sc[i] }));
       return { allocations, nbUtilises:allocations.length, fois };
     }
