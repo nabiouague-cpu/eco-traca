@@ -5844,7 +5844,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-07-838';
+const APP_VERSION = '2026-12-07-839';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -32789,7 +32789,7 @@ function defoModalsHtml(){
   const opts = [...state.cooperatives].sort((a,b)=>String(a.nom||'').localeCompare(String(b.nom||''),'fr')).map(c=>'<option value="'+esc(c.nom)+'"></option>').join('');
   return '<div class="modal-overlay sans-anim" onclick="if(event.target===this){closeModal();}"><div class="modal sans-anim" style="max-width:520px"><h3>Nouveau dossier d\'analyse</h3><div id="modal-fields">'
     + '<label class="field">Nom de la coopérative <span class="hint" style="margin:0">(tape le nom, ou choisis-en une déjà dans ORIGEN)</span><input type="text" name="defo_coop" list="defo-coops" placeholder="Ex. SOCAET" autocomplete="off"><datalist id="defo-coops">'+opts+'</datalist></label>'
-    + '<label class="field">Fichiers de la coopérative <span class="hint" style="margin:0">(KML, KMZ, GPX, GeoJSON, ou shapefile en .zip — plusieurs possibles)</span><input type="file" id="defo-fichiers" multiple accept=".kml,.kmz,.gpx,.geojson,.json,.zip"></label>'
+    + '<label class="field">Fichiers de la coopérative <span class="hint" style="margin:0">(KML, KMZ, GPX, GeoJSON, shapefile en .zip, ou un .rar — plusieurs possibles)</span><input type="file" id="defo-fichiers" multiple accept=".kml,.kmz,.gpx,.geojson,.json,.zip,.rar"></label>'
     + '<label class="field">Registre de la coopérative <span class="hint" style="margin:0">(GMR .xlsx — avec lui, tout s\'enchaîne tout seul jusqu\'au résultat de l\'analyse)</span><input type="file" id="defo-gmr" accept=".xlsx,.xlsm"></label>'
     + '<details style="margin:2px 0 8px"><summary style="cursor:pointer;font-weight:600">Options de l\'analyse <span class="hint" style="margin:0 0 0 6px;font-weight:400">(facultatif)</span></summary>'
     + '<label class="field" style="margin-top:8px">Ancien registre <span class="hint" style="margin:0">(.xlsx — pour retrouver les anciens codes par le nom)</span><input type="file" id="defo-gmr-old" accept=".xlsx,.xlsm"></label>'
@@ -32800,10 +32800,40 @@ function defoModalsHtml(){
     + '<p class="hint">Parcours automatique : préparation, Whisp, puis analyse, sans rien faire de ton côté. Tu reprends la main au résultat, pour choisir les corrections et produire la base finale. Tes fichiers originaux ne sont pas modifiés.</p>'
     + '</div><div class="actions"><button class="btn" onclick="closeModal()">Annuler</button><button class="btn btn-primary" id="defo-envoyer" onclick="defoEnvoyer()">Lancer le parcours</button></div></div></div>';
 }
+// Fichiers .rar déposés dans l'analyse déforestation : décompressés ici (comme au dépôt groupé). Un shapefile éparpillé dans le RAR est regroupé en un .zip ;
+// les autres fichiers (registre, images…) sont ignorés. Renvoie la liste de fichiers à envoyer (les non-RAR sont gardés tels quels).
+async function defoDeplierRar(fl){
+  const issus = fl.filter(f=>!/\.rar$/i.test(f.name));
+  for (const r of fl.filter(f=>/\.rar$/i.test(f.name))){
+    const coques = {};
+    for (const s of await extraireRar(r)){
+      if (/(^|\/)(__MACOSX|\.)|(^|\/)~\$|Thumbs\.db$|\.DS_Store$/i.test(s.chemin)) continue;
+      const nomF = s.chemin.split('/').pop();
+      if (/\.(shp|shx|dbf|prj|cpg|qix|sbn|sbx)$/i.test(nomF)){ const k = s.chemin.replace(/\.[^.\/]+$/, ''); (coques[k] = coques[k] || []).push({ nom:nomF, blob:s.blob }); continue; }
+      if (/\.(kml|kmz|gpx|geojson|json|zip)$/i.test(nomF)) issus.push(new File([s.blob], nomF));
+    }
+    for (const k of Object.keys(coques)){
+      if (!coques[k].some(x=>/\.shp$/i.test(x.nom))) continue;
+      if (typeof JSZip === 'undefined') throw new Error('bibliothèque de compression indisponible (connexion internet requise)');
+      const zz = new JSZip(); coques[k].forEach(x=>zz.file(x.nom, x.blob));
+      issus.push(new File([await zz.generateAsync({ type:'blob' })], k.split('/').pop()+'.zip'));
+    }
+  }
+  return issus;
+}
 async function defoEnvoyer(){
   let nomCoop = (fv('defo_coop')||'').trim(); if (!nomCoop){ defoErreurForm('Indique le nom de la coopérative.'); return; }
   const rn = defoNomResoudre(nomCoop, defoEnvoyer); if (!rn) return; nomCoop = rn.nom; const coop0 = carteCoopParNom(nomCoop);
-  const fl = Array.from((document.getElementById('defo-fichiers')||{}).files||[]); if (!fl.length){ defoErreurForm('Ajoute au moins un fichier.'); return; }
+  let fl = Array.from((document.getElementById('defo-fichiers')||{}).files||[]); if (!fl.length){ defoErreurForm('Ajoute au moins un fichier.'); return; }
+  const nomsRar = fl.filter(f=>/\.rar$/i.test(f.name)).map(f=>f.name);
+  if (nomsRar.length){                                                                       // .rar : décompressé ici, puis traité fichier par fichier
+    const b0 = document.getElementById('defo-envoyer'), rendre = ()=>{ if (b0){ b0.disabled = false; b0.textContent = 'Lancer le parcours'; } };
+    if (b0){ b0.disabled = true; b0.textContent = 'Décompression…'; }
+    try { fl = await defoDeplierRar(fl); }
+    catch(e){ rendre(); defoErreurForm('RAR non décompressé : '+((e&&e.message)||e)+'. Réessaie, ou dépose-le en .zip.'); return; }
+    rendre();
+    if (!fl.length){ defoErreurForm('Aucun fichier de polygones (KML, KMZ, GPX, GeoJSON, shapefile) trouvé dans le RAR.'); return; }
+  }
   const mauv = fl.filter(f=>!/\.(kml|kmz|gpx|geojson|json|zip)$/i.test(f.name)); if (mauv.length){ defoErreurForm('Format non pris en charge : '+mauv.map(f=>f.name).join(', ')); return; }
   const vide = fl.filter(f=>f.size<300); if (vide.length){ defoErreurForm('Fichier presque vide : '+vide.map(f=>f.name+' ('+f.size+' octets)').join(', ')+'. S\'il est sur OneDrive ou Google Drive, télécharge-le d\'abord sur l\'ordinateur, puis ajoute-le de nouveau.'); return; }
   const fgmr = (document.getElementById('defo-gmr')||{}).files && document.getElementById('defo-gmr').files[0];
@@ -32813,7 +32843,7 @@ async function defoEnvoyer(){
   { const bruit = /^(COOP|COOPCA|CA|SCOOPS|SCOOP|COOPERATIVE|DE|DU|LA|GMR|RA|POLYGONES|TR|RMG|REGISTRE|BASE|FINALE|GEOLOCALISATION|CAMPAGNE|EUDR|DJOUROUTOU)$/;
     const tok = t=>String(t||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toUpperCase().split(/[^A-Z0-9]+/).filter(w=>w.length>=3 && !bruit.test(w) && !/^\d+$/.test(w));
     const miens = new Set(tok(nomCoop).concat(coop0 ? tok(coop0.code_court) : []));
-    const noms = fl.map(f=>f.name).concat(fgmr?[fgmr.name]:[]);
+    const noms = fl.map(f=>f.name).concat(nomsRar).concat(fgmr?[fgmr.name]:[]);
     const autres = new Set(); (state.cooperatives||[]).forEach(c=>{ if (coop0 && c.id===coop0.id) return; tok(c.nom).concat(tok(c.code_court)).forEach(w=>{ if (!miens.has(w)) autres.add(w); }); });
     const suspects = noms.filter(n=>{ const t = tok(n); return t.length && !t.some(w=>miens.has(w)) && t.some(w=>autres.has(w)); });
     if (suspects.length && !confirm('Ces fichiers ressemblent à une AUTRE coopérative que « '+nomCoop+' » :\n\n'+suspects.join('\n')+'\n\nContinuer quand même ?')){ defoErreurForm('Lancement annulé : vérifie les fichiers de « '+nomCoop+' ».'); return; } }
