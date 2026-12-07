@@ -5844,7 +5844,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-07-843';
+const APP_VERSION = '2026-12-07-844';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -9879,6 +9879,23 @@ function afPrefListe(){
   const camp = (state.campagnes||[]).find(c=>c.id===campId);
   return { lignes, camp:camp ? camp.nom : '', nFiches:lignes.reduce((s,o)=>s+o.n,0), total:lignes.reduce((s,o)=>s+o.total,0) };
 }
+async function afPrefUne(pid){
+  if (state.afEnCours) return;
+  const P = afPrefListe(); let trouve = null;
+  P.lignes.forEach(o=>o.fiches.forEach(p=>{ if (String(p.id)===String(pid)) trouve = { p, nom:o.nom }; }));
+  if (!trouve){ showToast('Préfinancement introuvable.'); return; }
+  state.afEnCours = true;
+  try{
+    const L = await chargerPdfLib(), jour = new Date().toISOString().slice(0,10);
+    const o = await L.PDFDocument.create(), gras = await o.embedFont(L.StandardFonts.HelveticaBold), norm = await o.embedFont(L.StandardFonts.Helvetica);
+    const pied = (P.camp ? 'Campagne '+P.camp+' · ' : '')+'fiche éditée le '+afDateFr(jour)+' par ORIGEN';
+    afFichePref(L, o, gras, norm, { p:trouve.p, nom:trouve.nom, traitant:'', pied });
+    const nomF = String(trouve.nom).normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^A-Za-z0-9]+/g,'-').replace(/^-|-$/g,'');
+    telechargerBlob(new Blob([await o.save()], { type:'application/pdf' }), 'Fiche prefinancement '+nomF+(trouve.p.numero ? ' '+String(trouve.p.numero).replace(/[^A-Za-z0-9-]+/g,'-') : '')+' '+jour+'.pdf');
+    showToast('Fiche de '+trouve.nom+' téléchargée.', 'success');
+  }catch(e){ showToast('Impossible de créer la fiche : '+(e && e.message ? e.message : e)); }
+  finally{ state.afEnCours = false; }
+}
 async function afCreer(){
   const pl = state.modal && state.modal.type==='archFiches' ? state.modal.payload : null; if (!pl || state.afEnCours) return;
   const pref = pl.mode==='pref';
@@ -9923,14 +9940,14 @@ function renderArchFichesModal(m){
   const pl = m.payload, lib = (cle, titre, detail)=>'<label style="display:flex;gap:8px;align-items:flex-start;margin:8px 0 0;font-size:13px;cursor:pointer"><input type="checkbox" '+(pl[cle]?'checked':'')+' style="margin-top:3px" onchange="state.modal.payload.'+cle+'=this.checked"> <span><b>'+titre+'</b><br><span style="opacity:.8">'+detail+'</span></span></label>';
   if (pl.mode==='pref'){
     const P = afPrefListe();
-    const tab = P.lignes.length ? '<table class="data-table" style="margin-top:10px"><thead><tr><th>Coopérative préfinancée</th><th class="num">Fiches</th><th class="num">Total avancé (FCFA)</th></tr></thead><tbody>'
-      + P.lignes.map(o=>'<tr><td><b>'+esc(o.nom)+'</b></td><td class="num">'+o.n+'</td><td class="num">'+afNum(o.total)+'</td></tr>').join('')
-      + '<tr><td><b>Total</b></td><td class="num"><b>'+P.nFiches+'</b></td><td class="num"><b>'+afNum(P.total)+'</b></td></tr></tbody></table>'
+    const tab = P.lignes.length ? '<table class="data-table" style="margin-top:10px"><thead><tr><th>Coopérative</th><th>Date</th><th class="num">Montant (FCFA)</th><th>Récupéré par</th><th></th></tr></thead><tbody>'
+      + P.lignes.map(o=>o.fiches.map(p=>'<tr><td><b>'+esc(o.nom)+'</b></td><td>'+esc(afDateFr(p.date_financement)||'—')+'</td><td class="num">'+afNum(p.montant)+'</td><td>'+esc((p.beneficiaire||'').trim()||'—')+'</td><td><button type="button" class="btn btn-compact" onclick="afPrefUne(\''+esc(String(p.id))+'\')">⬇ Fiche</button></td></tr>').join('')).join('')
+      + '<tr><td><b>Total</b></td><td></td><td class="num"><b>'+afNum(P.total)+'</b></td><td colspan="2"><b>'+P.nFiches+' préfinancement'+(P.nFiches>1?'s':'')+'</b></td></tr></tbody></table>'
       : '<div class="hint" style="margin-top:10px">Aucun préfinancement pour la campagne choisie dans l\'onglet.</div>';
     return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal"><h3>🗂 Fiches de préfinancement'+(P.camp ? ' — '+esc(P.camp) : '')+'</h3><div id="modal-fields">'
-      + '<p class="hint" style="margin:0">Un seul PDF A4 à imprimer et agrafer sur les dossiers papier : une fiche par préfinancement (coopérative, montant, personne qui a récupéré l\'avance, date, n° de fiche, règlement), sans page de liste : les montants changent à chaque nouveau préfinancement.</p>'
+      + '<p class="hint" style="margin:0">Une fiche A4 par préfinancement, à imprimer et agrafer sur le dossier papier : clique « ⬇ Fiche » sur la ligne voulue pour ne télécharger que celle-là, ou crée le PDF de toutes les fiches. Contenu d\'une fiche (coopérative, montant, personne qui a récupéré l\'avance, date, n° de fiche, règlement), sans page de liste : les montants changent à chaque nouveau préfinancement.</p>'
       + tab
-      + '</div><div class="actions"><button class="btn" onclick="closeModal()">Annuler</button><button id="af-ok" class="btn btn-primary" onclick="afCreer()"'+(P.lignes.length?'':' disabled')+'>⬇ Créer les fiches (PDF)</button></div></div></div>';
+      + '</div><div class="actions"><button class="btn" onclick="closeModal()">Annuler</button><button id="af-ok" class="btn btn-primary" onclick="afCreer()"'+(P.lignes.length?'':' disabled')+'>⬇ Toutes les fiches (un PDF)</button></div></div></div>';
   }
   const inv = afInventaire(), traits = Array.from(new Set(inv.map(C=>C.traitant))).sort((a,b)=>a.localeCompare(b,'fr'));
   const opts = '<option value="">Tous les traitants</option>'+traits.map(t=>'<option value="'+esc(t)+'"'+(pl.trait===t?' selected':'')+'>'+esc(t)+'</option>').join('');
