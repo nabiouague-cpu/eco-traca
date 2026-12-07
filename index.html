@@ -5844,7 +5844,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-07-836';
+const APP_VERSION = '2026-12-07-837';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -22344,26 +22344,36 @@ const OC_LIGNE_KG_MAX = 1500;
 function ocRendreDistincts(kg, lo, hi){
   const n = kg.length, cnt = new Map();
   kg.forEach(x=>cnt.set(x, (cnt.get(x)||0)+1));
-  for (let pass=0; pass<80; pass++){
+  const libre = v=>!cnt.get(v);
+  const poser = (i, v)=>{ cnt.set(kg[i], cnt.get(kg[i])-1); kg[i] = v; cnt.set(v, (cnt.get(v)||0)+1); };
+  for (let pass=0; pass<20; pass++){
     const vus = new Set(), dup = [];
     kg.forEach((x,i)=>{ if (vus.has(x)) dup.push(i); else vus.add(x); });
     if (!dup.length) return true;
+    let progres = false;
     for (const i of ocMelanger(dup)){
       if ((cnt.get(kg[i])||0)<2) continue;
-      for (let t=0; t<60; t++){
-        const j = Math.floor(Math.random()*n); if (j===i) continue;
-        const d = 1 + Math.floor(Math.random()*9), s = Math.random()<0.5 ? 1 : -1;
-        const vi = kg[i]+s*d, vj = kg[j]-s*d;
-        if (vi<lo[i] || vi>hi[i] || vj<lo[j] || vj>hi[j] || vi===vj || cnt.get(vi) || cnt.get(vj)) continue;
-        cnt.set(kg[i], cnt.get(kg[i])-1); cnt.set(kg[j], cnt.get(kg[j])-1);
-        kg[i] = vi; kg[j] = vj; cnt.set(vi,1); cnt.set(vj,1);
-        break;
+      const ordreJ = ocMelanger(kg.map((x,j)=>j));
+      let fait = false;
+      for (let d=1; d<=80 && !fait; d++){
+        for (const s of (Math.random()<0.5 ? [1,-1] : [-1,1])){
+          const vi = kg[i]+s*d; if (vi<lo[i] || vi>hi[i] || !libre(vi)) continue;
+          for (const j of ordreJ){
+            if (j===i) continue;
+            const vj = kg[j]-s*d;
+            if (vj<lo[j] || vj>hi[j] || vj===vi || !libre(vj)) continue;
+            poser(i, vi); poser(j, vj); fait = true; break;
+          }
+          if (fait) break;
+        }
       }
+      if (fait) progres = true;
     }
+    if (!progres) break;
   }
   return new Set(kg).size===n;
 }
-function ocAllouerSacsDabord(eligibles, V, S, opts){
+function ocAllouerSacsDabord1(eligibles, V, S, opts){
   opts = opts||{};
   V = Math.round(Number(V)||0); S = Math.round(Number(S)||0);
   if (!(V>0) || !(S>0)) return { error:'Volume ou nombre de sacs invalide.' };
@@ -22377,7 +22387,7 @@ function ocAllouerSacsDabord(eligibles, V, S, opts){
     const shMin = 1/fois, shMax = Math.max(shMin, 0.9);
     let derniereCap = 0;
     for (let essai=0; essai<80; essai++){
-      const base = (eligibles||[]).map(e=>({ p:e.p, cap:Math.min(OC_LIGNE_KG_MAX, Math.floor((Number(e.remaining)||0)*(shMin + (shMax-shMin)*Math.pow(Math.random(), 0.9)))), niv:ocNiveauConformite(e.p) })).filter(e=>e.cap>=kgMinLigne);
+      const base = (eligibles||[]).map(e=>({ p:e.p, rem:Math.floor(Number(e.remaining)||0), cap:Math.min(OC_LIGNE_KG_MAX, Math.floor((Number(e.remaining)||0)*(shMin + (shMax-shMin)*Math.pow(Math.random(), 0.9)))), niv:ocNiveauConformite(e.p) })).filter(e=>e.cap>=kgMinLigne);
       if (!base.length) break;
       const capTot = base.reduce((t,e)=>t+e.cap,0); derniereCap = capTot;
       if (V>capTot) continue;
@@ -22408,7 +22418,14 @@ function ocAllouerSacsDabord(eligibles, V, S, opts){
         if (donne===0){ let x = Math.random()*sw, j = libres[libres.length-1]; for (const i of libres){ x -= w[i]; if (x<=0){ j = i; break; } } sc[j]++; reste--; }
       }
       if (reste!==0) continue;
-      { const c1 = sc.filter(x=>x===1).length, plage1 = Math.floor(Bd.hi*0.998) - Math.ceil(Bd.lo*1.002) + 1; if (c1 > 0.75*plage1 && essai<60) continue; }   // pas plus de lignes à 1 sac que de poids possibles pour 1 sac (sinon doublons inévitables)
+      { const plage1 = Math.floor(Bd.hi*0.998) - Math.ceil(Bd.lo*1.002) + 1, cibleC1 = Math.floor(0.85*plage1);   // jamais plus de lignes à 1 sac que de poids possibles pour 1 sac : on déplace des sacs des grosses lignes vers des lignes à 1 sac
+        let c1 = sc.filter(x=>x===1).length;
+        for (let g=0; c1>cibleC1 && g<3000; g++){
+          const dons = [], recs = []; sc.forEach((x,i)=>{ if (x>=3) dons.push(i); if (x===1 && smax[i]>=2) recs.push(i); });
+          if (!dons.length || !recs.length) break;
+          sc[dons[Math.floor(Math.random()*dons.length)]]--; sc[recs[Math.floor(Math.random()*recs.length)]]++; c1--;
+        }
+        if (c1>cibleC1 && !(typeof OC_RELACHE_C1!=='undefined' && OC_RELACHE_C1)) continue; }
       // kg de chaque ligne : sacs × moyenne du camion × facteur tiré ; remise à l'échelle sur le poids exact ; plafonds respectés
       const raw = sc.map(x=>x*r*ocFacteurSac(x)), sraw = raw.reduce((t,x)=>t+x,0);
       const kgf = raw.map(x=>x*V/sraw), fixe = new Array(n).fill(false);
@@ -22428,7 +22445,7 @@ function ocAllouerSacsDabord(eligibles, V, S, opts){
         if (!bouge) break;
       }
       if (diff!==0) continue;
-      if (!ocRendreDistincts(kg, lo, hi) && essai<60) continue;   // poids tous différents dans le camion ; sans solution après 60 tirages, on accepte quelques doublons plutôt que d'échouer
+      { const hiU = sel.map((e,i)=>Math.min(e.rem, OC_LIGNE_KG_MAX, Math.floor(Bd.hi*0.998*sc[i]))); if (!ocRendreDistincts(kg, lo, hiU) && essai<70) continue; }   // poids tous différents dans le camion ; sans solution après 60 tirages, on accepte quelques doublons plutôt que d'échouer
       const allocations = sel.map((e,i)=>({ p:e.p, kg:kg[i], sacs:sc[i] }));
       return { allocations, nbUtilises:allocations.length, fois };
     }
@@ -22436,6 +22453,21 @@ function ocAllouerSacsDabord(eligibles, V, S, opts){
     else if (derniereCap) derniere = 'Les '+S+' sacs ne se répartissent pas sur les producteurs disponibles sans dépasser leur plafond.';
   }
   return { error: derniere };
+}
+let OC_RELACHE_C1 = false;
+// Garde-fou « aucun poids répété dans un camion » (Nabi, 07/12/2026) : on retire un nouveau tirage tant qu'il reste un doublon (au plus 6 tirages, dont les derniers sans la limite de lignes à 1 sac).
+function ocAllouerSacsDabord(eligibles, V, S, opts){
+  let meilleur = null;
+  for (let t=0; t<6; t++){
+    OC_RELACHE_C1 = t>=3;
+    let r; try{ r = ocAllouerSacsDabord1(eligibles, V, S, opts); } finally { OC_RELACHE_C1 = false; }
+    if (r.error){ if (!meilleur) meilleur = r; continue; }
+    const d = r.allocations.length - new Set(r.allocations.map(a=>a.kg)).size;
+    if (d===0) return r;
+    r.doublons = d;
+    if (!meilleur || meilleur.error || d<meilleur.doublons) meilleur = r;
+  }
+  return meilleur;
 }
 // Point d'entrée unique de la répartition (traçage direct, simulation, A → B). `opts.exact` : respecter le nombre de producteurs demandé (formulaire manuel) ; sinon il est tiré par camion.
 function ocAllouerAvecSacs(eligibles, V, nbDemande, sacs, opts){
