@@ -6017,7 +6017,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-08-855';
+const APP_VERSION = '2026-12-08-856';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -18484,6 +18484,9 @@ const OC_LOT_CLE = 'origenLotDossiers';
 function ocLotLire(){ try{ const l = JSON.parse(localStorage.getItem(OC_LOT_CLE)||'[]'); return Array.isArray(l) ? l : []; }catch(e){ return []; } }
 function ocLotEcrire(l){ try{ localStorage.setItem(OC_LOT_CLE, JSON.stringify(l)); }catch(e){} }
 const ocLotDossierNom = numero=>String(numero).replace(/[^A-Za-z0-9_-]+/g,'_');
+// Nom de la coopérative pour les exports (Nabi 08/12/2026) : chaque dossier de camion porte le nom de sa coopérative, « COOP_NOM - n° de connaissement ».
+function ocLotCoopNom(coopId){ const c = coopById(coopId); return stripAccents(String((c && c.nom) || 'Cooperative')).replace(/[^A-Za-z0-9]+/g,'_').replace(/^_+|_+$/g,'') || 'Cooperative'; }
+const ocLotDossierExport = (coopId, numero)=>ocLotCoopNom(coopId)+' - '+ocLotDossierNom(numero);
 async function ocLotAjouter(coopId, numero, htmlConn, ticket, fiches, meta, extras, sansListe){
   const propre = ocLotDossierNom(numero), base = coopId+'/dossiers_connaissement/'+propre+'/', fichiers = [];
   const deposer = async (nom, blob, type)=>{
@@ -18512,7 +18515,7 @@ async function ocLotTelecharger(entriesArg){
   try{
     const zip = new JSZip(), ko = []; let nb = 0;
     for (const e of lot){
-      const dossier = ocLotDossierNom(e.numero);
+      const dossier = ocLotDossierExport(e.coopId, e.numero);
       for (const f of e.fichiers||[]){
         let r = null; try{ r = await supabaseClient.storage.from('documents-coop').download(f.path); }catch(x){}
         if (!r || r.error || !r.data){ ko.push(e.numero+' : '+f.nom); continue; }
@@ -18520,7 +18523,7 @@ async function ocLotTelecharger(entriesArg){
       }
     }
     if (!nb){ showToast('Téléchargement impossible : aucun document lu dans le stockage.', 'error'); return; }
-    telechargerBlob(await zip.generateAsync({ type:'blob', compression:'DEFLATE' }), 'Dossiers_connaissements_'+new Date().toISOString().slice(0,10)+'_'+lot.length+'_camion'+(lot.length>1?'s':'')+'.zip');
+    telechargerBlob(await zip.generateAsync({ type:'blob', compression:'DEFLATE' }), 'Dossiers_'+(new Set(lot.map(e=>e.coopId)).size===1 ? ocLotCoopNom(lot[0].coopId)+'_' : 'plusieurs_cooperatives_')+new Date().toISOString().slice(0,10)+'_'+lot.length+'_camion'+(lot.length>1?'s':'')+'.zip');
     if (!Array.isArray(entriesArg)){ const cur = ocLotLire(); cur.forEach(e=>{ e.tele = true; }); ocLotEcrire(cur); try{ render(); }catch(e){} }
     showToast(lot.length+' dossier'+(lot.length>1?'s':'')+' téléchargé'+(lot.length>1?'s':'')+' en un seul fichier ('+nb+' documents, un dossier par connaissement)'+(ko.length ? ' — non lus : '+ko.join(' ; ') : '')+'.', ko.length ? 'error' : 'success');
   }catch(e){ showToast('Téléchargement groupé impossible : '+(e && e.message ? e.message : e), 'error'); }
@@ -20205,13 +20208,13 @@ async function ocTfTelechargerListe(ids){
       const lst = await supabaseClient.storage.from('documents-coop').list(base, { limit:100 });
       const noms = ((lst && lst.data) || []).filter(e=>e && e.name && e.id!==null);
       let k = 0;
-      for (const e of noms){ const d = await supabaseClient.storage.from('documents-coop').download(base+'/'+e.name); if (d && d.data){ zip.folder(propre).file(e.name, d.data); n++; k++; } }
+      for (const e of noms){ const d = await supabaseClient.storage.from('documents-coop').download(base+'/'+e.name); if (d && d.data){ zip.folder(ocLotDossierExport(c.f.cooperative_id, c.x.numero)).file(e.name, d.data); n++; k++; } }
       if (!k) sans.push(c.x.numero);
     }
     if (!n){ showToast('Aucun dossier rangé dans ORIGEN pour ces connaissements (traçages faits avant le rangement automatique). Génère de nouveau le connaissement et le ticket depuis la chaîne de traçage.', 'error'); return; }
     const blob = await zip.generateAsync({ type:'blob', compression:'DEFLATE' });
     const B = coopById(cibles[0].f.cooperative_id), nomB = String((B && B.nom) || 'traçages').replace(/[^A-Za-z0-9]+/g,'_').replace(/^_+|_+$/g,'');
-    telechargerBlob(blob, 'Liasse_documentaire_'+(cibles.length===1 ? ocLotDossierNom(cibles[0].x.numero) : nomB+'_'+cibles.length+'_tracages')+'.zip');
+    telechargerBlob(blob, 'Liasse_documentaire_'+(cibles.length===1 ? ocLotDossierExport(cibles[0].f.cooperative_id, cibles[0].x.numero) : nomB+'_'+cibles.length+'_tracages')+'.zip');
     showToast('Liasse documentaire téléchargée : '+n+' fichier'+(n>1?'s':'')+', '+(cibles.length-sans.length)+' connaissement'+(cibles.length-sans.length>1?'s':'')+'.'+(sans.length ? ' Sans dossier rangé : '+sans.join(', ')+'.' : ''), sans.length ? 'info' : 'success');
   }catch(e){ showToast('Échec du téléchargement : '+((e && e.message)||e), 'error'); }
 }
@@ -23237,10 +23240,11 @@ function ocFormatFicheFermer(){ const pl = state.modal && state.modal.payload, r
 // Camion externe = livré chez un traitant (connaissement du fichier importé du traitant, jamais déchargé chez nous).
 function ocEstCamionExterne(coopId, code){ const c = String(code||'').trim().toUpperCase(); return (state.connExt||[]).some(e=>e.cooperative_id===coopId && String(e.code).trim().toUpperCase()===c); }
 // Dans un zip de fiches : dès qu'une coopérative a au moins un camion externe tracé dans la sélection, on crée dans son dossier deux sous-dossiers distincts,
-// « Traçage interne » (nos camions) et « Traçage externe » (camions livrés chez un traitant). Sans camion externe, le zip reste à plat comme avant.
+// « Traçage interne » (nos camions) et « Traçage externe » (camions livrés chez un traitant). Dans tous les cas, un dossier au nom de la coopérative.
 function ocCheminFicheZip(items, it, nom){
-  if (!items.some(x=>ocEstCamionExterne(x.coopId, x.code))) return nom;
+  // Toujours un dossier au nom de la coopérative (Nabi 08/12/2026) ; les sous-dossiers interne / externe seulement s'il y a des camions externes.
   const c = coopById(it.coopId), dc = stripAccents(c ? c.nom : it.coopId).replace(/[^a-z0-9]+/gi,'_').replace(/^_+|_+$/g,'') || 'cooperative';
+  if (!items.some(x=>ocEstCamionExterne(x.coopId, x.code))) return dc+'/'+nom;
   return dc+'/'+(ocEstCamionExterne(it.coopId, it.code) ? 'Traçage externe' : 'Traçage interne')+'/'+nom;
 }
 async function ocFormatFicheChoisir(choix){
@@ -23258,7 +23262,7 @@ async function ocFormatFicheChoisir(choix){
         if (choix!=='normal' && choix!=='neutre'){ const g = await ocConstruireFicheCargill(it.coopId, it.code); if (z) z.file(ocCheminFicheZip(pl.items, it, g.nomFichier), g.blob); else { if (un) ocTelechargerBlob(un.blob, un.nomFichier); un = g; } if (choix==='cargill') faits.push(it.code); }
       }catch(e){ ko.push(it.code+' : '+(e && e.message ? e.message : e)); }
     }
-    if (z){ if (faits.length) ocTelechargerBlob(await z.generateAsync({ type:'blob' }), 'Fiches_tracabilite_'+new Date().toISOString().slice(0,10)+'.zip'); }
+    if (z){ if (faits.length) ocTelechargerBlob(await z.generateAsync({ type:'blob' }), 'Fiches_tracabilite_'+(new Set(pl.items.map(x=>x.coopId)).size===1 ? ocLotCoopNom(pl.items[0].coopId)+'_' : '')+new Date().toISOString().slice(0,10)+'.zip'); }
     else if (un) ocTelechargerBlob(un.blob, un.nomFichier);
   }catch(e){ ko.push(e && e.message ? e.message : String(e)); }
   // Format Cargill (seul ou avec le normal) = client Cargill, d'office (règle de Nabi, 30/11/2026).
