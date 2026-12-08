@@ -3614,10 +3614,10 @@ function contratXmlOrdinaire(doc){
 // v849 : clause « historique des livraisons » (obligation des deux parties) : la coopérative déclare toutes ses livraisons de la campagne et garantit leur exactitude ;
 // ECORIGINE n'accepte que dans la limite du volume encore disponible. Insérée dans l'article 2 (2.1 et 2.2) du contrat, ordinaire comme certifié.
 // Texte à faire relire par le service juridique avant signature.
-const CONTRAT_CLAUSE_ECORIGINE = "N'accepter les livraisons du Fournisseur que dans la limite du volume encore disponible, calculé à partir du potentiel de livraison validé par ECORIGINE, du plafond applicable à la campagne et de l'historique des livraisons déclaré par le Fournisseur ; et de suspendre toute réception dès que ce volume est atteint.";
+const CONTRAT_CLAUSE_ECORIGINE = "N'accepter les livraisons du Fournisseur que dans la limite du volume conforme RDUE encore disponible (ce volume conforme RDUE est communiqué au Fournisseur après l'analyse de déforestation réalisée par ECORIGINE, ou validé par le client d'ECORIGINE ; si le client demande de modifier, remplacer ou supprimer certains éléments, ces changements sont appliqués et le volume est ajusté en conséquence), et de suspendre toute réception dès que ce volume est atteint.";
 const CONTRAT_CLAUSE_FOURNISSEUR = [
-  "Déclarer à ECORIGINE, avant la première livraison puis à chaque nouvelle livraison faite à un autre acheteur, l'historique complet et exact de ses livraisons de la campagne (dates, numéros de connaissement, poids, acheteurs et sites de déchargement), au moyen du fichier fourni par ECORIGINE, et ne livrer à ECORIGINE que dans la limite du volume encore disponible indiqué par ce fichier, sans jamais livrer un volume déjà livré à un autre acheteur ni dépasser le potentiel de ses producteurs.",
-  "Le Fournisseur garantit l'exactitude et l'exhaustivité de ces déclarations. Toute omission, inexactitude ou livraison au-delà du volume disponible constitue un manquement grave au sens de l'article 7. Le Fournisseur en supporte seul les conséquences à l'égard d'ECORIGINE et des tiers (client, organisme de certification, autorités), notamment le rejet du volume concerné, le remboursement des sommes déjà versées et des frais engagés, et il garantit ECORIGINE contre toute réclamation fondée sur ces déclarations. ECORIGINE peut suspendre les réceptions et les paiements correspondants jusqu'à régularisation."
+  "Déclarer à ECORIGINE, avant la première livraison puis à chaque nouvelle livraison faite à un autre acheteur, toutes ses livraisons de la campagne (dates, numéros de connaissement, poids, acheteurs et sites de déchargement), au moyen du fichier fourni par ECORIGINE, et ne livrer à ECORIGINE que dans la limite du volume conforme RDUE encore disponible indiqué par ce fichier, sans jamais livrer un volume déjà livré à un autre acheteur ni dépasser le potentiel de ses producteurs.",
+  "Le Fournisseur garantit l'exactitude et l'exhaustivité de sa déclaration. Si des informations sur ses livraisons ont été omises, volontairement ou non, ou sont inexactes, ou si une livraison dépasse le volume disponible, cela constitue un manquement grave au sens de l'article 7. Le Fournisseur en assume seul les conséquences à l'égard d'ECORIGINE et des tiers (client, organisme de certification, autorités), notamment le rejet du volume concerné, le remboursement des sommes déjà versées et des frais engagés, et il garantit ECORIGINE contre toute réclamation fondée sur cette déclaration. ECORIGINE peut suspendre les réceptions et les paiements correspondants jusqu'à régularisation."
 ];
 function contratInsererClauseHistorique(doc){
   const esc = escXmlContrat;
@@ -5409,6 +5409,96 @@ function renderPresAchats(){
     + '<div style="height:46px;flex:none;background:#EEF2F0;border-top:1px solid #D5DDD9;display:flex;align-items:flex-end;padding:0 20px;gap:4px">'+onglets+'</div></div></div></div>';
 }
 
+// ===== Contrats en lot par traitant (Awahus / Sitapa) : un zip, un dossier par coopérative, rien n'est envoyé (Nabi 08/12/2026) =====
+// Deux groupes par traitant : les coopératives qui ont déjà déchargé chez nous (contrat à compter de leur 1re livraison) et celles qui n'ont pas encore livré (contrat à la date choisie).
+function ctrTraitantLivraisons(traitant){
+  const test = traitant==='Sitapa' ? ocSitapaSite : ocAwahusSite, m = new Map();
+  (state.achats||[]).forEach(a=>{
+    if (a.producteur_id || !a.connaissement || a.refoulee || !a.cooperative_id || !test(a)) return;
+    let o = m.get(a.cooperative_id); if (!o) m.set(a.cooperative_id, o = { n:0, kg:0, premiere:'' });
+    o.n++; o.kg += Number(a.quantite_kg)||0;
+    const d = String(a.date||'').slice(0,10); if (d && (!o.premiere || d<o.premiere)) o.premiere = d;
+  });
+  return m;
+}
+function ctrTraitantLignes(pl){
+  const liv = ctrTraitantLivraisons(pl.traitant), ids = new Set(liv.keys()), L = [];
+  liv.forEach((o, id)=>{ const c = coopById(id); if (c) L.push({ coop:c, livre:true, o }); });
+  (pl.extra||[]).forEach(id=>{ if (!ids.has(id)){ const c = coopById(id); if (c) L.push({ coop:c, livre:false, o:null }); } });
+  return L.sort((a,b)=>(b.livre-a.livre) || String(a.coop.nom).localeCompare(String(b.coop.nom),'fr'));
+}
+function ctrManquants(coop){ return champsManquantsContrat(coop, !certificationContrat(coop)); }
+function ouvrirContratsTraitant(){
+  state.modal = { type:'contratsTraitant', payload:{ traitant:'Awahus', campagne_label:'2026-2027', periode_label:'Septembre 2026 à août 2027', date_pas_livre:new Date().toISOString().slice(0,10), extra:[] } };
+  render();
+}
+function ctrCapturer(){
+  const pl = state.modal && state.modal.type==='contratsTraitant' ? state.modal.payload : null; if (!pl) return null;
+  const v = n=>{ const x = fv(n); return x; };
+  if (document.querySelector('#modal-fields [name="ctr_campagne"]')){ pl.campagne_label = v('ctr_campagne'); pl.periode_label = v('ctr_periode'); pl.date_pas_livre = v('ctr_date') || pl.date_pas_livre; }
+  pl.decoche = pl.decoche || {};
+  ctrTraitantLignes(pl).forEach(l=>{ const cb = document.getElementById('ctr_inclus_'+l.coop.id); if (cb) pl.decoche[l.coop.id] = !cb.checked; });
+  return pl;
+}
+function ctrChoisirTraitant(t){ const pl = ctrCapturer(); if (!pl) return; pl.traitant = t; pl.extra = []; pl.decoche = {}; render(); }
+function ctrAjouterCoop(id){ const pl = ctrCapturer(); if (!pl || !id) return; (pl.extra = pl.extra||[]).push(id); render(); }
+async function genererContratsTraitant(){
+  const pl = ctrCapturer(); if (!pl) return;
+  if (typeof JSZip === 'undefined'){ showToast("La bibliothèque de compression n'a pas pu se charger (connexion internet requise). Réessaie dans un instant."); return; }
+  const lignes = ctrTraitantLignes(pl).filter(l=>!(pl.decoche||{})[l.coop.id]);
+  if (!lignes.length){ showToast('Coche au moins une coopérative.'); return; }
+  const btn = document.querySelector('.modal .actions .btn-primary');
+  const nomDossier = x=>String(x).replace(/[^a-z0-9]+/gi,'_').replace(/^_+|_+$/g,'') || 'coop';
+  const racine = 'Contrats_'+pl.traitant+'_'+nomDossier(pl.campagne_label);
+  const zip = new JSZip(), faits = [], ignores = [];
+  let i = 0;
+  for (const l of lignes){
+    i++; if (btn){ btn.disabled = true; btn.textContent = 'Génération… ('+i+'/'+lignes.length+') — '+l.coop.nom; }
+    const manque = ctrManquants(l.coop);
+    if (manque.length){ ignores.push(l.coop.nom+' : fiche incomplète ('+manque.join(', ')+')'); continue; }
+    try{
+      const dateDebut = l.livre && l.o.premiere ? l.o.premiere : pl.date_pas_livre;
+      const g = await contratPdfPourCooperative(l.coop, { campagne_label:pl.campagne_label, periode_label:pl.periode_label, date_debut:dateDebut });
+      const dossier = racine+'/'+(l.livre ? '1_Ont_deja_livre' : '2_Pas_encore_livre')+'/'+nomDossier(l.coop.nom)+'/';
+      zip.file(dossier+g.nom, g.fichier);
+      try{ zip.file(dossier+g.nom.replace(/\.pdf$/i,'.docx'), await contratFigerImagesWord(g.docxBlob)); }catch(eW){ /* le PDF suffit */ }
+      faits.push(l.coop.nom+(l.livre ? ' (début '+dateFr(dateDebut)+')' : ''));
+    }catch(e){ ignores.push(l.coop.nom+' : '+((e && e.message) || e)); }
+  }
+  if (!faits.length){ closeModal(); showToast('Aucun contrat généré. '+ignores.join(' · '), 'error'); return; }
+  zip.file(racine+'/LISEZ-MOI.txt', 'Contrats '+pl.traitant+' — campagne '+pl.campagne_label+'\r\n\r\nGénérés ('+faits.length+') :\r\n'+faits.map(x=>' - '+x).join('\r\n')+'\r\n\r\nNon générés ('+ignores.length+') :\r\n'+(ignores.length ? ignores.map(x=>' - '+x).join('\r\n') : ' aucun')+'\r\n');
+  telechargerBlob(await zip.generateAsync({ type:'blob' }), racine+'.zip');
+  closeModal();
+  showToast(faits.length+' contrat(s) dans le zip.'+(ignores.length ? ' Non générés : '+ignores.join(' · ') : ''), ignores.length ? 'error' : 'success');
+}
+function contratsTraitantModalHtml(){
+  const pl = state.modal.payload, L = ctrTraitantLignes(pl), dec = pl.decoche || {};
+  const deja = new Set(L.map(l=>l.coop.id));
+  const autres = (state.cooperatives||[]).filter(c=>!deja.has(c.id)).sort((a,b)=>String(a.nom).localeCompare(String(b.nom),'fr'));
+  const ligne = l=>{
+    const c = l.coop, man = ctrManquants(c), cert = certificationContrat(c) || 'Ordinaire';
+    const debut = l.livre && l.o.premiere ? l.o.premiere : pl.date_pas_livre;
+    return '<div class="row" style="grid-template-columns:34px 1.4fr 1.5fr 1.3fr 90px;padding:7px 12px;align-items:center;'+(man.length?'background:#FFF6E0':'')+'">'
+      + '<div><input type="checkbox" id="ctr_inclus_'+esc(c.id)+'" '+(dec[c.id] || man.length ? '' : 'checked')+(man.length ? ' disabled' : '')+'></div>'
+      + '<div><b>'+esc(c.nom)+'</b><div class="hint" style="margin:0">'+esc(cert)+'</div></div>'
+      + '<div class="hint" style="margin:0">'+(l.livre ? '<b style="color:#1F6E5C">A déjà livré</b> : '+l.o.n+' camion'+(l.o.n>1?'s':'')+' · '+fmtKg(l.o.kg)+' · dès le '+esc(dateFr(l.o.premiere)) : 'Pas encore livré')+'</div>'
+      + '<div class="hint" style="margin:0">'+(man.length ? '<span style="color:#B42318">⚠ fiche incomplète : '+esc(man.join(', '))+'</span>' : '✔ fiche complète')+'</div>'
+      + '<div class="hint" style="margin:0">'+esc(dateFr(debut))+'</div></div>';
+  };
+  return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal wide"><h3>Contrats par traitant — un dossier par coopérative</h3>'
+    + '<div class="hint" style="margin-bottom:12px">Rien n\'est envoyé : tu télécharges un zip (un dossier par coopérative, avec le PDF et le Word). Une coopérative dont la fiche est incomplète n\'est pas générée : complète-la d\'abord.</div>'
+    + '<div id="modal-fields" style="display:grid;grid-template-columns:1fr 1fr 1fr 1fr;gap:12px;margin-bottom:14px">'
+    + '<label class="field">Traitant<select onchange="ctrChoisirTraitant(this.value)"><option'+(pl.traitant==='Awahus'?' selected':'')+'>Awahus</option><option'+(pl.traitant==='Sitapa'?' selected':'')+'>Sitapa</option></select></label>'
+    + '<label class="field">Campagne<input type="text" name="ctr_campagne" value="'+esc(pl.campagne_label)+'"></label>'
+    + '<label class="field">Période (texte affiché)<input type="text" name="ctr_periode" value="'+esc(pl.periode_label)+'"></label>'
+    + '<label class="field" title="Les coopératives qui ont déjà livré ont un contrat daté de leur 1re livraison chez nous ; celles qui n\'ont pas encore livré prennent cette date.">Début (pas encore livré)<input type="date" name="ctr_date" value="'+esc(pl.date_pas_livre)+'"></label></div>'
+    + '<div style="max-height:340px;overflow-y:auto;border:1px solid var(--border);border-radius:8px">'
+    + '<div class="row" style="grid-template-columns:34px 1.4fr 1.5fr 1.3fr 90px;font-size:11px;text-transform:uppercase;color:var(--ink-faint);font-weight:600;padding:8px 12px;border-bottom:1px solid var(--border)"><div></div><div>Coopérative</div><div>Livraisons chez nous</div><div>Fiche</div><div>Début</div></div>'
+    + (L.length ? L.map(ligne).join('') : '<div class="hint" style="padding:14px">Aucune coopérative n\'a encore déchargé chez ce traitant. Ajoute celles qui vont livrer.</div>') + '</div>'
+    + '<div style="margin-top:10px"><label class="hint">Ajouter une coopérative qui n\'a pas encore livré : <select onchange="ctrAjouterCoop(this.value)"><option value="">— choisir —</option>'+autres.map(c=>'<option value="'+esc(c.id)+'">'+esc(c.nom)+'</option>').join('')+'</select></label></div>'
+    + '<div class="actions" style="margin-top:14px"><button type="button" class="btn" onclick="closeModal()">Annuler</button><button type="button" class="btn btn-primary" onclick="genererContratsTraitant()">Générer le zip</button></div></div></div>';
+}
+
 function ouvrirGenerationContratsGroupe(){
   const certifiees = state.cooperatives.filter(c=>c.statut!=='Non certifiée')
     .sort((a,b)=>String(a.nom||'').localeCompare(String(b.nom||''),'fr',{sensitivity:'base'}));
@@ -5872,7 +5962,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-08-851';
+const APP_VERSION = '2026-12-08-852';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -36741,7 +36831,7 @@ function renderCooperativesTab(){
       + cpMenuHtml('Partager', '🔗', [
           ['🔗','Lien de fiche (sans portail)','La coopérative remplit sa fiche via un lien : elle est créée dans ORIGEN et son contrat peut être généré.','ouvrirLienFiche()'],
           ['🔗','Lien de consultation EUDR','Lecture seule, sans compte : un partenaire (ex. ECOM) consulte la synthèse du questionnaire de légalité.','ouvrirLienQuestionnaire()']
-        ].concat(nCertifieesTotal>0 ? [['✍','Générer des contrats en masse','Les contrats de toutes les coopératives certifiées, en une fois.','ouvrirGenerationContratsGroupe()']] : []))
+        ].concat(nCertifieesTotal>0 ? [['✍','Générer des contrats en masse','Les contrats de toutes les coopératives certifiées, en une fois.','ouvrirGenerationContratsGroupe()']] : []).concat([['📦','Contrats Awahus / Sitapa (zip)','Un contrat par coopérative, rangé dans un dossier à son nom : celles qui ont déjà livré, celles qui n\'ont pas encore livré. Rien n\'est envoyé.','ouvrirContratsTraitant()']]))
       + cpMenuHtml('Questionnaires', '📝', [
           ['📝','Questionnaire coopératives (Forms)','Réponses du formulaire d\'enquête coopératives, saisies par l\'automate.','ouvrirQuestionnaireCoops()'],
           ['📝','Questionnaire producteurs (Forms)','Questionnaires producteurs CARGILL : réponses terminées et saisie dans Forms.','ouvrirQuestionnaireProds()']
@@ -42000,6 +42090,7 @@ function _renderBrut(){
       + '</div></div></div>';
   }
 
+  if (state.modal && state.modal.type==='contratsTraitant') html += contratsTraitantModalHtml();
   if (state.modal && state.modal.type==='ecartsUsine') html += ocEcartsModalHtml();
   if (state.modal && state.modal.type==='ocTraceLot') html += ocTraceLotModalHtml();
 
