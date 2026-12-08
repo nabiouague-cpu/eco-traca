@@ -5471,6 +5471,56 @@ async function genererContratsTraitant(){
   closeModal();
   showToast(faits.length+' contrat(s) dans le zip.'+(ignores.length ? ' Non générés : '+ignores.join(' · ') : ''), ignores.length ? 'error' : 'success');
 }
+// ---- Liens de fiche par coopérative : chacune complète ce qui manque pour son contrat ; sa fiche existante est mise à jour (pas de doublon) ----
+function ctrLienUrl(token){ return location.href.replace(/[^\/]*([?#].*)?$/, '') + 'fiche.html?t=' + token; }
+function ctrMessageLien(coop, manque, url){
+  return "Bonjour,\n\nECORIGINE prépare le contrat d'approvisionnement de "+coop.nom+". Pour le rédiger, il nous manque : "+manque.join(', ')+".\n\nMerci de compléter la fiche de votre coopérative via ce lien (5 minutes, aucun compte à créer) et d'y joindre les documents demandés (certificat si vous êtes certifiés, registre de commerce, attestation d'agrément) :\n"+url+"\n\nCordialement,\nECORIGINE";
+}
+async function ctrCreerLiens(){
+  const pl = ctrCapturer(); if (!pl) return;
+  const cibles = ctrTraitantLignes(pl).filter(l=>ctrManquants(l.coop).length);
+  if (!cibles.length){ showToast('Toutes les fiches sont complètes : aucun lien nécessaire.', 'success'); return; }
+  const ids = cibles.map(l=>l.coop.id), liens = {};
+  const { data: ex, error: e1 } = await supabaseClient.from('fiche_liens').select('token, cooperative_id, expire_le, actif').in('cooperative_id', ids).eq('actif', true);
+  if (e1){ showToast('Lecture des liens impossible : '+e1.message); return; }
+  (ex||[]).forEach(r=>{ if (r.cooperative_id && new Date(r.expire_le).getTime() > Date.now()+7*86400000 && !liens[r.cooperative_id]) liens[r.cooperative_id] = r.token; });
+  for (const l of cibles){
+    if (liens[l.coop.id]) continue;
+    const a = new Uint8Array(24); crypto.getRandomValues(a);
+    const token = Array.from(a).map(x=>x.toString(16).padStart(2,'0')).join('');
+    const { error } = await supabaseClient.from('fiche_liens').insert({ token, client:'', libelle:'Fiche '+l.coop.nom, cooperative_id:l.coop.id });
+    if (error){ showToast('Échec de création du lien pour '+l.coop.nom+' : '+error.message); return; }
+    liens[l.coop.id] = token;
+  }
+  pl.liens = liens; render();
+  showToast(cibles.length+' lien(s) prêt(s) : un par coopérative.', 'success');
+}
+function ctrCopier(coopId, quoi){
+  const pl = state.modal && state.modal.payload; if (!pl || !pl.liens || !pl.liens[coopId]) return;
+  const c = coopById(coopId), url = ctrLienUrl(pl.liens[coopId]);
+  const texte = quoi==='lien' ? url : ctrMessageLien(c, ctrManquants(c), url);
+  navigator.clipboard.writeText(texte).then(()=>showToast((quoi==='lien' ? 'Lien copié' : 'Message copié')+' — '+c.nom+'.', 'success')).catch(()=>showToast('Copie impossible : sélectionne le texte et copie-le (Ctrl+C).'));
+}
+function ctrTelechargerListeLiens(){
+  const pl = state.modal && state.modal.payload; if (!pl || !pl.liens) return;
+  const q = v=>'"'+String(v==null?'':v).replace(/"/g,'""')+'"';
+  const lignes = [['Coopérative','Contact connu','Ce qui manque','Lien','Message'].map(q).join(';')];
+  ctrTraitantLignes(pl).filter(l=>pl.liens[l.coop.id]).forEach(l=>{
+    const c = l.coop, url = ctrLienUrl(pl.liens[c.id]), man = ctrManquants(c);
+    const contact = [c.contact_nom, c.contact_contact, c.email1||c.contact_email].filter(Boolean).join(' · ');
+    lignes.push([c.nom, contact, man.join(', '), url, ctrMessageLien(c, man, url)].map(q).join(';'));
+  });
+  telechargerBlob(new Blob(['﻿'+lignes.join('\r\n')], { type:'text/csv;charset=utf-8' }), 'Liens_fiches_'+pl.traitant+'.csv');
+}
+function ctrLiensHtml(pl){
+  if (!pl.liens) return '';
+  const L = ctrTraitantLignes(pl).filter(l=>pl.liens[l.coop.id]);
+  return '<div style="margin-top:12px;border:1px solid rgba(46,160,67,.45);border-radius:8px;background:rgba(46,160,67,.08);padding:10px 12px"><b>🔗 Liens prêts ('+L.length+')</b> <span class="hint">— un lien par coopérative, valable 90 jours ; elle complète sa fiche, qui se met à jour dans ORIGEN.</span>'
+    + L.map(l=>'<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px"><span style="min-width:200px"><b>'+esc(l.coop.nom)+'</b></span>'
+      + '<button type="button" class="btn btn-compact" onclick="ctrCopier(\''+escJs(l.coop.id)+'\',\'lien\')">Copier le lien</button>'
+      + '<button type="button" class="btn btn-compact" onclick="ctrCopier(\''+escJs(l.coop.id)+'\',\'message\')">Copier le message</button></div>').join('')
+    + '<div style="margin-top:8px"><button type="button" class="btn btn-compact" onclick="ctrTelechargerListeLiens()">⬇ Télécharger la liste (Excel)</button></div></div>';
+}
 function contratsTraitantModalHtml(){
   const pl = state.modal.payload, L = ctrTraitantLignes(pl), dec = pl.decoche || {};
   const deja = new Set(L.map(l=>l.coop.id));
@@ -5495,8 +5545,9 @@ function contratsTraitantModalHtml(){
     + '<div style="max-height:340px;overflow-y:auto;border:1px solid var(--border);border-radius:8px">'
     + '<div class="row" style="grid-template-columns:34px 1.4fr 1.5fr 1.3fr 90px;font-size:11px;text-transform:uppercase;color:var(--ink-faint);font-weight:600;padding:8px 12px;border-bottom:1px solid var(--border)"><div></div><div>Coopérative</div><div>Livraisons chez nous</div><div>Fiche</div><div>Début</div></div>'
     + (L.length ? L.map(ligne).join('') : '<div class="hint" style="padding:14px">Aucune coopérative n\'a encore déchargé chez ce traitant. Ajoute celles qui vont livrer.</div>') + '</div>'
+    + ctrLiensHtml(pl)
     + '<div style="margin-top:10px"><label class="hint">Ajouter une coopérative qui n\'a pas encore livré : <select onchange="ctrAjouterCoop(this.value)"><option value="">— choisir —</option>'+autres.map(c=>'<option value="'+esc(c.id)+'">'+esc(c.nom)+'</option>').join('')+'</select></label></div>'
-    + '<div class="actions" style="margin-top:14px"><button type="button" class="btn" onclick="closeModal()">Annuler</button><button type="button" class="btn btn-primary" onclick="genererContratsTraitant()">Générer le zip</button></div></div></div>';
+    + '<div class="actions" style="margin-top:14px"><button type="button" class="btn" onclick="closeModal()">Annuler</button><button type="button" class="btn" onclick="ctrCreerLiens()" title="Crée un lien par coopérative dont la fiche est incomplète : elle y renseigne ce qui manque pour son contrat">🔗 Liens pour les fiches incomplètes</button><button type="button" class="btn btn-primary" onclick="genererContratsTraitant()">Générer le zip</button></div></div></div>';
 }
 
 function ouvrirGenerationContratsGroupe(){
@@ -5640,8 +5691,11 @@ function capturerSaisies(){
     if (sel) focus = { sel, debut: actif.selectionStart, fin: actif.selectionEnd };
   }
   return { contexte: app.dataset.ctx || null, champs, focus,
-           y: window.scrollY, modals: Array.from(app.querySelectorAll('.modal')).map(m=>m.scrollTop) };
+           y: window.scrollY, modals: Array.from(app.querySelectorAll('.modal')).map(m=>m.scrollTop),
+           defil: Array.from(app.querySelectorAll(SEL_LISTES_DEFILANTES)).map(e=>e.scrollTop) };
 }
+// Listes à défilement propre (tableaux des fenêtres de traçage, etc.) : leur position est gardée quand l'écran se redessine (Nabi 08/12/2026 : cliquer une ligne ne doit pas ramener en haut).
+const SEL_LISTES_DEFILANTES = '.achats-defile, [style*="overflow:auto"], [style*="overflow-y:auto"], [style*="overflow: auto"], [style*="overflow-y: auto"]';
 function restaurerSaisies(s){
   const app = document.getElementById('app');
   if (!s || !app) return;
@@ -5663,6 +5717,7 @@ function restaurerSaisies(s){
       }
     }
     app.querySelectorAll('.modal').forEach((m,i)=>{ if (s.modals[i] != null) m.scrollTop = s.modals[i]; });
+    if (s.defil){ const L = app.querySelectorAll(SEL_LISTES_DEFILANTES); if (L.length === s.defil.length) L.forEach((e,i)=>{ if (s.defil[i] > 0) e.scrollTop = s.defil[i]; }); }
   }
   if (window.scrollY !== s.y) window.scrollTo(0, s.y);
 }
@@ -5962,7 +6017,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-08-853';
+const APP_VERSION = '2026-12-08-855';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -24904,6 +24959,7 @@ async function ocTracerToutLancer(){
     pl.enCours = true; render();
     let ok = 0, ko = 0; const tracesOk = [];
     for (const ligne of aTracer){
+      pl.courant = ligne.cle; render(); ocTracerToutSuivre(ligne.cle);   // la liste suit la ligne en cours (jamais de saut en haut ou en bas)
       if (ligne.externe){
         // Camion livré chez un traitant (même client final) : on réutilise le mécanisme déjà en place
         // (simulation enregistrée → vrai traçage), pas de producteurs à choisir ici.
@@ -24944,6 +25000,15 @@ async function ocTracerToutLancer(){
     if (tracesOk.length){ state.modal = null; ocFormatFicheProposer(tracesOk, null); }   // le format (normal / Cargill) se choisit une seule fois pour tout ce qui a été tracé
     else render();
   });
+}
+// Garde la ligne en cours de traçage visible dans la liste défilante de la fenêtre « Tracer les camions déchargés ».
+function ocTracerToutSuivre(cle){
+  try{
+    const tr = Array.from(document.querySelectorAll('#modal-fields tr[data-cle]')).find(x=>x.dataset.cle===cle);
+    const box = tr && tr.closest('.achats-defile'); if (!tr || !box) return;
+    const r = tr.getBoundingClientRect(), b = box.getBoundingClientRect();
+    if (r.top < b.top || r.bottom > b.bottom) box.scrollTop += (r.top - b.top) - box.clientHeight/3;
+  }catch(e){}
 }
 function ocTracerToutModalHtml(){
   const m = state.modal; if (!m || m.type!=='ocTracerTout') return '';
@@ -24989,7 +25054,7 @@ function ocTracerToutModalHtml(){
       : (l.valide ? '<span class="badge info">À tracer</span>' : '<span class="hint" style="margin:0">en attente</span>');
     const intervalleHtml = (l.dateDebut && l.dateFin) ? (esc(dateFr(l.dateDebut)||l.dateDebut)+' → '+esc(dateFr(l.dateFin)||l.dateFin)) : '<span class="hint" style="margin:0">—</span>';
     const refaireHtml = (l.statut!=='trace' && !pl.enCours) ? ' <button type="button" class="btn btn-ghost btn-compact" title="Cet intervalle ne convient pas ? Tire-en un autre pour ce connaissement" onclick="ocTracerToutRefaireIntervalle(\''+escJs(l.cle)+'\')">🔄 Refaire</button>' : '';
-    return '<tr'+(l.statut==='trace' ? ' style="background:#F2F8F4"' : (l.statut==='erreur' ? ' style="background:#FDF2F0"' : ''))+'>'
+    return '<tr data-cle="'+esc(l.cle)+'"'+(l.statut==='trace' ? ' style="background:#F2F8F4"' : (l.statut==='erreur' ? ' style="background:#FDF2F0"' : (pl.enCours && pl.courant===l.cle ? ' style="background:#FFF6E0"' : '')))+'>'
       + '<td><b>'+esc(l.code)+'</b>'+(l.externe ? ' <span class="hint" style="margin:0" title="Camion livré chez le traitant, repart chez le même client final">⇄ chez le traitant</span>' : '')+badgeClientCamionCode(pl.coopId, l.code)+'</td>'
       + '<td>'+esc(dateFr(l.iso)||l.iso||'')+'</td><td class="num">'+fmtKg(l.kg)+'</td><td class="num">'+fmtNum(l.sacs)+'</td>'
       + '<td style="white-space:nowrap">'+intervalleHtml+refaireHtml+'</td>'
