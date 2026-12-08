@@ -5844,7 +5844,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-08-848';
+const APP_VERSION = '2026-12-08-849';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -13987,6 +13987,7 @@ async function livrDemandeTraitantExporter(camp, traitant){
   await livrDemandeClasseur(coops, traitant, campNom);
 }
 async function livrDemandeClasseur(coops, etiquette, campNom){
+  const campId = (state.campagneFilter && state.campagneFilter!=='all') ? state.campagneFilter : '';
   let ExcelJS; try{ ExcelJS = await qcChargerExcelJS(); }catch(e){ showToast('Impossible de préparer le classeur : '+e.message, 'error'); return; }
   const ENTETE = 'FFC55A11', VERT = 'FFCCFFCC', NOIR = { argb:'FF000000' };
   const bord = { style:'thin', color:NOIR }, cadre = { top:bord, bottom:bord, left:bord, right:bord };
@@ -14008,6 +14009,25 @@ async function livrDemandeClasseur(coops, etiquette, campNom){
         if (k===2) q.numFmt = 'mm-dd-yy'; if (k===4 || k===5) q.numFmt = NB; if (k===6) q.alignment = { horizontal:'center' }; });
     }
     { const n = ws.getCell('B2'); n.value = 'CLIENT FINAL : indiquer chez quel client final ce cacao est parti (Cargill ou ACT). Laisser vide pour un autre client.'; n.font = { name:'Calibri', size:10, italic:true, color:{ argb:'FF7F3F00' } }; }
+    { const n = ws.getCell('B3'); n.value = 'Déclarer TOUTES les livraisons déjà faites pour cette campagne, chez tous les acheteurs. Le volume encore acceptable se calcule tout seul (colonnes J et K).'; n.font = { name:'Calibri', size:10, italic:true, color:{ argb:'FF7F3F00' } }; }
+    // v849 : volume encore acceptable, calculé automatiquement (potentiel estimé dans ORIGEN × plafond validé, moins ce qui est déjà livré)
+    { const st = coopStats(c.id), pot = Math.round(st.potentiel||0), plaf = plafondPrincipaleCoop(c.id);
+      const chezNous = (state.achats||[]).filter(a=>!a.producteur_id && !a.refoulee && a.cooperative_id===c.id && (!campId || a.campagne_id===campId)).reduce((t,a)=>t+(Number(a.poids_net_produit)||Number(a.quantite_kg)||0),0);
+      ws.getColumn(10).width = 46; ws.getColumn(11).width = 20;
+      const BLEU = 'FF1F4E8C', GRIS = 'FFF2F2F2';
+      const lib = (r, t)=>{ const q = ws.getCell('J'+r); q.value = t; q.font = { name:'Calibri', size:10 }; q.border = cadre; q.alignment = { vertical:'middle', wrapText:true }; };
+      const val = (r, v, fmt, bold)=>{ const q = ws.getCell('K'+r); q.value = v; q.numFmt = fmt; q.border = cadre; q.font = { name:'Calibri', size:10, bold:!!bold, color: typeof v==='object' ? NOIR : { argb:'FF0000FF' } }; q.alignment = { horizontal:'right', vertical:'middle' }; if (typeof v==='object') q.fill = { type:'pattern', pattern:'solid', fgColor:{ argb:GRIS } }; };
+      ws.mergeCells('J4:K4'); { const q = ws.getCell('J4'); q.value = 'VOLUME ENCORE ACCEPTABLE (calcul automatique)'; q.font = { name:'Calibri', size:10, bold:true, color:{ argb:'FFFFFFFF' } }; q.fill = { type:'pattern', pattern:'solid', fgColor:{ argb:BLEU } }; q.alignment = { horizontal:'center', vertical:'middle', wrapText:true }; q.border = cadre; ws.getCell('K4').border = cadre; }
+      lib(5, 'Potentiel de livraison estimé (kg) — ORIGEN');            val(5, pot, NB);
+      lib(6, 'Plafond validé dans ORIGEN (% du potentiel)');           val(6, plaf, '0%');
+      lib(7, 'Volume maximum livrable (kg)');                          val(7, { formula:'K5*K6' }, NB, true);
+      lib(8, 'Déjà livré ailleurs, déclaré dans ce tableau (kg)');     val(8, { formula:'SUM(G5:G1000)' }, NB);
+      lib(9, 'Déjà déchargé chez ECORIGINE (kg) — ORIGEN');            val(9, Math.round(chezNous), NB);
+      lib(10, 'VOLUME ENCORE ACCEPTABLE (kg)');                        val(10, { formula:'MAX(0,K7-K8-K9)' }, NB, true);
+      lib(11, 'Situation');                                            val(11, { formula:'IF(K8+K9>K7,"PLAFOND DÉPASSÉ",IF(K10<0.1*K7,"Presque atteint","OK"))' }, '@', true);
+      ws.getCell('J12').value = 'Cases en bleu : valeurs d\'ORIGEN. Cases grises : calculs automatiques, ne pas modifier.'; ws.getCell('J12').font = { name:'Calibri', size:9, italic:true, color:{ argb:'FF666666' } };
+      ws.addConditionalFormatting({ ref:'K11', rules:[{ type:'containsText', operator:'containsText', text:'DÉPASSÉ', priority:1, style:{ font:{ color:{ argb:'FFFFFFFF' }, bold:true }, fill:{ type:'pattern', pattern:'solid', bgColor:{ argb:'FFC00000' } } } }] });
+    }
     ws.views = [{ state:'frozen', ySplit:4 }];
   });
   await qcTelechargerClasseur(wb, 'Demande_connaissements_'+String(etiquette).replace(/[^A-Za-z0-9]+/g,'_')+'_'+String(campNom).replace(/[^A-Za-z0-9]+/g,'_')+'_'+new Date().toISOString().slice(0,10)+'.xlsx');
