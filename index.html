@@ -6017,7 +6017,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-08-865';
+const APP_VERSION = '2026-12-08-866';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -24132,6 +24132,7 @@ function ocRefaireDemander(items, titre){
     + '• Les lignes sont d\'abord SAUVEGARDÉES (table d\'archive), puis retirées.\n'
     + '• Les camions déchargés, leurs poids et les fiches Excel déjà téléchargées ne sont pas touchés.\n'
     + '• La simulation enregistrée de ces coopératives est remise à zéro.\n'
+    + '• Si un volume avait été tracé d\'une autre coopérative vers celle-ci, le connaissement généré pour elle est retiré aussi (après sauvegarde) et celui de l\'autre coopérative revient dans la liste à tracer.\n'
     + '• Chaque connaissement redevient « à tracer » : tu les retraces ensuite avec « Tracer avec la simulation ».',
     ()=>ocRefaireOk(P));
 }
@@ -24148,6 +24149,14 @@ async function ocRefaireOk(P){
     // portent la trace — même règle que pour « Supprimer ce traçage » et « Annuler la dernière étape ».
     const fichesASupprimer = new Map();
     P.plan.forEach(x=>x.lignes.forEach(a=>{ if (a.fiche_generation_id) fichesASupprimer.set(a.fiche_generation_id, { coopId:x.coopId, ficheGenerationId:a.fiche_generation_id }); }));
+    // v866 : pour un traçage d'une coopérative A vers B, on relève l'origine (A) AVANT de supprimer la fiche, pour remettre le connaissement de A « à tracer ».
+    const originesA = [];
+    if (fichesASupprimer.size){
+      const gi = Array.from(fichesASupprimer.keys());
+      for (let i=0;i<gi.length;i+=100){
+        try{ const r = await supabaseClient.from('fiches_tracabilite_generees').select('id,origine_vu_id,origine_code').in('id', gi.slice(i,i+100)); (r.data||[]).forEach(f=>{ if (f.origine_vu_id || f.origine_code) originesA.push(f); }); }catch(e){}
+      }
+    }
     const ids = P.plan.reduce((t,x)=>t.concat(x.lignes.map(a=>a.id)),[]);
     for (let i=0;i<ids.length;i+=100){
       const { error } = await supabaseClient.from('achats').delete().in('id', ids.slice(i,i+100));
@@ -24163,6 +24172,42 @@ async function ocRefaireOk(P){
         if (error) console.warn('Ligne fiches_tracabilite_generees non supprimée :', error.message);
       }
     }
+    // v866 : un traçage d'une coopérative A vers B laisse AUSSI un connaissement de B (table connaissements + achat). Avant, « Refaire de zéro »
+    // ne retirait que les producteurs : ce connaissement restait orphelin, invisible dans « Annuler ce traçage », et ORIGEN refusait de le recréer
+    // (« existe déjà »). On le retire donc avec le reste, après sauvegarde — sauf s'il est déjà saisi dans OBC, déclaré, payé, pesé sur ticket ou dans un lot.
+    let nConnB = 0; const connBgardes = [];
+    try{
+      for (const x of P.plan){
+        const nums = Array.from(new Set(x.lignes.map(a=>String(a.connaissement)))); if (!nums.length) continue;
+        const rk = await supabaseClient.from('connaissements').select('*').eq('cooperative_b_id', x.coopId).in('numero_connaissement', nums);
+        for (const k of ((rk && rk.data) || [])){
+          const num = k.numero_connaissement;
+          const ac = (state.achats||[]).find(y=>y.cooperative_id===x.coopId && !y.producteur_id && String(y.connaissement)===String(num));
+          if (ac){
+            let garde = !!(ac.obc_saisi_le || ac.declaration_ra_le || ac.declaration_ft_le || ac.bordereau_groupe_le);
+            if (!garde){
+              const q = await Promise.all([
+                supabaseClient.from('paiements').select('id',{count:'exact',head:true}).eq('achat_id', ac.id),
+                supabaseClient.from('tickets_pesee').select('achat_id',{count:'exact',head:true}).eq('achat_id', ac.id),
+                supabaseClient.from('lots_usinage_achats').select('id',{count:'exact',head:true}).eq('achat_id', ac.id) ]);
+              garde = q.some(r=>r && (r.error || (r.count||0)>0));
+            }
+            if (garde){ connBgardes.push(num); continue; }
+            await supabaseClient.from('achats_tracage_archive').insert({ cooperative_id:x.coopId, connaissement:String(num), motif:'connaissement de B généré par un traçage A→B, retiré avec « refaire de zéro » ('+quand.slice(0,10)+')', achat:Object.assign({}, ac, { _connaissements:k }) });
+            await ocSupprimerConnaissementInterne(x.coopId, num, ac.id);
+          } else {
+            await supabaseClient.from('connaissements').delete().eq('id', k.id);
+          }
+          nConnB++;
+        }
+      }
+    }catch(e){ console.warn('Connaissements de B non retirés :', e && e.message); }
+    // Les connaissements de A tracés vers B redeviennent « à tracer ».
+    for (const f of originesA){
+      let vuId = f.origine_vu_id || null;
+      if (!vuId && f.origine_code){ try{ const r = await supabaseClient.from('saigic_connaissements_vus').select('id').eq('code_connaissement', f.origine_code).limit(1).maybeSingle(); if (r && r.data) vuId = r.data.id; }catch(e){} }
+      if (vuId) await ocTracageRestaurerVu(vuId);
+    }
     const coopIds = P.plan.map(x=>x.coopId);
     const rs = await supabaseClient.from('tracabilite_simulee').delete().in('cooperative_id', coopIds);
     if (!rs.error) state.tracaSim = (state.tracaSim||[]).filter(r=>coopIds.indexOf(r.cooperative_id)<0);
@@ -24172,7 +24217,7 @@ async function ocRefaireOk(P){
       for (const v of (data||[])) await ocTracageRestaurerVu(v.id);
     }catch(e){ console.warn('Connaissements SAIGIC non remis « à tracer » :', e && e.message); }
     state.fichesTracabilite = null; _dossCache = null;
-    showToast(fmtNum(ids.length)+' ligne(s) producteur sauvegardée(s) puis retirée(s) : '+P.nCodes+' connaissement(s) à retracer.', 'success');
+    showToast(fmtNum(ids.length)+' ligne(s) producteur sauvegardée(s) puis retirée(s) : '+P.nCodes+' connaissement(s) à retracer.'+(nConnB ? ' '+nConnB+' connaissement(s) de B généré(s) par un traçage vers une autre coopérative retiré(s) aussi.' : '')+(connBgardes.length ? ' Gardés car déjà saisis dans OBC, déclarés, payés ou pesés : '+connBgardes.join(', ')+'.' : ''), connBgardes.length ? 'info' : 'success');
     render();
   }catch(e){ showToast('Échec : '+(e && e.message ? e.message : e), 'error'); }
 }
