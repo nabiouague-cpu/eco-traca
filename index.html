@@ -6017,7 +6017,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-08-859';
+const APP_VERSION = '2026-12-08-860';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -25133,7 +25133,7 @@ function choisirEspace(espace){
 }
 async function chargerDonneesOricert(){
   try{
-    const [exigences, interlocuteurs, sites, partenaires, clients, prestataires, documents, audits, nc, exigenceFichiers, exigenceElements, certificats, documentsLegaux, calendrierActivites] = await Promise.all([
+    const [exigences, interlocuteurs, sites, partenaires, clients, prestataires, documents, audits, nc, exigenceFichiers, certificats, documentsLegaux, calendrierActivites] = await Promise.all([
       supabaseClient.from('cert_exigences_statuts').select('*').eq('referentiel', ocRef()),
       supabaseClient.from('cert_interlocuteurs').select('*').eq('referentiel', ocRef()).order('created_at'),
       supabaseClient.from('cert_sites').select('*').eq('referentiel', ocRef()).order('created_at'),
@@ -25144,7 +25144,6 @@ async function chargerDonneesOricert(){
       supabaseClient.from('cert_audits').select('*').eq('referentiel', ocRef()).order('created_at'),
       supabaseClient.from('cert_non_conformites').select('*').eq('referentiel', ocRef()).order('created_at'),
       supabaseClient.from('cert_exigence_fichiers').select('*').eq('referentiel', ocRef()).order('created_at'),
-      supabaseClient.from('cert_exigence_elements').select('*').eq('referentiel', ocRef()).order('created_at'),
       supabaseClient.from('cert_certificats').select('*').eq('referentiel', ocRef()).order('created_at', {ascending:false}),
       supabaseClient.from('cert_documents_legaux').select('*').order('created_at', {ascending:false}),
       supabaseClient.from('cert_calendrier_activites').select('*').eq('referentiel', ocRef()).order('date_prevue', {ascending:true, nullsFirst:false}),
@@ -25166,7 +25165,6 @@ async function chargerDonneesOricert(){
     state.oc_audits = audits.data || [];
     state.certNonConformites = nc.data || [];
     state.oc_exigenceFichiers = exigenceFichiers.data || [];
-    state.oc_exigenceElements = exigenceElements.data || [];
     state.oc_certificats = certificats.data || [];
     state.oc_documentsLegaux = documentsLegaux.data || [];
     state.oc_calendrierActivites = calendrierActivites.data || [];
@@ -25218,7 +25216,7 @@ const ICON_OC_CALENDRIER = '<svg viewBox="0 0 24 24" fill="none" stroke="current
 const ORICERT_GROUPES = [
   { titre:'Pilotage',        items:[ ['portail','ICON_OC_PORTAIL','Tableau de bord'], ['calendrier','ICON_OC_CALENDRIER','Calendrier'] ] },
   { titre:'Conformité',      items:[ ['exigences','ICON_OC_EXIGENCES','Suivi des exigences'], ['nc','ICON_OC_NC','Non-conformités'], ['audits','ICON_OC_AUDITS','Audits'] ] },
-  { titre:'Preuves',         items:[ ['dossier','ICON_OC_DOCUMENTS','Dossier partagé'], ['certificat','ICON_OC_CERTIFICAT','Certificats'], ['documents','ICON_OC_DOCUMENTS','Documents'], ['formation','ICON_OC_FORMATION','Formation'] ] },
+  { titre:'Preuves',         items:[ ['certificat','ICON_OC_CERTIFICAT','Certificats'], ['documents','ICON_OC_DOCUMENTS','Documents'], ['formation','ICON_OC_FORMATION','Formation'] ] },
   { titre:'Organisation',    items:[ ['donnees','ICON_OC_DONNEES','Données principales'], ['interlocuteurs','ICON_OC_INTERLOCUTEURS','Responsabilités'], ['partenaires','ICON_OC_PARTENAIRES','Partenaires'] ] },
   { titre:'Assistant',       items:[ ['assistant','ICON_OC_ASSISTANT','Assistant IA'] ] },
 ];
@@ -25387,7 +25385,6 @@ function renderOricert(){
   else if (tab==='partenaires') contenu = renderOcPartenaires();
   else if (tab==='nc') contenu = renderOcNonConformites();
   else if (tab==='documents') contenu = renderOcTableSimple('documents');
-  else if (tab==='dossier') contenu = renderOcDossier();
   else if (tab==='audits') contenu = renderOcAudits();
   else if (tab==='formation') contenu = renderOcFormation();
   else if (tab==='assistant') contenu = renderOcAssistant();
@@ -27842,105 +27839,6 @@ function ocStatutGlobalExigence(r){
 function ocExigenceEnRetard(r){
   if (r.quarterly) return QUARTERS.some(q=>ocStatutOf(r.code+'|'+q.key)!=='done' && ocDueMeta(q.due).overdue);
   return ocStatutOf(r.code)!=='done' && !!r.dueDate && ocDueMeta(r.dueDate).overdue;
-}
-// ====================== DOSSIER PARTAGÉ (demande de Nabi, 08/12/2026) ======================
-// Un seul endroit pour TOUTES les exigences : le titre, l'énoncé, les documents déposés (mêmes fichiers que « Suivi des exigences »),
-// les éléments ajoutés à la main (notes, liens, procédures, preuves) et une fiche par exigence (imprimable / PDF).
-const OC_ELEMENT_TYPES = { note:'Note', lien:'Lien', procedure:'Procédure', preuve:'Preuve' };
-function ocElementsDeExigence(code){ return (state.oc_exigenceElements||[]).filter(e=>e.exigence_code===code); }
-function renderOcDossier(){
-  const reqs = REQUIREMENTS.filter(r=>r.code!=='AUDIT');
-  const q = String(state.ocDossierRecherche||'').trim().toLowerCase(), cat = state.ocDossierCat || 'all', seul = state.ocDossierSeul || 'all';
-  const cats = Array.from(new Set(reqs.map(r=>r.cat))).filter(Boolean);
-  const nDocs = r=>ocFichiersDeExigence(r.code).length, nEl = r=>ocElementsDeExigence(r.code).length;
-  const filtre = reqs.filter(r=>(cat==='all'||r.cat===cat) && (seul==='all' || (seul==='avec' ? (nDocs(r)+nEl(r))>0 : (nDocs(r)+nEl(r))===0))
-    && (!q || (r.code+' '+(r.title||'')+' '+(r.enonce||'')).toLowerCase().includes(q)));
-  const totalDocs = (state.oc_exigenceFichiers||[]).length, totalEl = (state.oc_exigenceElements||[]).length, avec = reqs.filter(r=>nDocs(r)+nEl(r)>0).length;
-  const ouverts = state.ocDossierOuverts || (state.ocDossierOuverts = {});
-  let html = '<div class="panel-head"><h2>Dossier partagé</h2><p>Toute la documentation de la chaîne d\'approvisionnement, exigence par exigence : dépose les fichiers, ajoute des notes, liens, procédures ou preuves, puis ouvre la fiche de l\'exigence.</p></div>'
-    + '<div class="oc-ex-progres"><div class="oc-ex-progres-tete"><div><span class="oc-ex-progres-pct">'+avec+'<small> / '+reqs.length+'</small></span><span class="oc-ex-progres-lbl">exigences avec au moins un document ou un élément</span></div>'
-    + '<div class="oc-ex-progres-legende"><span><b>'+totalDocs+'</b> fichier'+(totalDocs>1?'s':'')+'</span><span><b>'+totalEl+'</b> élément'+(totalEl>1?'s':'')+' ajouté'+(totalEl>1?'s':'')+'</span></div></div></div>'
-    + '<div class="oc-ex-filtres"><input type="search" placeholder="Rechercher une exigence (n°, mot)…" value="'+esc(state.ocDossierRecherche||'')+'" oninput="ocDossierRecherche(this.value)" style="min-width:260px">'
-    + '<div class="oc-ex-seg"><button class="'+(cat==='all'?'active':'')+'" onclick="ocDossierCat(\'all\')">Toutes</button>'+cats.map(c=>'<button class="'+(cat===c?'active':'')+'" onclick="ocDossierCat(\''+escJs(c)+'\')">'+esc(c)+'</button>').join('')+'</div>'
-    + '<div class="oc-ex-seg">'+[['all','Toutes'],['avec','Avec contenu'],['sans','Vides']].map(x=>'<button class="'+(seul===x[0]?'active':'')+'" onclick="ocDossierSeul(\''+x[0]+'\')">'+x[1]+'</button>').join('')+'</div></div>';
-  html += '<div class="hint" style="margin:6px 0 10px">'+filtre.length+' exigence'+(filtre.length>1?'s':'')+' affichée'+(filtre.length>1?'s':'')+'.</div>';
-  html += filtre.map(r=>{
-    const f = ocFichiersDeExigence(r.code), el = ocElementsDeExigence(r.code), st = ocStatutOf(r.code), ouv = !!ouverts[r.code];
-    const stLib = st==='done' ? 'Fait' : st==='doing' ? 'En cours' : 'À faire';
-    return '<details class="oc-ph" data-code="'+esc(r.code)+'"'+(ouv?' open':'')+' ontoggle="ocDossierBascule(\''+escJs(r.code)+'\', this.open)">'
-      + '<summary><span class="oc-ph-tete"><span class="oc-ph-titre"><b>'+esc(r.code)+'</b> · '+esc(r.title||'')+'</span><span class="oc-ph-periode">'+esc(r.cat||'')+'</span></span>'
-      + '<span class="oc-ph-avancement"><span>'+esc(stLib)+'</span><span>'+f.length+' fichier'+(f.length>1?'s':'')+' · '+el.length+' élément'+(el.length>1?'s':'')+'</span></span></summary>'
-      + (ouv ? ocDossierCorps(r, f, el, st) : '')
-      + '</details>';
-  }).join('') || '<div class="hint">Aucune exigence ne correspond.</div>';
-  return html;
-}
-function ocDossierCorps(r, f, el, st){
-  const code = r.code;
-  const fichiers = f.length ? f.map(x=>'<div style="display:flex;gap:8px;align-items:center;margin:3px 0"><span>📎</span><a href="#" onclick="ocDossierFichier(\''+escJs(x.path)+'\',\''+escJs(x.nom)+'\');return false">'+esc(x.nom)+'</a><span class="hint" style="margin:0">'+esc(dateFr(String(x.created_at||'').slice(0,10))||'')+'</span></div>').join('')
-    : '<div class="hint" style="margin:0">Aucun fichier déposé.</div>';
-  const elements = el.length ? el.map(x=>'<div style="border:1px solid var(--border);border-radius:8px;padding:8px 10px;margin:6px 0;background:rgba(255,255,255,.5)"><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="badge neutral">'+esc(OC_ELEMENT_TYPES[x.type]||x.type)+'</span><b>'+esc(x.titre||'(sans titre)')+'</b>'
-      + (x.url ? '<a href="'+esc(x.url)+'" target="_blank" rel="noopener">ouvrir le lien</a>' : '')
-      + '<span class="hint" style="margin:0 0 0 auto">'+esc(dateFr(String(x.created_at||'').slice(0,10))||'')+'</span><button class="btn btn-compact" onclick="ocElementSupprimer('+x.id+')" title="Supprimer cet élément">Supprimer</button></div>'
-      + (x.contenu ? '<div style="white-space:pre-wrap;margin-top:4px">'+esc(x.contenu)+'</div>' : '')+'</div>').join('')
-    : '<div class="hint" style="margin:0">Aucun élément ajouté.</div>';
-  return '<div style="padding:10px 14px 14px">'
-    + (r.enonce ? '<div class="oc-card-enonce"><span class="oc-note-label">Énoncé de l\'exigence</span><p>'+esc(r.enonce)+'</p></div>' : '')
-    + '<div style="margin:10px 0"><b>Documents déposés</b> <label class="btn btn-compact" style="margin-left:8px;cursor:pointer">+ Déposer des fichiers<input type="file" multiple style="display:none" onchange="ocDeposerFichierExigence(this,\''+escJs(code)+'\')"></label>'+'<div style="margin-top:6px">'+fichiers+'</div></div>'
-    + '<div style="margin:10px 0"><b>Éléments ajoutés</b><div>'+elements+'</div>'
-    + '<div id="ocElForm_'+esc(code)+'" style="display:grid;grid-template-columns:130px 1fr;gap:6px 8px;align-items:start;margin-top:8px;max-width:760px">'
-    + '<select id="ocElType_'+esc(code)+'">'+Object.keys(OC_ELEMENT_TYPES).map(k=>'<option value="'+k+'">'+OC_ELEMENT_TYPES[k]+'</option>').join('')+'</select>'
-    + '<input id="ocElTitre_'+esc(code)+'" placeholder="Titre (ex. Procédure de réception des fèves)">'
-    + '<span></span><textarea id="ocElContenu_'+esc(code)+'" rows="3" placeholder="Description, référence du document, où le trouver…"></textarea>'
-    + '<span></span><input id="ocElUrl_'+esc(code)+'" placeholder="Lien (optionnel) : https://…">'
-    + '<span></span><div><button class="btn btn-primary btn-compact" onclick="ocElementAjouter(\''+escJs(code)+'\')">Ajouter à l\'exigence</button></div></div></div>'
-    + '<div style="margin-top:12px"><button class="btn" onclick="ocFicheExigence(\''+escJs(code)+'\')">🖨 Fiche de l\'exigence (imprimer / PDF)</button></div></div>';
-}
-function ocDossierBascule(code, ouvert){ (state.ocDossierOuverts = state.ocDossierOuverts || {})[code] = ouvert; if (ouvert) render(); }
-function ocDossierRecherche(v){ state.ocDossierRecherche = v; clearTimeout(window._ocDosT); window._ocDosT = setTimeout(()=>{ render(); const i = document.querySelector('.oc-ex-filtres input[type=search]'); if (i){ i.focus(); i.setSelectionRange(i.value.length, i.value.length); } }, 250); }
-function ocDossierCat(c){ state.ocDossierCat = c; render(); }
-function ocDossierSeul(v){ state.ocDossierSeul = v; render(); }
-async function ocDossierFichier(path, nom){
-  const { data, error } = await supabaseClient.storage.from('documents-coop').createSignedUrl(path, 3600, { download: nom || true });
-  if (error || !data){ showToast('Fichier introuvable.'); return; }
-  const a = document.createElement('a'); a.href = data.signedUrl; a.download = nom || ''; document.body.appendChild(a); a.click(); a.remove();
-}
-async function ocElementAjouter(code){
-  const g = id=>{ const e = document.getElementById(id+'_'+code); return e ? e.value.trim() : ''; };
-  const type = g('ocElType'), titre = g('ocElTitre'), contenu = g('ocElContenu'); let url = g('ocElUrl');
-  if (!titre && !contenu && !url){ showToast('Écris un titre, une description ou un lien.'); return; }
-  if (url && !/^https?:\/\//i.test(url)){ if (/^[\w.-]+\.[a-z]{2,}/i.test(url)) url = 'https://'+url; else { showToast('Le lien doit commencer par https://'); return; } }
-  const { data, error } = await supabaseClient.from('cert_exigence_elements').insert({ referentiel: ocRef(), exigence_code: code, type, titre, contenu, url: url || null, ajoute_par: state.session.user.id }).select().single();
-  if (error){ showToast('Ajout impossible : '+error.message); return; }
-  state.oc_exigenceElements = (state.oc_exigenceElements||[]).concat(data);
-  showToast('Élément ajouté à l\'exigence '+code+'.', 'success'); render();
-}
-async function ocElementSupprimer(id){
-  if (!confirm('Supprimer cet élément ?')) return;
-  const { error } = await supabaseClient.from('cert_exigence_elements').delete().eq('id', id);
-  if (error){ showToast('Suppression impossible : '+error.message); return; }
-  state.oc_exigenceElements = (state.oc_exigenceElements||[]).filter(e=>e.id!==id); render();
-}
-function ocFicheExigence(code){
-  const r = REQUIREMENTS.find(x=>x.code===code); if (!r) return;
-  const f = ocFichiersDeExigence(code), el = ocElementsDeExigence(code), st = ocStatutOf(code), info = ocRefInfo();
-  const stLib = st==='done' ? 'Fait' : st==='doing' ? 'En cours' : 'À faire';
-  const li = a=>a.length ? '<ul>'+a.map(x=>'<li>'+x+'</li>').join('')+'</ul>' : '<p class="v">Aucun.</p>';
-  const w = window.open('', '_blank'); if (!w){ showToast('Autorise les fenêtres pop-up pour ouvrir la fiche.'); return; }
-  w.document.write('<!doctype html><html lang="fr"><head><meta charset="utf-8"><title>Fiche exigence '+esc(code)+'</title><style>'
-    + 'body{font:14px/1.5 system-ui,Arial,sans-serif;color:#18231f;max-width:820px;margin:28px auto;padding:0 22px}h1{font-size:20px;margin:0 0 4px}.sub{color:#5a6a64;margin:0 0 18px}'
-    + 'h2{font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:#1f6b43;margin:20px 0 6px;border-bottom:1px solid #d5dcd8;padding-bottom:3px}p{margin:4px 0}ul{margin:4px 0;padding-left:20px}.v{color:#5a6a64}'
-    + '.bar{display:flex;gap:18px;flex-wrap:wrap;margin:8px 0 0}.bar span{background:#eef1ee;border-radius:6px;padding:3px 9px}@media print{.noprint{display:none}body{margin:0}}</style></head><body>'
-    + '<div class="noprint" style="text-align:right"><button onclick="window.print()">Imprimer / enregistrer en PDF</button></div>'
-    + '<h1>Exigence '+esc(code)+' — '+esc(r.title||'')+'</h1><p class="sub">ECORIGINE SA · '+esc(info.nom+' · '+info.norme)+' · fiche éditée le '+esc(new Date().toLocaleDateString('fr-FR'))+'</p>'
-    + '<div class="bar"><span>Statut : <b>'+esc(stLib)+'</b></span><span>Catégorie : '+esc(r.cat||'—')+'</span><span>'+f.length+' fichier(s) · '+el.length+' élément(s)</span></div>'
-    + '<h2>Énoncé</h2><p>'+esc(r.enonce||'—')+'</p>'
-    + (r.detail ? '<h2>Ce qu\'il faut savoir</h2><p style="white-space:pre-wrap">'+esc(r.detail)+'</p>' : '')
-    + (Array.isArray(r.docs) && r.docs.length ? '<h2>Pièces attendues</h2>'+li(r.docs.map(esc)) : '')
-    + '<h2>Documents déposés</h2>'+li(f.map(x=>esc(x.nom)+' <span class="v">('+esc(dateFr(String(x.created_at||'').slice(0,10))||'')+')</span>'))
-    + '<h2>Éléments ajoutés</h2>'+(el.length ? el.map(x=>'<p><b>['+esc(OC_ELEMENT_TYPES[x.type]||x.type)+'] '+esc(x.titre||'')+'</b>'+(x.url ? ' — '+esc(x.url) : '')+'</p>'+(x.contenu ? '<p class="v" style="white-space:pre-wrap">'+esc(x.contenu)+'</p>' : '')).join('') : '<p class="v">Aucun.</p>')
-    + '</body></html>');
-  w.document.close();
 }
 function renderOcExigences(){
   const catActuelle = state.ocFilterCat || 'all';
