@@ -6017,7 +6017,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-08-860';
+const APP_VERSION = '2026-12-08-861';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -23500,7 +23500,17 @@ async function connExtImporter(input){
   if (!lignes.length){ showToast('Aucun connaissement exploitable dans ce fichier'+(inconnues.length ? ' (coopératives non reconnues : '+inconnues.join(', ')+')' : '')+'.', 'error'); return; }
   // déjà déchargés chez nous : on ne les prend pas (le traitant a pu les recopier)
   const chezNous = new Set((state.achats||[]).filter(a=>!a.producteur_id && a.connaissement).map(a=>String(a.connaissement).trim()));
-  const neufs = lignes.filter(l=>!chezNous.has(l.code)), doublons = lignes.length - neufs.length;
+  // Un nouvel import ne doit jamais effacer le client final déjà connu : une ligne sans client reprend celui de la ligne déjà enregistrée.
+  const dejaEnBase = new Map((state.connExt||[]).map(r=>[r.cooperative_id+'|'+String(r.code).trim(), r]));
+  lignes.forEach(l=>{ if (!l.client_final){ const e = dejaEnBase.get(l.cooperative_id+'|'+l.code); if (e && e.client_final) l.client_final = e.client_final; } });
+  // N° suspect : le CCC (SCxxxxxx) n'est celui d'aucun camion connu de la coopérative (faute de frappe probable) : mis de côté, sinon il crée une fausse série simulée.
+  const cccConnus = new Map();
+  const ajouteCcc = (coopId, code)=>{ const an = ocSimAnalyseCode(code); if (!an) return; if (!cccConnus.has(coopId)) cccConnus.set(coopId, new Set()); cccConnus.get(coopId).add(an.ccc); };
+  (state.achats||[]).forEach(a=>{ if (!a.producteur_id && a.connaissement) ajouteCcc(a.cooperative_id, a.connaissement); });
+  (state.connExt||[]).forEach(r=>ajouteCcc(r.cooperative_id, r.code));
+  const suspects = lignes.filter(l=>{ const k = cccConnus.get(l.cooperative_id); return k && k.size && !k.has(ocSimAnalyseCode(l.code).ccc); }).map(l=>l.code);
+  const neufs = lignes.filter(l=>!chezNous.has(l.code) && !suspects.includes(l.code)), doublons = lignes.filter(l=>chezNous.has(l.code)).length;
+  const nSansClient = neufs.filter(l=>!l.client_final && !OC_EXT_SANS_CLIENT.has(l.cooperative_id)).length;
   try{
     const { error } = await supabaseClient.from('connaissements_externes').upsert(neufs, { onConflict:'cooperative_id,code' }); if (error) throw error;
     const ce = await supabaseClient.from('connaissements_externes').select('*'); if (!ce.error) state.connExt = ce.data||[];
@@ -23522,7 +23532,7 @@ async function connExtImporter(input){
     }
   }
   const nCommun = neufs.filter(l=>l.client_final && clientsFinauxNous(l.cooperative_id).has(clientFinalNorm(l.client_final))).length;
-  showToast('Connaissements du traitant importés : '+neufs.length+' nouveau(x)'+(nCommun ? ' · '+nCommun+' même client final que nous : à tracer pour de bon (onglet « Volumes à tracer »)' : '')+(doublons ? ', '+doublons+' déjà chez nous ignoré(s)' : '')+(ignorees.length ? ', '+ignorees.length+' ligne(s) sans n° CCC valide ou sans poids' : '')
+  showToast('Connaissements du traitant importés : '+neufs.length+' nouveau(x)'+(nCommun ? ' · '+nCommun+' même client final que nous : à tracer pour de bon (onglet « Volumes à tracer »)' : '')+(doublons ? ', '+doublons+' déjà chez nous ignoré(s)' : '')+(suspects.length ? ' · MIS DE CÔTÉ (n° CCC inconnu pour cette coopérative, faute de frappe ?) : '+suspects.join(', ') : '')+(nSansClient ? ' · '+nSansClient+' sans client final (non proposés à tracer : renseigne la colonne Client)' : '')+(ignorees.length ? ', '+ignorees.length+' ligne(s) sans n° CCC valide ou sans poids' : '')
     + (inconnues.length ? ' · coopératives non reconnues : '+inconnues.join(', ') : '') + ' · '+nSim+' simulation(s) refaite(s) et enregistrée(s)'+(sansProd.length ? ' · sans producteurs (pas de simulation) : '+sansProd.join(', ') : '')+'.', 'success');
   render();
 }
