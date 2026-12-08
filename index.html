@@ -6017,7 +6017,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-08-863';
+const APP_VERSION = '2026-12-08-864';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -23184,6 +23184,19 @@ async function ocCargillTelecharger(coopId, code){
 }
 // ---- Fiche de traçabilité au format normal (modèle officiel) refaite depuis le traçage réel, et choix du format avant tout téléchargement ----
 // clientForce : client du dossier de conformité en cours (prime sur l'ancienne destination portée par le camion).
+// Client à écrire sur la fiche quand le client SAISI sur le camion (ex. ACT) ne correspond pas aux LOTS d'usinage qui l'ont consommé (ex. SITAPA : lots CARGILL et/ou TOUTON).
+// Ne modifie aucune donnée : lecture seule. Vide si les lots ne sont pas connus ou concordent avec le client saisi (la fiche garde alors le client saisi).
+function ocClientLotsSiDiffere(cam){
+  try{
+    if (!cam) return '';
+    const lots = clientsLotsDuCamion(cam.connaissement); if (!lots) return '';
+    const cls = Array.from(lots.keys()).filter(c=>c!=='\u2014').map(c=>String(c).split(' \u00b7 ')[0].trim()).filter(Boolean);
+    if (!cls.length) return '';
+    const affiche = String(cam.client||'').trim() || achatClientParUsine(cam); if (!affiche) return cls.join(' + ');
+    const jet = affiche.toUpperCase().split(/[^A-Z0-9]+/).filter(Boolean);
+    return cls.some(c=>!jet.includes(c.toUpperCase())) ? cls.join(' + ') : '';
+  }catch(e){ return ''; }
+}
 async function ocFicheNormaleConstruire(coopId, code, clientForce, neutre){
   const lig = (state.achats||[]).filter(a=>a.cooperative_id===coopId && a.producteur_id && String(a.connaissement)===String(code));
   if (!lig.length) throw new Error("ce connaissement n'est pas encore tracé : pas de fiche à produire");
@@ -23191,9 +23204,10 @@ async function ocFicheNormaleConstruire(coopId, code, clientForce, neutre){
   const allocations = lig.map(a=>({ p:parFarm.get(a.producteur_id), kg:Math.round(Number(a.quantite_kg)||0) }));
   if (allocations.some(a=>!a.p)) throw new Error('producteur introuvable pour une ligne du traçage');
   const sacsArr = lig.map(a=>Math.max(1, Math.round(Number(a.nombre_sacs)||0))), datesArr = lig.map(a=>String(a.date).slice(0,10));
+  if (!(state.lotsUsinage||[]).length){ try{ await chargerLots(); }catch(e){} }   // le client réel vient des lots d'usinage (v864)
   const cam = ocCargillCamion(coopId, code), coop = coopById(coopId), oc_ = ocFicheOrigineClient(cam, coop);
   const extCl = cam ? null : (state.connExt||[]).find(e=>e.cooperative_id===coopId && String(e.code).trim()===String(code).trim());   // camion livré chez le traitant : le client se lit sur sa ligne du fichier du traitant (v863)
-  const entete = { fournisseur: String((cam && cam.fournisseur_saigic)||'').trim() || (coop ? (coop.nom_complet || coop.nom || '') : ''), ville: oc_.ville, client: neutre ? '' : (String(clientForce||'').trim() || oc_.client || String((extCl && extCl.client_final)||'').trim()), neutre: !!neutre,
+  const entete = { fournisseur: String((cam && cam.fournisseur_saigic)||'').trim() || (coop ? (coop.nom_complet || coop.nom || '') : ''), ville: oc_.ville, client: neutre ? '' : (String(clientForce||'').trim() || ocClientLotsSiDiffere(cam) || oc_.client || String((extCl && extCl.client_final)||'').trim()), neutre: !!neutre,
     dateConnaissement: cam && cam.date ? dateFr(String(cam.date).slice(0,10)) : '', numero:code, coopFichier:coopId };
   return await ocConstruireFicheTracabiliteDirecte(allocations, sacsArr, datesArr, coopId, lig[0].campagne_id, entete);
 }
