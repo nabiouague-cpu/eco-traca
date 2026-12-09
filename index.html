@@ -6036,7 +6036,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-09-876';
+const APP_VERSION = '2026-12-09-877';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -12501,6 +12501,19 @@ function pfNettoyer(dom){
   Array.from(dom.getElementsByTagNameNS(PF_W, 'highlight')).forEach(h=>h.parentNode.removeChild(h));
   Array.from(dom.getElementsByTagNameNS(PF_W, 'shd')).forEach(s=>{ if (s.parentNode && s.parentNode.localName==='rPr') s.parentNode.removeChild(s); });
 }
+// Convention : dans les fichiers retouches a la main, le texte des notes de bas de page (mentions manuscrites a recopier avant la signature)
+// est supprime ; seuls les renvois « 1 » et « 2 » restent sous « La Caution » / « Le Créancier ».
+async function pfViderNotes(blob){
+  const zip = await JSZip.loadAsync(await blob.arrayBuffer()), f = zip.file('word/footnotes.xml'); if (!f) return blob;
+  const dom = new DOMParser().parseFromString(await f.async('string'), 'application/xml');
+  Array.from(dom.getElementsByTagNameNS(PF_W, 'footnote')).forEach(n=>{
+    const id = Number(n.getAttributeNS(PF_W,'id') || n.getAttribute('w:id'));
+    if (!(id>=1)) return;
+    Array.from(n.getElementsByTagNameNS(PF_W, 'r')).forEach(r=>{ if (!r.getElementsByTagNameNS(PF_W, 'footnoteRef').length) r.parentNode.removeChild(r); });
+  });
+  zip.file('word/footnotes.xml', new XMLSerializer().serializeToString(dom));
+  return await zip.generateAsync({ type:'blob', mimeType:'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
+}
 async function pfChargerModele(url){
   const rep = await fetch(url+'?v='+encodeURIComponent(APP_VERSION), { cache:'no-cache' });
   if (!rep.ok) throw new Error('modèle introuvable ('+url+', HTTP '+rep.status+')');
@@ -12787,6 +12800,71 @@ function pfManquesPour(ctx, doc){
 const pfV = (v)=>String(v||'').trim() || PF_TRAIT;
 
 // ---- Protocole d'accord de préfinancement ----
+// ---- Mise en page des documents : sauts de page imposes, blancs superflus, bloc de signatures ----
+// Reprend les retouches faites a la main dans Word (chaque page commence au meme endroit quel que soit le texte, rien ne depasse).
+const pfNorm = t=>String(t==null?'':t).replace(/[  ]/g,' ').replace(/\s+/g,' ').trim();
+function pfParNorm(dom, repere){ return pfParas(dom).find(p=>{ const f = pfNorm(pfFlat(p)); return repere instanceof RegExp ? repere.test(f) : f.indexOf(repere)>=0; }) || null; }
+// Saut de page explicite juste avant le paragraphe repere, puis un espace de `haut` vingtiemes de point en haut de la nouvelle page
+// (sous le logo de l'en-tete, comme dans les fichiers retouches a la main) : deux petits paragraphes, qui se comportent pareil dans Word,
+// dans un PDF et dans le rendu du navigateur.
+function pfSautAvant(dom, repere, haut){
+  const par = pfParNorm(dom, repere); if (!par) return false;
+  const el = (n, att)=>{ const e = dom.createElementNS(PF_W, 'w:'+n); Object.keys(att||{}).forEach(k=>e.setAttributeNS(PF_W, 'w:'+k, att[k])); return e; };
+  const mini = (ligne, contenu)=>{
+    const q = el('p'), pr = el('pPr'); pr.appendChild(el('spacing', { before:'0', after:'0', line:String(ligne), lineRule:'exact' }));
+    const rp = el('rPr'); rp.appendChild(el('sz', { val:'2' })); rp.appendChild(el('szCs', { val:'2' })); pr.appendChild(rp); q.appendChild(pr);
+    const r = el('r'); r.appendChild(rp.cloneNode(true)); r.appendChild(contenu); q.appendChild(r); return q;
+  };
+  const saut = el('br', { type:'page' });
+  par.parentNode.insertBefore(mini(20, saut), par);
+  if (haut > 20){ const t = el('t'); t.setAttribute('xml:space', 'preserve'); t.textContent = ' '; par.parentNode.insertBefore(mini(haut - 20, t), par); }
+  return true;
+}
+function pfParVide(p){ return p.localName==='p' && !pfFlat(p).trim() && !['drawing','pict','br','sectPr','object'].some(n=>p.getElementsByTagNameNS(PF_W, n).length); }
+// Ne garde que `garder` paragraphes vides juste avant le paragraphe repere.
+function pfViderAvant(dom, repere, garder){
+  const par = pfParNorm(dom, repere); if (!par) return false;
+  const vides = []; let n = par.previousSibling;
+  while (n && (n.nodeType!==1 || pfParVide(n))){ if (n.nodeType===1) vides.push(n); n = n.previousSibling; }
+  vides.slice(garder).forEach(v=>v.parentNode.removeChild(v));
+  return true;
+}
+// Bloc de signatures « gauche / droite » ecrit avec des suites d'espaces : il passe dans un tableau a deux colonnes (texte centre),
+// donc un titre ou un nom long retourne a la ligne dans sa colonne au lieu de deborder de la page.
+function pfSignaturesEnTableau(dom, reperes){
+  const pars = reperes.map(r=>pfParNorm(dom, r)); if (pars.some(q=>!q)) return false;
+  const fl = q=>pfFlat(q).replace(/[  ]/g,' ');
+  if (pars.some(q=>fl(q).split(/ {3,}/).filter(t=>t.trim()).length!==2)) return false;
+  const sect = Array.from(dom.getElementsByTagNameNS(PF_W,'sectPr')).pop(), pm = sect && sect.getElementsByTagNameNS(PF_W,'pgMar')[0], pz = sect && sect.getElementsByTagNameNS(PF_W,'pgSz')[0];
+  const g = (e, a)=>e ? Number(e.getAttributeNS(PF_W, a) || e.getAttribute('w:'+a)) || 0 : 0;
+  const large = (g(pz,'w') - g(pm,'left') - g(pm,'right')) || 9638, demi = Math.floor(large/2);
+  const centrer = q=>{
+    let ppr = Array.from(q.childNodes).find(n=>n.localName==='pPr');
+    if (!ppr){ ppr = dom.createElementNS(PF_W,'w:pPr'); q.insertBefore(ppr, q.firstChild); }
+    Array.from(ppr.childNodes).forEach(n=>{ if (n.localName==='ind' || n.localName==='jc' || n.localName==='tabs') ppr.removeChild(n); });
+    Array.from(q.getElementsByTagNameNS(PF_W,'tab')).forEach(t=>{ if (t.parentNode && t.parentNode.localName==='r') t.parentNode.removeChild(t); });   // tabulations de cadrage du modele
+    const ind = dom.createElementNS(PF_W,'w:ind'); ['left','right','firstLine'].forEach(k=>ind.setAttributeNS(PF_W,'w:'+k,'0'));   // annule aussi le retrait du style
+    const jc = dom.createElementNS(PF_W,'w:jc'); jc.setAttributeNS(PF_W,'w:val','center');
+    const rpr = Array.from(ppr.childNodes).find(n=>n.localName==='rPr'); ppr.insertBefore(ind, rpr || null); ppr.insertBefore(jc, rpr || null);
+    return q;
+  };
+  const gauche = pars.map(q=>{ const c = q.cloneNode(true); pfRemplacerPar(c, / {3,}[\s\S]*$/, ''); pfRemplacerPar(c, /\s+$/, ''); return centrer(c); });
+  const droite = pars.map(q=>{ const c = q.cloneNode(true); pfRemplacerPar(c, /^[\s\S]*? {3,}(?=\S)/, ''); pfRemplacerPar(c, /\s+$/, ''); return centrer(c); });
+  const el = (n, att)=>{ const e = dom.createElementNS(PF_W, 'w:'+n); Object.keys(att||{}).forEach(k=>e.setAttributeNS(PF_W, 'w:'+k, att[k])); return e; };
+  const tbl = el('tbl'), tp = el('tblPr'); tp.appendChild(el('tblW', { w:String(large), type:'dxa' })); tp.appendChild(el('tblLayout', { type:'fixed' }));
+  const mar = el('tblCellMar'); ['top','left','bottom','right'].forEach(k=>mar.appendChild(el(k, { w:'0', type:'dxa' }))); tp.appendChild(mar); tbl.appendChild(tp);
+  const grille = el('tblGrid'); grille.appendChild(el('gridCol', { w:String(demi) })); grille.appendChild(el('gridCol', { w:String(large-demi) })); tbl.appendChild(grille);
+  const tr = el('tr'); tr.appendChild((()=>{ const t = el('trPr'); t.appendChild(el('cantSplit')); return t; })());
+  [gauche, droite].forEach((liste, i)=>{
+    const tc = el('tc'), pr = el('tcPr'); pr.appendChild(el('tcW', { w:String(i ? large-demi : demi), type:'dxa' })); tc.appendChild(pr);
+    liste.forEach(q=>tc.appendChild(q)); tr.appendChild(tc);
+  });
+  tbl.appendChild(tr);
+  pars[0].parentNode.insertBefore(tbl, pars[0]);
+  pars.forEach(q=>q.parentNode.removeChild(q));
+  return true;
+}
+
 function pfRemplirProtocole(dom, x){
   const bilan = { introuvables:[] };
   const essai = (n, nom)=>{ if (!n) bilan.introuvables.push(nom); };
@@ -12804,7 +12882,11 @@ function pfRemplirProtocole(dom, x){
     ]);
   } else bilan.introuvables.push('identité de la coopérative');
   essai(pfRemplacerTout(dom, '2…/2…', x.a1+'/'+x.a2), 'campagne');
-  essai(pfRemplacerTout(dom, '../../2…', pfDateFr(x.dateProtoAff)), 'date de signature');
+  essai(pfRemplacerTout(dom, '../../2…', pfDateFr(x.dateJour)), 'date de signature');
+  // mise en page : la page 2 commence a 4.1.2 et la page 3 a 4.2.4 (un peu sous le logo), sans blancs superflus
+  essai(pfSautAvant(dom, /^Livrer à.*dans le strict respect des délais convenus/, 500), 'saut de page (4.1.2)');
+  essai(pfSautAvant(dom, /^Chaque renouvellement de l.avance donnera lieu/, 500), 'saut de page (4.2.4)');
+  pfViderAvant(dom, /^Reconnaitre à/, 1); pfViderAvant(dom, /^Article 5 – Litige/, 1);
   return bilan;
 }
 
@@ -12855,6 +12937,9 @@ function pfRemplirAvenant(dom, x){
   essai(pfRemplacerDans(dom, 'au titre de la dette de préfinancement', /20\d\d-20\d\d/, x.a1+'-'+x.a2), 'campagne (dette)');
   essai(pfRemplacerDans(dom, 'Toutes les clauses du protocole', '03/05/2024', pfDateFr(x.dateProtoAff)), 'date du protocole (fin)');
   essai(pfRemplacerDans(dom, 'Fait à Abidjan', /\d\d\/\d\d\.?\/\d{4}/, pfDateFr(x.dateJour)), 'date de signature');
+  // mise en page : la page 2 commence a « 2.4 Qualité reconnue… » ; les signatures tiennent en deux colonnes
+  essai(pfViderAvant(dom, /^2\.4 Qualité reconnue par La Société ECORIGINE/, 0) && pfSautAvant(dom, /^2\.4 Qualité reconnue par La Société ECORIGINE/, 240), 'saut de page (2.4)');
+  essai(pfSignaturesEnTableau(dom, [ /^« ?Pour ECORIGINE/, /^Monsieur KONE/, /^Administrateur Général/ ]), 'bloc de signatures');
   return bilan;
 }
 
@@ -12881,6 +12966,10 @@ function pfRemplirCaution(dom, x){
     if (/^Réf\. : ECO/.test(f) || /obligation principale/.test(f)){ pfRemplacerPar(q, 'ECO-2025-PAP-001', x.refProtoOrigine); pfRemplacerPar(q, '03/05/2024', pfDateFr(x.dateProtoAff)); }
   });
   essai(pfRemplacerDans(dom, /^Fait à Abidjan/, /\d\d\/\d\d\/\d{4}/, pfDateFr(x.dateJour)), 'date de signature');
+  // mise en page : la page 2 commence a « CELA AYANT ETE EXPOSE… » et la page 3 a l'article 5, sans blancs superflus
+  essai(pfViderAvant(dom, /^CELA AYANT ETE EXPOSE/, 0) && pfSautAvant(dom, /^CELA AYANT ETE EXPOSE/, 560), 'saut de page (exposé)');
+  essai(pfViderAvant(dom, /^Article 5 ?: Cessibilité/, 0) && pfSautAvant(dom, /^Article 5 ?: Cessibilité/, 560), 'saut de page (article 5)');
+  pfViderAvant(dom, /^Fait à Abidjan/, 1); pfViderAvant(dom, /^La Caution Le/, 2);
   return bilan;
 }
 
@@ -12936,7 +13025,7 @@ function pfDocsListe(x){
     { type:'protocole', titre:'Protocole d\'accord de préfinancement', detail:'Réf. '+x.refProto+' · du '+dateP+' (date du jour pour un 1er financement, date d\'origine ensuite)', dispo:true },
     { type:'avenant', titre:'Avenant n°'+x.numAvenant+' au protocole d\'accord', detail: 'Réf. '+x.refAvenant+' · '+(x.rang>=2 ? 'renouvellement n°'+x.numAvenant+' · ' : '')+'solde des avances précédentes '+prefFmt(x.solde)+' FCFA', dispo:true },
     { type:'caution', titre:'Convention de cautionnement solidaire', detail:'Réf. '+x.refCaution+' · plafond '+prefFmt(x.plafondCaution)+' FCFA (total des financements à cette date)', dispo:true },
-    { type:'fiche', titre:'Fiche de financement des achats (Excel)', detail:(x.p.numero ? 'N° '+x.p.numero+' · ' : '')+prefFmt(x.montant)+' FCFA · modèle ECORIGINE, rempli automatiquement', dispo:true }
+    { type:'fiche', titre:'Fiche de financement des achats (Excel)', detail:(x.p.numero ? 'N° '+x.p.numero+' · ' : '')+prefFmt(x.montant)+' FCFA · modèle Excel ECORIGINE, rempli automatiquement (le PDF est la conversion exacte de la feuille)', dispo:true }
   ].map(d=>Object.assign(d, { manques: d.dispo ? pfManquesPour(x, d.type) : [] }));
 }
 async function pfGenererDoc(type, id){
@@ -12953,7 +13042,7 @@ async function pfGenererDoc(type, id){
   }[type];
   const r = await pfEditerDocx(await pfChargerModele(cfg.url), dom=>cfg.fn(dom, x));
   if (r.bilan.introuvables.length) console.warn('Préfinancement : éléments du modèle non remplacés', type, r.bilan.introuvables);
-  return { blob:r.blob, nom:assainirNomFichier(cfg.nom) };
+  return { blob: type==='caution' ? await pfViderNotes(r.blob) : r.blob, nom:assainirNomFichier(cfg.nom) };
 }
 async function pfTelechargerDoc(type, id, btn){
   const txt = btn ? btn.textContent : ''; if (btn){ btn.disabled = true; btn.textContent = 'Génération…'; }
@@ -13063,14 +13152,14 @@ function pfSelTout(on){ state.pfSel = {}; if (on) pfFinsCampagne().forEach(l=>{ 
 function pfDossiersModalHtml(m){
   const fins = pfFinsCampagne(), sel = state.pfSel || {};
   return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal wide"><h3>Dossiers de financement en un seul fichier</h3>'
-    + '<p class="hint">Coche les financements : le fichier Word contiendra, pour chacun, le protocole, l\'avenant, la convention de cautionnement et la fiche de financement (en Word), les uns à la suite des autres (chaque document garde sa mise en page et repart à la page 1). La fiche Excel reste téléchargeable à part depuis « Documents à signer ».</p>'
+    + '<p class="hint">Coche les financements : le fichier contiendra, pour chacun, le protocole, l\'avenant, la convention de cautionnement et la fiche de financement, les uns à la suite des autres. En PDF, il est prêt à imprimer ; en Word, chaque document garde sa mise en page et repart à la page 1 (la fiche Excel reste téléchargeable à part depuis « Documents à signer »).</p>'
     + '<p class="hint" style="margin:0 0 8px"><a href="#" onclick="pfSelTout(true);return false;">Tout cocher</a> · <a href="#" onclick="pfSelTout(false);return false;">Tout décocher</a></p>'
     + '<div style="max-height:56vh;overflow:auto;">'
     + fins.map(l=>'<label style="display:flex;align-items:center;gap:10px;border:1px solid var(--border);border-radius:10px;padding:9px 12px;margin-bottom:6px;cursor:pointer;">'
       + '<input type="checkbox" '+(sel[l.p.id]?'checked ':'')+'onchange="pfSelBasculer(\''+escJs(l.p.id)+'\',this.checked)">'
       + '<span style="flex:1;"><b>'+esc(l.coop.nom)+'</b><span class="hint" style="display:block;margin:1px 0 0">'+(l.p.numero?'N° '+esc(l.p.numero)+' · ':'')+prefFmtDate(l.p.date_financement)+' · '+prefFmt(l.p.montant)+' FCFA</span></span></label>').join('')
     + '</div><div class="actions"><span class="hint" style="margin-right:auto;"><b id="pf-sel-nb">'+Object.keys(sel).length+'</b> financement(s) choisi(s)</span><button class="btn" onclick="closeModal()">Fermer</button>'
-    + '<button class="btn btn-primary" onclick="pfTelechargerDossiersChoisis(this)">📄 Générer le fichier unique</button></div></div></div>';
+    + '<button class="btn" onclick="pfTelechargerDossiersChoisis(this)">📄 Fichier unique (Word)</button><button class="btn btn-primary" onclick="pfTelechargerDossiersChoisisPdf(this)">📄 Fichier unique (PDF)</button></div></div></div>';
 }
 async function pfTelechargerDossiersChoisis(btn){
   const ids = pfFinsCampagne().filter(l=>(state.pfSel||{})[l.p.id]).map(l=>l.p.id);
@@ -13085,6 +13174,277 @@ async function pfTelechargerDossiersChoisis(btn){
   }catch(e){ showToast('Échec : '+(e && e.message ? e.message : e)); }
   finally{ if (btn){ btn.disabled = false; btn.textContent = txt; } }
 }
+// ---- PDF direct, pret a imprimer ----
+// Chaque document Word (deja rempli, avec ses sauts de page imposes) est affiche comme il sera imprime, en A4, puis ecrit page par page
+// dans un PDF. Le navigateur ne decoupe pas les pages comme Word : les sauts imposes sont donc transformes en vrais sauts de page, et une page
+// qui deborderait est reduite pour tenir sur la feuille (rien ne depasse).
+async function pfPrepaPdf(docxBlob){
+  const zip = await JSZip.loadAsync(await docxBlob.arrayBuffer());
+  const dom = new DOMParser().parseFromString(await zip.file('word/document.xml').async('string'), 'application/xml');
+  const enf = (e, n)=>Array.from(e.childNodes).find(c=>c.localName===n) || null, val = (e, a)=>e ? (e.getAttributeNS(PF_W, a) || e.getAttribute('w:'+a)) : null;
+  // Zones de texte (le titre encadre d'un document) : le navigateur ne sait pas les afficher. Chacune est retiree du texte, remplacee par un repere,
+  // et redessinee apres le rendu a la meme place (relative a son paragraphe) avec le meme cadre.
+  const boites = [], WPD = 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing', DML = 'http://schemas.openxmlformats.org/drawingml/2006/main';
+  const styles = zip.file('word/styles.xml') ? new DOMParser().parseFromString(await zip.file('word/styles.xml').async('string'), 'application/xml') : null;
+  const styleRpr = id=>{ const out = {}; for (let g=0; g<5 && id && styles; g++){ const st = Array.from(styles.getElementsByTagNameNS(PF_W,'style')).find(x=>val(x,'styleId')===id); if (!st) break; const rp = enf(st,'rPr');
+    if (rp){ if (enf(rp,'b') && out.b===undefined) out.b = true; if (enf(rp,'sz') && !out.sz) out.sz = Number(val(enf(rp,'sz'),'val')); const f = enf(rp,'rFonts'); if (f && !out.font) out.font = val(f,'ascii'); } id = val(enf(st,'basedOn'),'val'); } return out; };
+  Array.from(dom.getElementsByTagNameNS('http://schemas.openxmlformats.org/markup-compatibility/2006', 'AlternateContent')).forEach(ac=>{
+    const choix = Array.from(ac.childNodes).find(c=>c.localName==='Choice'), tx = choix && choix.getElementsByTagNameNS(PF_W, 'txbxContent')[0], an = choix && choix.getElementsByTagNameNS(WPD, 'anchor')[0];
+    if (!tx || !an) return;
+    const ext = an.getElementsByTagNameNS(WPD, 'extent')[0], ligne = an.getElementsByTagNameNS(DML, 'ln')[0], posV = an.getElementsByTagNameNS(WPD, 'positionV')[0], posH = an.getElementsByTagNameNS(WPD, 'positionH')[0];
+    const paras = Array.from(tx.childNodes).filter(c=>c.localName==='p').map(q=>{
+      const ppr = enf(q,'pPr'), sty = styleRpr(ppr && enf(ppr,'pStyle') ? val(enf(ppr,'pStyle'),'val') : 'Normal'), nor = styleRpr('Normal');
+      return { jc:(ppr && enf(ppr,'jc') ? val(enf(ppr,'jc'),'val') : 'left'), runs:Array.from(q.getElementsByTagNameNS(PF_W,'r')).map(r=>{
+        const rp = enf(r,'rPr'), f = rp && enf(rp,'rFonts');
+        return { t:Array.from(r.getElementsByTagNameNS(PF_W,'t')).map(t=>t.textContent).join(''), b:rp && enf(rp,'b') ? val(enf(rp,'b'),'val')!=='0' : !!sty.b,
+          sz:rp && enf(rp,'sz') ? Number(val(enf(rp,'sz'),'val')) : (sty.sz || nor.sz || 22), font:f ? val(f,'ascii') : (sty.font || nor.font || 'Times New Roman') };
+      }).filter(r=>r.t) };
+    });
+    const i = boites.length;
+    boites.push({ larg:Number(ext.getAttribute('cx'))/9525, haut:Number(ext.getAttribute('cy'))/9525, trait:ligne ? Number(ligne.getAttribute('w'))/9525 : 1, decalage:posV ? Number((posV.getElementsByTagNameNS(WPD,'posOffset')[0]||{}).textContent||0)/9525 : 0,
+      align:posH && posH.getElementsByTagNameNS(WPD,'align')[0] ? posH.getElementsByTagNameNS(WPD,'align')[0].textContent : 'center', paras });
+    const t = dom.createElementNS(PF_W,'w:t'); t.setAttribute('xml:space','preserve'); t.textContent = '\u2060TXBX'+i+'\u2060';
+    ac.parentNode.replaceChild(t, ac);
+  });
+  // Paragraphes sans style : Word leur applique le style par defaut (Normal), le navigateur seulement les valeurs par defaut du document
+  // (interligne et espacement differents) : on ecrit ce style explicitement.
+  const defaut = styles && Array.from(styles.getElementsByTagNameNS(PF_W,'style')).find(x=>val(x,'type')==='paragraph' && val(x,'default')==='1');
+  if (defaut) Array.from(dom.getElementsByTagNameNS(PF_W,'p')).forEach(q=>{
+    let ppr = enf(q,'pPr'); if (!ppr){ ppr = dom.createElementNS(PF_W,'w:pPr'); q.insertBefore(ppr, q.firstChild); }
+    if (enf(ppr,'pStyle')) return;
+    const ps = dom.createElementNS(PF_W,'w:pStyle'); ps.setAttributeNS(PF_W,'w:val', val(defaut,'styleId')); ppr.insertBefore(ps, ppr.firstChild);
+  });
+  const fNum = zip.file('word/numbering.xml');
+  if (!fNum){ zip.file('word/document.xml', new XMLSerializer().serializeToString(dom)); return { blob:await zip.generateAsync({ type:'blob' }), boites }; }
+  const nu = new DOMParser().parseFromString(await fNum.async('string'), 'application/xml');
+  // niveaux de chaque liste : depart, format, texte, mise en forme du numero, retrait
+  const abstraits = {}, listes = {};
+  Array.from(nu.getElementsByTagNameNS(PF_W, 'abstractNum')).forEach(a=>{
+    const niv = {}; Array.from(a.childNodes).filter(c=>c.localName==='lvl').forEach(l=>{
+      const ppr = enf(l, 'pPr'), ind = ppr ? enf(ppr, 'ind') : null;
+      niv[Number(val(l,'ilvl'))] = { debut:Number(val(enf(l,'start'),'val') || 1), fmt:val(enf(l,'numFmt'),'val') || 'decimal', texte:val(enf(l,'lvlText'),'val') || '', rpr:enf(l,'rPr'),
+        gauche:ind ? Number(val(ind,'left') || val(ind,'start') || 0) : 0, pendu:ind ? Number(val(ind,'hanging') || 0) : 0 };
+    });
+    abstraits[val(a,'abstractNumId')] = niv;
+  });
+  Array.from(nu.getElementsByTagNameNS(PF_W, 'num')).forEach(n=>{ listes[val(n,'numId')] = abstraits[val(enf(n,'abstractNumId'),'val')] || {}; });
+  const romain = n=>{ let r = '', t = [[1000,'m'],[900,'cm'],[500,'d'],[400,'cd'],[100,'c'],[90,'xc'],[50,'l'],[40,'xl'],[10,'x'],[9,'ix'],[5,'v'],[4,'iv'],[1,'i']]; t.forEach(([v,c])=>{ while (n>=v){ r += c; n -= v; } }); return r; };
+  const format = (n, f)=>({ decimal:String(n), lowerLetter:String.fromCharCode(96+((n-1)%26)+1), upperLetter:String.fromCharCode(64+((n-1)%26)+1), lowerRoman:romain(n), upperRoman:romain(n).toUpperCase(), bullet:'•', none:'' }[f] ?? String(n));
+  const compteurs = {};
+  Array.from(dom.getElementsByTagNameNS(PF_W, 'p')).forEach(par=>{
+    const ppr = enf(par, 'pPr'), np = ppr ? enf(ppr, 'numPr') : null; if (!np) return;
+    const numId = val(enf(np,'numId'),'val'), L = Number(val(enf(np,'ilvl'),'val') || 0), niv = listes[numId]; if (!niv || !niv[L]) return;
+    const c = compteurs[numId] = compteurs[numId] || [];
+    c[L] = c[L]===undefined ? niv[L].debut : c[L]+1; for (let k=L+1; k<10; k++) c[k] = undefined;
+    const etiquette = niv[L].texte.replace(/%(\d)/g, (m, k)=>{ const i = Number(k)-1, nv = niv[i] || niv[L]; return format(c[i]===undefined ? nv.debut : c[i], nv.fmt); });
+    ppr.removeChild(np);
+    // retrait : celui du paragraphe, sinon celui du niveau de liste
+    let ind = enf(ppr, 'ind'), gauche = niv[L].gauche, pendu = niv[L].pendu;
+    if (ind){ const g = val(ind,'left') || val(ind,'start'); if (g!==null && g!=='') gauche = Number(g); pendu = val(ind,'hanging')!==null && val(ind,'hanging')!=='' ? Number(val(ind,'hanging')) : (val(ind,'firstLine') ? 0 : pendu); ppr.removeChild(ind); }
+    ind = dom.createElementNS(PF_W, 'w:ind'); ind.setAttributeNS(PF_W,'w:left',String(gauche)); if (pendu) ind.setAttributeNS(PF_W,'w:hanging',String(pendu));
+    const apres = ['jc','textDirection','textAlignment','outlineLvl','rPr','sectPr','pPrChange'].map(n=>enf(ppr,n)).find(Boolean) || null;
+    Array.from(ppr.childNodes).filter(c2=>c2.localName==='tabs').forEach(t=>ppr.removeChild(t));
+    const tabs = dom.createElementNS(PF_W,'w:tabs'), tab = dom.createElementNS(PF_W,'w:tab'); tab.setAttributeNS(PF_W,'w:val','left'); tab.setAttributeNS(PF_W,'w:pos',String(gauche)); tabs.appendChild(tab);
+    ppr.insertBefore(tabs, ppr.firstChild && enf(ppr,'pStyle') ? enf(ppr,'pStyle').nextSibling : ppr.firstChild);
+    ppr.insertBefore(ind, apres);
+    if (!etiquette) return;
+    const r = dom.createElementNS(PF_W,'w:r'), rp = dom.createElementNS(PF_W,'w:rPr'), marque = enf(ppr,'rPr');
+    if (marque) Array.from(marque.childNodes).forEach(x=>{ if (['b','bCs','i','iCs','sz','szCs','rFonts','color'].includes(x.localName)) rp.appendChild(x.cloneNode(true)); });
+    if (niv[L].rpr) Array.from(niv[L].rpr.childNodes).forEach(x=>{ Array.from(rp.childNodes).filter(y=>y.localName===x.localName).forEach(y=>rp.removeChild(y)); rp.appendChild(x.cloneNode(true)); });
+    r.appendChild(rp); const t = dom.createElementNS(PF_W,'w:t'); t.setAttribute('xml:space','preserve'); t.textContent = etiquette; r.appendChild(t); r.appendChild(dom.createElementNS(PF_W,'w:tab'));
+    par.insertBefore(r, ppr.nextSibling);
+  });
+  zip.file('word/document.xml', new XMLSerializer().serializeToString(dom));
+  return { blob:await zip.generateAsync({ type:'blob' }), boites };
+}
+async function pfAjouterAuPdf(pdf, docxBlob, etat){
+  const { blob:prep, boites } = await pfPrepaPdf(docxBlob);
+  const cadre = document.createElement('iframe');
+  cadre.setAttribute('aria-hidden', 'true');
+  cadre.style.cssText = 'position:fixed;left:-10000px;top:0;width:1000px;height:1400px;border:0;visibility:hidden;';
+  document.body.appendChild(cadre);
+  try{
+    const d = cadre.contentDocument;
+    d.open(); d.write('<!doctype html><html><head><meta charset="utf-8"></head><body style="margin:0;background:#fff"><div id="hote"></div></body></html>'); d.close();
+    const hote = d.getElementById('hote');
+    await window.docx.renderAsync(prep, hote, null, { inWrapper:true, breakPages:true, renderHeaders:true, renderFooters:true, ignoreLastRenderedPageBreak:true });
+    if (d.fonts && d.fonts.ready) { try{ await d.fonts.ready; }catch(e){} }
+    const pages = Array.from(hote.querySelectorAll('section.docx')).filter(sec=>sec.textContent.trim() || sec.querySelector('img'));
+    if (!pages.length) throw new Error('rendu du document vide');
+    // liste des notes de bas de page : vide dans les documents (voir pfViderNotes) et sans mise en page propre dans le navigateur, on ne la dessine pas
+    hote.querySelectorAll('section.docx > ol').forEach(o=>o.remove());
+    // zones de texte redessinees a leur place
+    boites.forEach((bx, i)=>{
+      const w = d.createTreeWalker(hote, 4); let nd = null; for (let n = w.nextNode(); n; n = w.nextNode()) if (n.textContent.indexOf('TXBX'+i+'\u2060')>=0){ nd = n; break; }
+      if (!nd) return;
+      const par = nd.parentNode.closest('p') || nd.parentNode, sec = nd.parentNode.closest('section.docx'); nd.textContent = nd.textContent.replace(/\u2060TXBX\d+\u2060/, '');
+      const rs = sec.getBoundingClientRect(), rp = par.getBoundingClientRect(), cs = d.defaultView.getComputedStyle(sec), pl = parseFloat(cs.paddingLeft) || 0, pr = parseFloat(cs.paddingRight) || 0;
+      const zone = d.createElement('div'), pxPt = 96/72;
+      zone.style.cssText = 'position:absolute;box-sizing:border-box;background:#fff;display:flex;flex-direction:column;justify-content:center;z-index:5;width:'+bx.larg+'px;min-height:'+bx.haut+'px;border:'+bx.trait+'px solid #000;padding:2px 6px;'
+        + 'left:'+(bx.align==='center' ? pl + (rs.width - pl - pr - bx.larg)/2 : pl)+'px;top:'+(rp.top - rs.top + bx.decalage)+'px;';
+      bx.paras.forEach(q=>{ const l = d.createElement('div'); l.style.cssText = 'text-align:'+(q.jc==='both' ? 'justify' : q.jc)+';line-height:1.15;';
+        q.runs.forEach(r=>{ const sp = d.createElement('span'); sp.textContent = r.t; sp.style.cssText = 'font-family:"'+r.font+'",serif;font-size:'+(r.sz/2*pxPt)+'px;font-weight:'+(r.b?700:400)+';'; l.appendChild(sp); }); zone.appendChild(l); });
+      sec.appendChild(zone);
+    });
+    // numeros de page « 2/3 » du pied de page : le navigateur garde la valeur ecrite dans le modele, on la remplace par la vraie
+    pages.forEach((pg, i)=>{
+      const pied = pg.querySelector('footer'); if (!pied) return;
+      const w = d.createTreeWalker(pied, 4), nums = []; for (let n = w.nextNode(); n; n = w.nextNode()) if (/^\s*\d+\s*$/.test(n.textContent)) nums.push(n);
+      if (nums.length >= 2){ nums[0].textContent = String(i + 1); nums[1].textContent = String(pages.length); }
+    });
+    for (const pg of pages){
+      const canvas = await window.html2canvas(pg, { scale:2.2, backgroundColor:'#ffffff', useCORS:true, logging:false });
+      if (etat.ajoutee) pdf.addPage('a4', 'portrait'); etat.ajoutee = true;
+      const L = 210, H = 297, rapport = canvas.height / canvas.width;
+      let w = L, h = L * rapport; if (h > H){ h = H; w = H / rapport; if (rapport > 1.5) etat.reduites = (etat.reduites||0) + 1; }   // au-dela de 6 % de depassement, on le signale
+      pdf.addImage(canvas.toDataURL('image/jpeg', 0.88), 'JPEG', (L - w) / 2, 0, w, h, undefined, 'FAST');
+    }
+  } finally { cadre.remove(); }
+}
+// La fiche de financement est la feuille Excel du modele ECORIGINE, telle quelle (memes colonnes, couleurs, bordures, polices, memes cellules,
+// meme mise en page A4 : echelle 70 %, centree), simplement convertie en PDF : aucune retouche. Le navigateur ne sait pas imprimer un fichier Excel :
+// la feuille remplie est donc redessinee cellule par cellule, avec les memes reglages que ceux enregistres dans le fichier.
+async function pfAjouterFicheAuPdf(pdf, x, etat){
+  const wb = await pfFicheExcel(x), ws = wb.worksheets[0];
+  const NB_COL = 7, NB_LIG = 38, ECH = 0.7, PX_PT = 96/72, pad2 = n=>String(n).padStart(2,'0');
+  const THEME = ['FFFFFF','000000','E8E8E8','0E2841','156082','E97132','196B24','0F9ED5','A02B93','4EA72E'];
+  const teinte = (hex, t)=>{    // teinte d'Excel : luminosite en HLS
+    let [r,g,b] = [0,2,4].map(i=>parseInt(hex.substr(i,2),16)/255);
+    const mx = Math.max(r,g,b), mn = Math.min(r,g,b); let h = 0, sat = 0, l = (mx+mn)/2;
+    if (mx!==mn){ const d = mx-mn; sat = l>0.5 ? d/(2-mx-mn) : d/(mx+mn); h = mx===r ? (g-b)/d + (g<b?6:0) : mx===g ? (b-r)/d + 2 : (r-g)/d + 4; h /= 6; }
+    l = t>0 ? l*(1-t)+t : l*(1+t);
+    const f = (p,q,k)=>{ k = (k+1)%1; return k<1/6 ? p+(q-p)*6*k : k<1/2 ? q : k<2/3 ? p+(q-p)*(2/3-k)*6 : p; };
+    const q = l<0.5 ? l*(1+sat) : l+sat-l*sat, pp = 2*l-q;
+    const rgb = sat===0 ? [l,l,l] : [f(pp,q,h+1/3), f(pp,q,h), f(pp,q,h-1/3)];
+    return '#'+rgb.map(v=>pad2(Math.round(v*255).toString(16))).join('');
+  };
+  const coul = c=>{ if (!c) return null; if (c.argb) return '#'+String(c.argb).slice(-6); if (c.theme!==undefined){ const hx = THEME[c.theme]; return hx ? (c.tint ? teinte(hx, c.tint) : '#'+hx) : null; } return null; };
+  const dateJour = x.dateJour ? new Date(x.dateJour+'T00:00:00Z') : new Date(), maintenant = new Date();
+  const heure = pad2(maintenant.getHours())+':'+pad2(maintenant.getMinutes());
+  const col = n=>String.fromCharCode(64+n);
+  const valeur = (cell, prof)=>{
+    let v = cell.value; if (v===null || v===undefined) return '';
+    if (v instanceof Date) return v;
+    if (typeof v==='object'){
+      if (v.richText) return v.richText.map(t=>t.text).join('');
+      if ('formula' in v || 'sharedFormula' in v) return evalue(cell.formula || v.formula || '', prof||0);
+      if ('result' in v) return v.result;
+      if ('text' in v) return v.text;
+      return '';
+    }
+    return v;
+  };
+  const evalue = (f, prof)=>{
+    f = String(f||'').replace(/^=/,'').replace(/^\+/,'').trim(); if (prof>6) return '';
+    if (/^TODAY\(\)$/i.test(f)) return dateJour;
+    if (/^TEXT\(NOW\(\),\s*"HH:MM"\)$/i.test(f)) return heure;
+    if (/^[A-Z]+\d+$/.test(f)) return valeur(ws.getCell(f), prof+1);
+    const m = f.match(/^SUM\(([A-Z]+)(\d+)(?::([A-Z]+)(\d+))?\)$/i);
+    if (m){ const c1 = m[1].toUpperCase().charCodeAt(0)-64, r1 = Number(m[2]), c2 = (m[3]||m[1]).toUpperCase().charCodeAt(0)-64, r2 = Number(m[4]||m[2]); let t = 0;
+      for (let r=r1; r<=r2; r++) for (let c=c1; c<=c2; c++){ const v = valeur(ws.getCell(r, c), prof+1); if (typeof v==='number') t += v; } return t; }
+    return '';
+  };
+  const groupe = n=>String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+  const texte = (v, cell)=>{
+    if (v==='' || v===null || v===undefined) return '';
+    const nf = String(cell.numFmt || 'General');
+    if (v instanceof Date) return pad2(v.getUTCDate())+'/'+pad2(v.getUTCMonth()+1)+'/'+v.getUTCFullYear();
+    if (typeof v==='number') return /#,##0/.test(nf) ? groupe(v)+(/_-/.test(nf) ? ' ' : '') : String(v);
+    return String(v);
+  };
+  // cellules fusionnees
+  const fus = {}, couvert = new Set();
+  (ws.model.merges || []).forEach(rg=>{
+    const m = String(rg).match(/^([A-Z]+)(\d+):([A-Z]+)(\d+)$/); if (!m) return;
+    const c1 = m[1].charCodeAt(0)-64, r1 = Number(m[2]), c2 = m[3].charCodeAt(0)-64, r2 = Number(m[4]);
+    fus[r1+','+c1] = { c1, r1, c2, r2 };
+    for (let r=r1; r<=r2; r++) for (let c=c1; c<=c2; c++) if (r!==r1 || c!==c1) couvert.add(r+','+c);
+  });
+  const larg = c=>{ const w = ws.getColumn(c).width; return Math.round((w ? w*7+5 : 64)); }, haut = r=>{ const h = ws.getRow(r).height; return (h || 14.4) * PX_PT; };
+  const bord = (st)=>st && st.style ? '1px solid #000' : 'none';
+  let largeurTot = 0, hauteurTot = 0; for (let c=1; c<=NB_COL; c++) largeurTot += larg(c)*ECH; for (let r=1; r<=NB_LIG; r++) hauteurTot += haut(r)*ECH;
+  let html = '<table style="width:'+largeurTot+'px;border-collapse:collapse;table-layout:fixed;font-family:\'Aptos Narrow\',\'Arial Narrow\',Calibri,\'Liberation Sans Narrow\',Arial,sans-serif;"><colgroup>'
+    + Array.from({ length:NB_COL }, (_, i)=>'<col style="width:'+(larg(i+1)*ECH)+'px">').join('') + '</colgroup>';
+  for (let r=1; r<=NB_LIG; r++){
+    html += '<tr style="height:'+(haut(r)*ECH)+'px">';
+    for (let c=1; c<=NB_COL; c++){
+      if (couvert.has(r+','+c)) continue;
+      const cell = ws.getCell(r, c), m = fus[r+','+c], cs = m ? m.c2-m.c1+1 : 1, rs = m ? m.r2-m.r1+1 : 1;
+      const bd = cell.border || {}, bdD = m ? (ws.getCell(m.r1, m.c2).border || {}) : bd, bdB = m ? (ws.getCell(m.r2, m.c1).border || {}) : bd;
+      const fond = cell.fill && cell.fill.type==='pattern' && cell.fill.pattern==='solid' ? coul(cell.fill.fgColor) : null;
+      const police = cell.font || {}, v = valeur(cell), al = cell.alignment || {};
+      const h = al.horizontal || (typeof v==='number' || v instanceof Date ? 'right' : 'left'), vv = al.vertical==='middle' ? 'middle' : al.vertical==='top' ? 'top' : 'bottom';
+      // comme dans Excel, un texte deborde dans les cases voisines seulement si elles sont vides ; sinon il est coupe
+      const plein = (rr, cc)=>cc>=1 && cc<=NB_COL && !couvert.has(rr+','+cc) && valeur(ws.getCell(rr, cc))!=='';
+      const coupe = (h==='left' && plein(r, c+cs)) || (h==='right' && plein(r, c-1)) || (h==='center' && (plein(r, c+cs) || plein(r, c-1)));
+      html += '<td'+(cs>1?' colspan="'+cs+'"':'')+(rs>1?' rowspan="'+rs+'"':'')+' style="box-sizing:border-box;padding:0 '+(2*ECH)+'px;overflow:'+(coupe?'hidden':'visible')+';white-space:'+(al.wrapText?'normal':'nowrap')+';'
+        + 'text-align:'+(h==='centerContinuous'?'center':h)+';vertical-align:'+vv+';'
+        + 'border-left:'+bord(bd.left)+';border-top:'+bord(bd.top)+';border-right:'+bord(bdD.right)+';border-bottom:'+bord(bdB.bottom)+';'
+        + (fond?'background:'+fond+';':'') + 'font-size:'+((police.size||11)*PX_PT*ECH)+'px;'+(police.bold?'font-weight:700;':'')+'color:'+(coul(police.color) || '#000')+';line-height:1.1;">'
+        + esc(texte(v, cell)) + '</td>';
+    }
+    html += '</tr>';
+  }
+  html += '</table>';
+  await chargerBibliothequesPdf();
+  const cadre = document.createElement('iframe');
+  cadre.setAttribute('aria-hidden', 'true');
+  cadre.style.cssText = 'position:fixed;left:-10000px;top:0;width:900px;height:1200px;border:0;visibility:hidden;';
+  document.body.appendChild(cadre);
+  try{
+    const d = cadre.contentDocument, LP = 794, HP = 1123;     // A4 a 96 dpi
+    d.open(); d.write('<!doctype html><html><head><meta charset="utf-8"></head><body style="margin:0;background:#fff"><div id="page" style="position:relative;width:'+LP+'px;height:'+HP+'px;background:#fff;overflow:hidden;">'
+      + '<div style="position:absolute;left:'+((LP-largeurTot)/2)+'px;top:'+((HP-hauteurTot)/2)+'px;">'+html+'</div></div></body></html>'); d.close();
+    if (d.fonts && d.fonts.ready) { try{ await d.fonts.ready; }catch(e){} }
+    const canvas = await window.html2canvas(d.getElementById('page'), { scale:2.2, backgroundColor:'#ffffff', useCORS:true, logging:false });
+    if (etat.ajoutee) pdf.addPage('a4', 'portrait'); etat.ajoutee = true;
+    pdf.addImage(canvas.toDataURL('image/jpeg', 0.88), 'JPEG', 0, 0, 210, 297, undefined, 'FAST');
+  } finally { cadre.remove(); }
+}
+// types : sous-ensemble de ['protocole','avenant','caution','fiche'] ; pour plusieurs financements, ils se suivent dans un seul PDF
+async function pfGenererPdf(ids, types){
+  await chargerBibliothequesPdf();
+  const { jsPDF } = window.jspdf, pdf = new jsPDF({ unit:'mm', format:'a4', orientation:'portrait', compress:true }), etat = { ajoutee:false, reduites:0 };
+  for (const id of ids){
+    const x = pfContexte(id); if (!x) throw new Error('financement introuvable');
+    for (const t of types){
+      if (t==='fiche') await pfAjouterFicheAuPdf(pdf, x, etat);
+      else await pfAjouterAuPdf(pdf, (await pfGenererDoc(t, id)).blob, etat);
+    }
+  }
+  return { blob: pdf.output('blob'), reduites: etat.reduites };
+}
+const PF_TYPES_DOSSIER = ['protocole','avenant','caution','fiche'];
+const PF_NOMS_PDF = { protocole:'Protocole_accord', avenant:'Avenant', caution:'Convention_cautionnement', fiche:'Fiche_financement' };
+function pfNomPdf(x, type){
+  const nomC = assainirNomFichier(x.nomAff).replace(/\s+/g,'_'), num = String(x.p.numero||x.rang).replace(/[^a-z0-9]+/gi,'_');
+  const ref = { protocole:x.refProto, avenant:x.refAvenant, caution:String(x.refCaution).replace(/\s+/g,'_') }[type];
+  return assainirNomFichier(type ? PF_NOMS_PDF[type]+'_'+nomC+'_'+(ref||num)+'.pdf' : 'Dossier_financement_'+nomC+'_'+num+'.pdf');
+}
+async function pfTelechargerPdf(type, id, btn){
+  const txt = btn ? btn.textContent : ''; if (btn){ btn.disabled = true; btn.textContent = 'Génération…'; }
+  try{
+    if (typeof JSZip==='undefined') throw new Error('la bibliothèque de compression n\'a pas pu se charger (connexion internet requise)');
+    const x = pfContexte(id); if (!x) throw new Error('financement introuvable');
+    const r = await pfGenererPdf([id], type ? [type] : PF_TYPES_DOSSIER), nom = pfNomPdf(x, type);
+    telechargerBlob(r.blob, nom);
+    showToast('PDF téléchargé : '+nom+(r.reduites ? ' — attention : '+r.reduites+' page(s) débordaient et ont été réduites pour tenir sur la feuille' : ''), r.reduites ? '' : 'success');
+  }catch(e){ showToast('Échec : '+(e && e.message ? e.message : e)); }
+  finally{ if (btn){ btn.disabled = false; btn.textContent = txt; } }
+}
+async function pfTelechargerDossiersChoisisPdf(btn){
+  const ids = pfFinsCampagne().filter(l=>(state.pfSel||{})[l.p.id]).map(l=>l.p.id);
+  if (!ids.length){ showToast('Coche au moins un financement.'); return; }
+  const txt = btn ? btn.textContent : ''; if (btn){ btn.disabled = true; btn.textContent = 'Génération…'; }
+  try{
+    if (typeof JSZip==='undefined') throw new Error('la bibliothèque de compression n\'a pas pu se charger (connexion internet requise)');
+    const r = await pfGenererPdf(ids, PF_TYPES_DOSSIER);
+    const camp = (state.campagnes||[]).find(c=>c.id===prefCampagneActive());
+    const nom = assainirNomFichier('Dossiers_financement_'+(camp?camp.nom+'_':'')+new Date().toISOString().slice(0,10)+'_'+ids.length+'_cooperative'+(ids.length>1?'s':'')+'.pdf');
+    telechargerBlob(r.blob, nom); showToast('PDF téléchargé : '+nom+(r.reduites ? ' — attention : '+r.reduites+' page(s) débordaient et ont été réduites' : ''), r.reduites ? '' : 'success');
+  }catch(e){ showToast('Échec : '+(e && e.message ? e.message : e)); }
+  finally{ if (btn){ btn.disabled = false; btn.textContent = txt; } }
+}
 function pfOuvrirDocs(id){ state.modal = { type:'prefDocs', payload:{ id } }; render(); }
 function pfDocsModalHtml(m){
   const x = pfContexte(m.payload.id); if (!x) return '';
@@ -13095,11 +13455,11 @@ function pfDocsModalHtml(m){
     + docs.map(d=>'<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;border:1px solid var(--border);border-radius:10px;padding:10px 12px;margin-bottom:8px;'+(d.dispo?'':'opacity:.6;')+'">'
       + '<div><b>'+esc(d.titre)+'</b><div class="hint" style="margin:2px 0 0">'+esc(d.detail)+'</div>'
       + (d.manques.length ? '<div class="hint" style="margin:3px 0 0;color:var(--warn);">À compléter : '+esc(d.manques.join(', '))+'</div>' : '')+'</div>'
-      + (d.dispo ? '<button class="btn" style="white-space:nowrap;" onclick="pfTelechargerDoc(\''+d.type+'\',\''+escJs(x.p.id)+'\',this)">'+(d.type==='fiche'?'Télécharger Excel':'Télécharger Word')+'</button>' : '')
+      + (d.dispo ? '<span style="display:flex;gap:6px;white-space:nowrap;"><button class="btn btn-primary" onclick="pfTelechargerPdf(\''+d.type+'\',\''+escJs(x.p.id)+'\',this)">PDF</button><button class="btn" onclick="pfTelechargerDoc(\''+d.type+'\',\''+escJs(x.p.id)+'\',this)">'+(d.type==='fiche'?'Excel':'Word')+'</button></span>' : '')
       + '</div>').join('')
     + '</div><div class="actions">'
     + (manque ? '<button class="btn" onclick="prefOuvrir(\''+escJs(x.coop.id)+'\',\''+escJs(x.p.id)+'\')">Compléter les informations</button>' : '')
-    + '<button class="btn" onclick="pfVoirDossier(\''+escJs(x.coop.id)+'\')">Voir le dossier Préfinancement</button><button class="btn" onclick="closeModal()">Fermer</button><button class="btn" onclick="pfTelechargerDossierUnique(\''+escJs(x.p.id)+'\',this)" title="Protocole + avenant + convention + fiche de financement (en Word) dans un seul fichier ; la fiche Excel est téléchargée en plus, à part">📄 Un seul fichier (Word)</button><button class="btn btn-primary" onclick="pfTelechargerPack(\''+escJs(x.p.id)+'\',this)">📦 Tout télécharger (ZIP)</button></div></div></div>';
+    + '<button class="btn" onclick="pfVoirDossier(\''+escJs(x.coop.id)+'\')">Voir le dossier Préfinancement</button><button class="btn" onclick="closeModal()">Fermer</button><button class="btn" onclick="pfTelechargerPack(\''+escJs(x.p.id)+'\',this)" title="Les quatre documents séparés (Word, fiche en Excel) dans un ZIP">📦 ZIP (Word + Excel)</button><button class="btn" onclick="pfTelechargerDossierUnique(\''+escJs(x.p.id)+'\',this)" title="Protocole + avenant + convention + fiche de financement (en Word) dans un seul fichier ; la fiche Excel est téléchargée en plus, à part">📄 Un seul fichier (Word)</button><button class="btn btn-primary" onclick="pfTelechargerPdf(\'\',\''+escJs(x.p.id)+'\',this)" title="Protocole + avenant + convention + fiche de financement dans un seul PDF, prêt à imprimer">📄 Dossier complet en PDF</button></div></div></div>';
 }
 
 // ---- Champs d'identite (formulaire d'un financement et suivi de la cooperative) ----
