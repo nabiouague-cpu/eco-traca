@@ -6036,7 +6036,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-09-875';
+const APP_VERSION = '2026-12-09-876';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -12975,11 +12975,60 @@ async function pfTelechargerPack(id, btn){
   }catch(e){ showToast('Échec : '+(e && e.message ? e.message : e)); }
   finally{ if (btn){ btn.disabled = false; btn.textContent = txt; } }
 }
-// Un seul fichier Word pour un ou plusieurs financements : pour chacun, le protocole, l'avenant et la convention de cautionnement, dans cet ordre.
-// (La fiche de financement est un tableau Excel : elle reste un fichier a part.)
+// Fiche de financement des achats en WORD (mêmes informations que la fiche Excel : fournisseur, financement, clauses, paiement, récapitulatif,
+// identité de la personne qui récupère le chèque) : c'est elle qui est jointe au dossier en un seul fichier ; la fiche Excel reste téléchargeable à part.
+async function pfFicheWord(x){
+  const lib = await chargerBibliothequeDocx();
+  const { Document, Packer, Paragraph, TextRun, Table, TableRow, TableCell, WidthType, AlignmentType, BorderStyle, ShadingType, VerticalAlign } = lib;
+  const FONT = 'Arial', p = x.p, coop = x.coop, b = x.benef, sg = x.sig, V = v=>String(v||'').trim() || PF_TRAIT;
+  const T = (t, o)=>new TextRun(Object.assign({ text:String(t==null?'':t), font:FONT, size:20 }, o||{}));
+  const par = (runs, o)=>new Paragraph(Object.assign({ children:Array.isArray(runs)?runs:[runs], spacing:{ before:0, after:60 } }, o||{}));
+  const trait = { style:BorderStyle.SINGLE, size:4, color:'7F7F7F' }, bordures = { top:trait, bottom:trait, left:trait, right:trait };
+  const W = 9638, LAB = 3300, VAL = W-LAB;
+  const cell = (children, w, o)=>new TableCell(Object.assign({ width:{ size:w, type:WidthType.DXA }, borders:bordures, verticalAlign:VerticalAlign.CENTER, margins:{ top:22, bottom:22, left:100, right:100 }, children }, o||{}));
+  const titre = t=>new TableRow({ cantSplit:true, children:[ cell([ par(T(t, { bold:true, color:'FFFFFF' }), { spacing:{ before:0, after:0 } }) ], W, { columnSpan:2, shading:{ type:ShadingType.CLEAR, fill:'092A38', color:'auto' } }) ] });
+  const lig = (lab, val, o)=>new TableRow({ cantSplit:true, children:[
+    cell([ par(T(lab, { bold:true }), { spacing:{ before:0, after:0 } }) ], LAB, { shading:{ type:ShadingType.CLEAR, fill:'EDEDED', color:'auto' } }),
+    cell([ par(T(val, o||{}), { spacing:{ before:0, after:0 } }) ], VAL) ] });
+  const tab = rows=>new Table({ width:{ size:W, type:WidthType.DXA }, columnWidths:[LAB, VAL], rows });
+  const esp = ()=>par(T('', { size:10 }), { spacing:{ before:0, after:60 } });
+  const typeAv = (PREF_TYPES[p.type_avance]||'Avance revolving');
+  const reglement = (p.mode_reglement==='virement' ? 'VIREMENT' : 'CHÈQUE')+(p.reference ? ' N° '+p.reference : ' N° '+PF_TRAIT);
+  const identite = [
+    lig('Nom et prénoms', V(b.nom)), lig('Qualité / fonction', V(b.fonction)), lig('N° de la CNI', V(b.cni)),
+    lig('Date et lieu de naissance', (b.naissance ? pfDateFr(b.naissance) : PF_TRAIT)+' à '+V(b.lieu)), lig('Nationalité', V(b.nationalite)),
+    lig('Profession', V(b.profession)), lig('Domicile', V(b.domicile)) ];
+  const enfants = [
+    par(T('ECORIGINE SA', { bold:true, size:30 }), { alignment:AlignmentType.CENTER, spacing:{ before:0, after:20 } }),
+    par(T('(S.A avec Administrateur Général) · TEL : +225 27 24 3 07070', { size:18 }), { alignment:AlignmentType.CENTER, spacing:{ before:0, after:160 } }),
+    par(T('FICHE DE FINANCEMENT DES ACHATS', { bold:true, size:28 }), { alignment:AlignmentType.CENTER, spacing:{ before:0, after:40 } }),
+    par(T('Date : '+pfDateFr(x.dateJour), { size:20 }), { alignment:AlignmentType.CENTER, spacing:{ before:0, after:200 } }),
+    tab([ titre('FOURNISSEUR ET FINANCEMENT'), lig('Code', V(coop.ccc_num || coop.code)), lig('Raison sociale', V(coop.nom)), lig('Adresse', V(coop.ville || coop.siege_social)), lig('Type de cacao', prefTypeCacao(coop)),
+      lig('N° de la fiche de financement', V(p.numero)), lig('Date du financement', pfDateFr(x.dateJour)) ]), esp(),
+    tab([ titre('CLAUSES — RÉPARTITION DU FINANCEMENT'), lig('Type d\'avance', typeAv), lig('Terme (période)', V(p.terme)), lig('Mode de remboursement', V(p.mode_remboursement)) ]), esp(),
+    tab([ titre('MODALITÉS DE PAIEMENT'), lig('Type de financement', typeAv.replace('Avance ','').replace(/^./, c=>c.toUpperCase())), lig('Date', pfDateFr(x.dateJour)),
+      lig('Montant (FCFA)', prefFmt(x.montant), { bold:true }), lig('Libellé (bénéficiaire du chèque)', V(b.nom || p.beneficiaire)) ]), esp(),
+    tab([ titre('RÉCAPITULATIF'), lig('Banque', V(p.banque)), lig('Chèque / virement', reglement), lig('Montant total (FCFA)', prefFmt(x.montant), { bold:true }),
+      lig('Pour le compte de', V(coop.nom)), lig('Soit (en lettres)', prefMontantEnLettres(x.montant)), lig('Remboursement', 'Ce montant sera récupéré sur le montant intégral des chargements à venir') ]), esp(),
+    tab([ titre('IDENTITÉ DE LA PERSONNE QUI RÉCUPÈRE LE CHÈQUE'+(b.meme ? ' (signataire de la coopérative)' : ' (mandataire)')) ].concat(identite)), esp()
+  ];
+  if (!b.meme){
+    enfants.push(tab([ titre('SIGNATAIRE DE LA COOPÉRATIVE'), lig('Nom et prénoms', V(sg.nom)), lig('Fonction', V(sg.fonction)), lig('N° de la CNI', V(sg.cni)) ]), esp());
+  }
+  enfants.push(par([ T('Bénéficiaire (signature)', { bold:true }) ], { spacing:{ before:120, after:240 } }), par([ T('Administrateur Général', { bold:true }) ], { alignment:AlignmentType.RIGHT, spacing:{ before:0, after:0 } }));
+  const doc = new Document({ creator:'ORIGEN · ECORIGINE', styles:{ default:{ document:{ run:{ font:FONT, size:20 } } } },
+    sections:[{ properties:{ page:{ size:{ width:11906, height:16838 }, margin:{ top:700, bottom:700, left:1134, right:1134 } } }, children:enfants }] });
+  return await Packer.toBlob(doc);
+}
+// Un seul fichier Word pour un ou plusieurs financements : pour chacun, le protocole, l'avenant, la convention de cautionnement et la fiche de financement (version Word), dans cet ordre.
+// (La fiche Excel reste téléchargeable à part, pour la convertir en PDF si besoin.)
 async function pfGenererDossierUnique(ids){
   const liste = [];
-  for (const id of ids) for (const t of ['protocole','avenant','caution']){ const r = await pfGenererDoc(t, id); liste.push(await r.blob.arrayBuffer()); }
+  for (const id of ids){
+    for (const t of ['protocole','avenant','caution']){ const r = await pfGenererDoc(t, id); liste.push(await r.blob.arrayBuffer()); }
+    const x = pfContexte(id); if (!x) throw new Error('financement introuvable');
+    liste.push(await (await pfFicheWord(x)).arrayBuffer());
+  }
   const octets = await pfFusionnerDocx(liste);
   return new Blob([octets], { type:'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
 }
@@ -12990,7 +13039,10 @@ async function pfTelechargerDossierUnique(id, btn){
     const x = pfContexte(id); if (!x) throw new Error('financement introuvable');
     const blob = await pfGenererDossierUnique([id]);
     const nom = assainirNomFichier('Dossier_financement_'+x.nomAff.replace(/\s+/g,'_')+'_'+String(x.p.numero||x.rang).replace(/[^a-z0-9]+/gi,'_')+'.docx');
-    telechargerBlob(blob, nom); showToast('Dossier en un seul fichier téléchargé : '+nom, 'success');
+    telechargerBlob(blob, nom);
+    // la fiche Excel part en même temps, séparément (pour pouvoir la convertir en PDF)
+    const fx = await pfGenererDoc('fiche', id); await new Promise(r=>setTimeout(r, 700)); telechargerBlob(fx.blob, fx.nom);
+    showToast('Dossier complet téléchargé : '+nom+' (+ la fiche Excel à part)', 'success');
   }catch(e){ showToast('Échec : '+(e && e.message ? e.message : e)); }
   finally{ if (btn){ btn.disabled = false; btn.textContent = txt; } }
 }
@@ -13011,7 +13063,7 @@ function pfSelTout(on){ state.pfSel = {}; if (on) pfFinsCampagne().forEach(l=>{ 
 function pfDossiersModalHtml(m){
   const fins = pfFinsCampagne(), sel = state.pfSel || {};
   return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal wide"><h3>Dossiers de financement en un seul fichier</h3>'
-    + '<p class="hint">Coche les financements : le fichier Word contiendra, pour chacun, le protocole, l\'avenant et la convention de cautionnement, les uns à la suite des autres (chaque document garde sa mise en page et repart à la page 1). La fiche Excel reste un fichier à part.</p>'
+    + '<p class="hint">Coche les financements : le fichier Word contiendra, pour chacun, le protocole, l\'avenant, la convention de cautionnement et la fiche de financement (en Word), les uns à la suite des autres (chaque document garde sa mise en page et repart à la page 1). La fiche Excel reste téléchargeable à part depuis « Documents à signer ».</p>'
     + '<p class="hint" style="margin:0 0 8px"><a href="#" onclick="pfSelTout(true);return false;">Tout cocher</a> · <a href="#" onclick="pfSelTout(false);return false;">Tout décocher</a></p>'
     + '<div style="max-height:56vh;overflow:auto;">'
     + fins.map(l=>'<label style="display:flex;align-items:center;gap:10px;border:1px solid var(--border);border-radius:10px;padding:9px 12px;margin-bottom:6px;cursor:pointer;">'
@@ -13047,7 +13099,7 @@ function pfDocsModalHtml(m){
       + '</div>').join('')
     + '</div><div class="actions">'
     + (manque ? '<button class="btn" onclick="prefOuvrir(\''+escJs(x.coop.id)+'\',\''+escJs(x.p.id)+'\')">Compléter les informations</button>' : '')
-    + '<button class="btn" onclick="pfVoirDossier(\''+escJs(x.coop.id)+'\')">Voir le dossier Préfinancement</button><button class="btn" onclick="pfRangerDepuisModal(\''+escJs(x.p.id)+'\',this)">🗂 Ranger dans le dossier</button><button class="btn" onclick="closeModal()">Fermer</button><button class="btn" onclick="pfTelechargerDossierUnique(\''+escJs(x.p.id)+'\',this)" title="Protocole + avenant + convention dans un seul fichier Word (la fiche Excel reste à part)">📄 Un seul fichier (Word)</button><button class="btn btn-primary" onclick="pfTelechargerPack(\''+escJs(x.p.id)+'\',this)">📦 Tout télécharger (ZIP)</button></div></div></div>';
+    + '<button class="btn" onclick="pfVoirDossier(\''+escJs(x.coop.id)+'\')">Voir le dossier Préfinancement</button><button class="btn" onclick="closeModal()">Fermer</button><button class="btn" onclick="pfTelechargerDossierUnique(\''+escJs(x.p.id)+'\',this)" title="Protocole + avenant + convention + fiche de financement (en Word) dans un seul fichier ; la fiche Excel est téléchargée en plus, à part">📄 Un seul fichier (Word)</button><button class="btn btn-primary" onclick="pfTelechargerPack(\''+escJs(x.p.id)+'\',this)">📦 Tout télécharger (ZIP)</button></div></div></div>';
 }
 
 // ---- Champs d'identite (formulaire d'un financement et suivi de la cooperative) ----
