@@ -6036,7 +6036,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-09-873';
+const APP_VERSION = '2026-12-09-874';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -12170,7 +12170,7 @@ async function prefImportConfirmer(){
 
 // ---- Saisie d'une avance ----
 // Reprise automatique : au nouveau financement d'une coopérative déjà financée (toutes campagnes), on reprend les informations de son DERNIER financement :
-// type d'avance, terme, mode de remboursement, banque, mode de règlement, bénéficiaire et identité du mandataire. Jamais le montant, la date, le n° de chèque, le n° de fiche ni le tonnage.
+// type d'avance, terme, mode de remboursement, bénéficiaire et identité du mandataire (celle du dernier financement fait à un mandataire). Jamais la banque, le montant, la date, le n° de chèque, le n° de fiche ni le tonnage.
 // Le signataire de la coopérative est déjà mémorisé à part (table prefinancement_coop) et se remplit tout seul.
 const PREF_DEFAUTS = { type_avance:'revolving', terme:'OD', mode_remboursement:'Valeur total du poids net livré', banque:'', mode_reglement:'cheque', beneficiaire:'', benef_meme_signataire:null,
   benef_fonction:'', benef_cni:'', benef_naissance:'', benef_lieu_naissance:'', benef_nationalite:'', benef_profession:'', benef_domicile:'' };
@@ -12181,19 +12181,27 @@ function prefDernierFinancement(coopId){
 }
 function prefReprise(coopId){
   const d = coopId ? prefDernierFinancement(coopId) : null;
-  if (!d) return { champs: Object.assign({}, PREF_DEFAUTS), source: null };
-  const coop = coopById(coopId) || {}, b = pfBeneficiaire(d, pfSignataire(coop, prefInfoCoop(coopId)));
+  if (!d) return { champs: Object.assign({}, PREF_DEFAUTS), source: null, sourceMandataire: null };
+  const coop = coopById(coopId) || {}, sig = pfSignataire(coop, prefInfoCoop(coopId)), b = pfBeneficiaire(d, sig);
   const v = (x, def)=>{ const t = x==null ? '' : String(x).trim(); return t || def; };
-  return { source: d, champs: {
+  // Identité du mandataire : celle du dernier financement où quelqu'un d'autre que le signataire a récupéré le chèque (même si le dernier financement était fait au signataire).
+  const lm = (state.prefinancements||[]).filter(x=>x.cooperative_id===coopId && !pfBeneficiaire(x, sig).meme)
+    .sort((x,y)=>String(x.date_financement||'').localeCompare(String(y.date_financement||'')) || String(x.created_at||'').localeCompare(String(y.created_at||''))).pop() || null;
+  return { source: d, sourceMandataire: lm, champs: {
     type_avance: v(d.type_avance, PREF_DEFAUTS.type_avance), terme: v(d.terme, PREF_DEFAUTS.terme), mode_remboursement: v(d.mode_remboursement, PREF_DEFAUTS.mode_remboursement),
-    banque: v(d.banque,''), mode_reglement: d.mode_reglement==='virement' ? 'virement' : 'cheque', beneficiaire: v(d.beneficiaire,''), benef_meme_signataire: b.meme,
-    benef_fonction: b.meme ? '' : v(d.benef_fonction,''), benef_cni: b.meme ? '' : v(d.benef_cni,''), benef_naissance: b.meme ? '' : (d.benef_naissance||''),
-    benef_lieu_naissance: b.meme ? '' : v(d.benef_lieu_naissance,''), benef_nationalite: b.meme ? '' : v(d.benef_nationalite,''),
-    benef_profession: b.meme ? '' : v(d.benef_profession,''), benef_domicile: b.meme ? '' : v(d.benef_domicile,'') } };
+    banque: '', mode_reglement: PREF_DEFAUTS.mode_reglement, beneficiaire: v(d.beneficiaire,''), benef_meme_signataire: b.meme,
+    benef_fonction: lm ? v(lm.benef_fonction,'') : '', benef_cni: lm ? v(lm.benef_cni,'') : '', benef_naissance: lm ? (lm.benef_naissance||'') : '',
+    benef_lieu_naissance: lm ? v(lm.benef_lieu_naissance,'') : '', benef_nationalite: lm ? v(lm.benef_nationalite,'') : '',
+    benef_profession: lm ? v(lm.benef_profession,'') : '', benef_domicile: lm ? v(lm.benef_domicile,'') : '' } };
 }
 function prefRepriseTexte(coopId){
-  const r = prefReprise(coopId); if (!r.source) return '';
-  return '✓ Informations reprises du dernier financement de cette coopérative ('+esc(r.source.numero||'sans n°')+' du '+prefFmtDate(r.source.date_financement)+') : banque, règlement, bénéficiaire, terme, mode de remboursement. Modifie ce qui change : la prochaine fois, c\'est cette version qui sera reprise.';
+  const r = prefReprise(coopId), coop = coopById(coopId) || {}, sig = pfSignataire(coop, prefInfoCoop(coopId));
+  if (!r.source && !sig.nom) return '';
+  const l = [];
+  if (sig.nom) l.push('signataire de la coopérative ('+esc(sig.nom)+')');
+  if (r.sourceMandataire) l.push('mandataire ('+esc(r.sourceMandataire.beneficiaire||'')+', financement du '+prefFmtDate(r.sourceMandataire.date_financement)+')');
+  if (r.source) l.push('bénéficiaire, terme et mode de remboursement du dernier financement ('+esc(r.source.numero||'sans n°')+')');
+  return '✓ Déjà enregistrés pour cette coopérative et repris ici : '+l.join(', ')+'. Modifie ce qui change : la prochaine fois, c\'est cette version qui sera reprise.';
 }
 function prefOuvrir(coopId, id){
   const p = id ? (state.prefinancements||[]).find(x=>x.id===id) : null;
@@ -13074,7 +13082,7 @@ function prefFormCoop(coopId){
   // Nouveau financement : reprise des informations du dernier financement de cette coopérative (pas lors de la modification d'un financement existant).
   if (state.modal && state.modal.payload && !state.modal.payload.id){
     const c = prefReprise(coopId).champs;
-    mettre('pf_type', c.type_avance); mettre('pf_terme', c.terme); mettre('pf_remb', c.mode_remboursement); mettre('pf_banque', c.banque); mettre('pf_mode', c.mode_reglement); mettre('pf_benef', c.beneficiaire);
+    mettre('pf_type', c.type_avance); mettre('pf_terme', c.terme); mettre('pf_remb', c.mode_remboursement); mettre('pf_benef', c.beneficiaire);
     mettre('pf_bfonction', c.benef_fonction); mettre('pf_bcni', c.benef_cni); mettre('pf_bnaiss', c.benef_naissance); mettre('pf_blieu', c.benef_lieu_naissance);
     mettre('pf_bnat', c.benef_nationalite); mettre('pf_bprof', c.benef_profession); mettre('pf_bdom', c.benef_domicile);
     const mm = document.querySelector('#modal-fields [name="pf_meme"]'), au = document.getElementById('pf-benef-autre');
