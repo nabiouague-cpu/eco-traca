@@ -384,6 +384,14 @@
   .conn-banniere td.vide{color:#8aa394;}
   .conn-banniere tfoot td{background:#F3FAF5;font-weight:700;border-top:1px solid #BFE0CB;}
   .conn-banniere .cb-plus{margin-top:8px;font-size:12px;}
+  .conn-banniere.pref-alerte{border-color:#C77D1A;background:#FFF6E8;color:#5A3A06;}
+  .conn-banniere.pref-alerte .cb-tete:hover{background:#FDEBD0;}
+  .conn-banniere.pref-alerte .cb-puce{border-color:#C77D1A;color:#5A3A06;}
+  .conn-banniere.pref-alerte .cb-scroll{border-color:#EBCB9B;}
+  .conn-banniere.pref-alerte thead th{background:#FDF1DE;color:#5A3A06;}
+  .conn-banniere.pref-alerte td{border-bottom-color:#F5E3C6;}
+  .conn-banniere.pref-alerte tbody tr:hover td{background:#FFFAF2;}
+  .conn-banniere.pref-alerte tfoot td{background:#FDF1DE;border-top-color:#EBCB9B;}
   .achats-note{padding:8px 20px;font-size:12px;color:var(--ink-soft);border-bottom:1px solid var(--border);background:var(--surface);}
   .stock-dossier-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 20px;border-bottom:1px solid var(--border);background:var(--surface-2);}
   .stock-dossier-bar b{font-size:14px;} .stock-dossier-bar .hint{margin-left:8px;}
@@ -6036,7 +6044,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-09-877';
+const APP_VERSION = '2026-12-09-878';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -17913,6 +17921,72 @@ function connPortDest(v, a){
   const site = u ? (state.sitesUsinage||[]).find(x=>x.code && u.indexOf(String(x.code).toUpperCase())===0) : null;
   if (site && site.ville) return site.ville;
   return ({ '1':'Abidjan', '2':'San-Pédro' })[String(v.dest_port||'')] || '';
+}
+// ---- Alerte « préfinancement » : un camion d'une coopérative préfinancée est pesé (poids net payé connu) ----
+// Deux cas : (1) « à déduire » : une avance antérieure reste due et rien n'a été déduit sur ce camion ;
+// (2) « à payer » : l'avance a été déduite AUTOMATIQUEMENT et il reste un solde à régler à la coopérative (chèque).
+// « Voir » ouvre le formulaire de paiement du camion, avec la retenue déjà proposée (jamais une avance plus récente que la livraison).
+function prefAlerteLuTout(){ try{ return JSON.parse(localStorage.getItem('origen_pref_alerte_vu')||'{}')||{}; }catch(e){ return {}; } }
+function prefAlerteListe(){
+  if (!state.prefCharge || !(state.prefinancements||[]).length) return [];
+  const coops = new Set((state.prefinancements||[]).map(p=>p.cooperative_id)), vu = prefAlerteLuTout(), res = [];
+  (state.achats||[]).forEach(a=>{
+    try{
+      if (!coops.has(a.cooperative_id) || a.refoulee || !(Number(a.poids_net_produit)>0) || clientPayeCoop(a)) return;
+      const m = calcMontantPaiement(a); if (!m || !(m.montant>0)) return;
+      const ctx = prefRembContexte(a); if (!ctx) return;
+      const sd = soldeAchat(a), fige = aPayerFige(a.id), valeur = Math.round(fige!==null ? fige : m.montant);
+      let ligne = null;
+      if (!a.pref_remb_mode){
+        const dispo = ctx.avances.filter(x=>x.avant && x.reste>0).reduce((t,x)=>t+x.reste,0);
+        if (dispo>0){ const ded = Math.min(dispo, valeur); ligne = { type:'deduire', achat:a, valeur, deduit:ded, aPayer:valeur-ded-(sd?sd.paye-(Number(a.pref_remb_montant)||0):0), montant:ded }; }
+      } else if (a.pref_remb_mode!=='aucun' && sd && sd.reste>0 && paiementsDeAchat(a.id).some(x=>/_auto$/.test(String(x.id||'')))){
+        ligne = { type:'payer', achat:a, valeur, deduit:Number(a.pref_remb_montant)||0, aPayer:sd.reste, montant:Number(a.pref_remb_montant)||0 };
+      }
+      if (!ligne) return;
+      ligne.cle = ligne.type+':'+Math.round(ligne.montant)+':'+Math.round(ligne.aPayer);
+      if (vu[a.id]===ligne.cle) return;
+      res.push(ligne);
+    }catch(e){}
+  });
+  return res.sort((x,y)=>String(y.achat.date||'').localeCompare(String(x.achat.date||'')));
+}
+function prefAlerteBasculer(){
+  state.prefAlerteFerme = !state.prefAlerteFerme;
+  const c = document.getElementById('prefAlerteCorps'), p = document.getElementById('prefAlertePuce');
+  if (c) c.style.display = state.prefAlerteFerme ? 'none' : '';
+  if (p) p.classList.toggle('ouvert', !state.prefAlerteFerme);
+}
+function prefAlerteMarquerVus(){
+  const vu = prefAlerteLuTout(); prefAlerteListe().forEach(l=>{ vu[l.achat.id] = l.cle; });
+  try{ localStorage.setItem('origen_pref_alerte_vu', JSON.stringify(vu)); }catch(e){}
+  render();
+}
+function prefAlerteVoir(achatId){ ouvrirPaiement(achatId).catch(e=>showToast('Ouverture impossible : '+(e&&e.message?e.message:e))); }
+function prefAlerteBanniereHtml(){
+  const liste = prefAlerteListe();
+  state._prefAlerteCle = liste.map(l=>l.achat.id+'|'+l.cle).join(';');
+  if (!liste.length) return '';
+  const ferme = !!state.prefAlerteFerme, MAX = 15, vus = liste.slice(0, MAX);
+  const nomCoop = a=>{ const c = typeof coopById==='function' ? coopById(a.cooperative_id) : null; return c ? c.nom : ''; };
+  const nbD = liste.filter(l=>l.type==='deduire').length, nbP = liste.length-nbD;
+  const titre = '💰 '+liste.length+' camion'+(liste.length>1?'s':'')+' de coopérative préfinancée à traiter'
+    + (nbD ? ' · '+nbD+' avance'+(nbD>1?'s':'')+' à déduire' : '') + (nbP ? ' · '+nbP+' chèque'+(nbP>1?'s':'')+' à payer' : '');
+  const lignes = vus.map(l=>{ const a = l.achat;
+    return '<tr><td class="code">'+esc(a.connaissement||'')+'</td><td>'+esc(nomCoop(a))+'</td><td class="nw">'+esc(String(a.date||'').slice(0,10))+'</td>'
+      + '<td class="num">'+fmtKg(a.poids_net_produit)+'</td><td class="num">'+fmtNum(l.valeur)+'</td>'
+      + '<td class="num">'+(l.type==='deduire' ? '<b>'+fmtNum(l.deduit)+'</b> <span class="hint">à déduire</span>' : fmtNum(l.deduit)+' <span class="hint">déduit (auto)</span>')+'</td>'
+      + '<td class="num"><b>'+fmtNum(Math.max(0,l.aPayer))+'</b></td>'
+      + '<td><button class="btn btn-primary btn-compact" onclick="prefAlerteVoir(\''+escJs(a.id)+'\')">'+(l.type==='deduire'?'Déduire':'Voir')+'</button></td></tr>'; }).join('');
+  return '<div class="conn-banniere pref-alerte">'
+    + '<div class="cb-tete" role="button" tabindex="0" title="Cliquer pour afficher ou masquer le détail" onclick="prefAlerteBasculer()" onkeydown="if(event.key===\'Enter\'||event.key===\' \'){event.preventDefault();prefAlerteBasculer()}">'
+    + '<span>'+esc(titre)+'</span>'
+    + '<span class="cb-droite"><button class="btn btn-primary btn-compact" onclick="event.stopPropagation();prefAlerteMarquerVus()">J\'ai vu</button><span class="cb-puce'+(ferme?'':' ouvert')+'" id="prefAlertePuce">▾</span></span></div>'
+    + '<div class="cb-corps" id="prefAlerteCorps"'+(ferme?' style="display:none"':'')+'>'
+    + '<div class="hint" style="margin:0 0 8px">Camions pesés à l\'usine. Seules les avances antérieures à la livraison sont déduites ; une avance plus récente ne l\'est jamais.</div>'
+    + '<div class="cb-scroll"><table><thead><tr><th>Connaissement</th><th>Coopérative</th><th>Date</th><th class="num">Poids net payé (kg)</th><th class="num">Valeur du camion (F)</th><th class="num">Avance (F)</th><th class="num">Chèque à payer (F)</th><th></th></tr></thead><tbody>'+lignes+'</tbody></table></div>'
+    + (liste.length>MAX ? '<div class="cb-plus">… et '+(liste.length-MAX)+' autre'+(liste.length-MAX>1?'s':'')+' (traiter les premiers fait apparaître les suivants).</div>' : '')
+    + '</div></div>';
 }
 function connBanniereHtml(){
   const liste = state.connNouveaux || []; if (!liste.length) return '';
@@ -38457,6 +38531,7 @@ async function imputerRevolvingAuto(silencieux){
     }
   }catch(e){ console.warn('imputerRevolvingAuto', e); }
   finally{ _revolvingAutoEnCours = false; }
+  try{ const k0 = state._prefAlerteCle; const l0 = prefAlerteListe(); const k1 = l0.map(l=>l.achat.id+'|'+l.cle).join(';'); if (!faits.length && !silencieux && k1!==(k0||'')) render(); }catch(e){}
   if (faits.length){
     const txt = faits.map(f=>{ const co = coopById(f.achat.cooperative_id); return (co ? (co.nom_complet||co.nom) : '')+' · '+(f.achat.connaissement||'')+' : '+fmtNum(f.retenu)+' FCFA retenus sur l\'avance'+(f.surplus>0 ? ', '+fmtNum(f.surplus)+' FCFA restent à payer par chèque' : ', aucun chèque')+' — reste dû sur l\'avance : '+fmtNum(f.resteAvance)+' FCFA'; }).join(' · ');
     showToast('Avance revolving imputée automatiquement : '+txt, 'success');
@@ -41881,7 +41956,7 @@ function _renderBrut(){
     + ocRechercheHtml();
 
   html += '<div class="wrap">';
-  html += connBanniereHtml(); // bannière « coopératives à classer » retirée : Nabi n'utilise pas ce classement manuel (coopClasserBanniereHtml reste définie, juste plus appelée)
+  html += connBanniereHtml(); html += prefAlerteBanniereHtml(); // bannière « coopératives à classer » retirée : Nabi n'utilise pas ce classement manuel (coopClasserBanniereHtml reste définie, juste plus appelée)
 
   if (window.self !== window.top){
     html += '<div class="error-banner" style="align-items:flex-start;background:#3D2115;color:#FBEEDA;border-color:#9A6512;">'
