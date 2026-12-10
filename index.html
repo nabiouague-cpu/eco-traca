@@ -6044,7 +6044,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-10-884';
+const APP_VERSION = '2026-12-10-885';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -33839,6 +33839,15 @@ function dgCoopDe(texte){
   if (second >= best.sc - 1e-9) return { ambigu:true };
   return best.c;
 }
+// Nom de coopérative porté par le NOM DU FICHIER lui-même (« POLYGONE ESPOIR de BEOUA.geojson » → ESPOIR DE BEOUA) : les mots de type (polygone, registre, gmr…) sont retirés aux deux bouts
+function dgNomDeFichier(nom){
+  const mots = String(nom||'').replace(/\.(xlsx|xlsm|geojson|json|kml|kmz|gpx|zip|csv|shp)$/i,'').split(/[\s_\-]+/).filter(Boolean);
+  const type = /^(polygones?|polygons?|registres?|gmr|ra|base|finale?|geolocalisations?|ancien|old|new|nouveau|copie|final|valide|ok|simplifiee?|\d+|v\d+|\(\d+\))$/i, nrm = w=>w.normalize('NFD').replace(/[̀-ͯ]/g,'');
+  while (mots.length && type.test(nrm(mots[0]))) mots.shift();
+  while (mots.length && type.test(nrm(mots[mots.length-1]))) mots.pop();
+  const r = mots.join(' ').trim().toUpperCase();
+  return dgTok(r).length ? r : '';
+}
 function dgCoopDeFichier(f){
   const nom = dgCoopDe(f.nom); if (nom && !nom.ambigu) return nom; if (nom && nom.ambigu) return null;
   const dos = (f.dossiers||[]).slice().reverse();
@@ -33953,7 +33962,16 @@ async function dgLire(input){
   const G = new Map(), inconnus = [];
   const poser = (f, coop)=>{ const k = coop ? 'c:'+coop.id : null; if (!k){ inconnus.push(f); return; } if (!G.has(k)) G.set(k, { coop, nom:coop.nom, files:[], hc:false, inclure:true }); G.get(k).files.push(f); };
   const sans = [];
-  ent.forEach(f=>{ const c = dgCoopDeFichier(f); if (c) poser(f, c); else sans.push(f); });
+  // Le nom du fichier décide d'abord : une coopérative de la base, sinon une NOUVELLE coopérative au nom écrit dans le fichier (un dossier qui en contient plusieurs ne les fond plus en une seule).
+  // Le nom du dossier ne sert que pour les fichiers qui n'ont aucun nom propre (« REGISTRE.xlsx »).
+  const poserNom = (f, nom)=>{ const cp = carteCoopParNom(nom); if (cp){ poser(f, cp); return; } const k = 'n:'+dgCompact(nom); if (!G.has(k)) G.set(k, { coop:null, nom, files:[], hc:false, inclure:true }); G.get(k).files.push(f); };
+  ent.forEach(f=>{
+    const n = dgCoopDe(f.nom);
+    if (n && !n.ambigu){ poser(f, n); return; }
+    const propre = n && n.ambigu ? '' : dgNomDeFichier(f.nom);
+    if (propre){ poserNom(f, propre); return; }
+    const c = dgCoopDeFichier(f); if (c) poser(f, c); else sans.push(f);
+  });
   sans.forEach(f=>{                                                                    // même dossier que des fichiers reconnus, tous de la même coopérative
     const d = f.dossiers.join('/'), memes = new Set(); G.forEach((g,k)=>{ if (g.files.some(x=>x.dossiers.join('/')===d && d)) memes.add(k); });
     if (memes.size===1) G.get(Array.from(memes)[0]).files.push(f); else inconnus.push(f);
