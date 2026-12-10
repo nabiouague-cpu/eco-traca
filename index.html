@@ -6044,7 +6044,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-10-882';
+const APP_VERSION = '2026-12-10-883';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -12234,6 +12234,23 @@ function prefTonnageAuto(){
   if (!t.dataset.manuel){ const a = prefTonnageDe(m.value); t.value = a==null ? '' : a; }
   if (i) i.innerHTML = prefTonnageInfo(m.value);
 }
+// ===== Création rapide d'une coopérative qui n'est pas encore dans la base : nom (+ n° CCC si on l'a), fiche à compléter plus tard =====
+async function coopCreerRapide(apres){
+  const nom = (prompt('Nom de la coopérative à ajouter :')||'').trim(); if (!nom) return;
+  const dej = carteCoopParNom(nom); if (dej){ showToast('« '+dej.nom+' » existe déjà : elle est choisie.'); if (apres) apres(dej); return; }
+  const ccc = (prompt('N° CCC de « '+nom+' » (facultatif : laisse vide si tu ne l\'as pas encore) :')||'').trim().toUpperCase().replace(/\s+/g,'');
+  const memeCcc = ccc ? coopParCcc(ccc) : null; if (memeCcc){ showToast('Ce n° CCC est déjà celui de « '+memeCcc.nom+' » : elle est choisie.'); if (apres) apres(memeCcc); return; }
+  const ligne = { id:genId('coop'), nom, nom_complet:nom, ccc_num:ccc||null, type:'cooperative', statut:'Non certifiée', certifications:'', fiche_a_completer:true, trace_par_ecorigine:false, verifiee:false, a_classer:false };
+  const ins = await supabaseClient.from('cooperatives').insert(ligne).select().single();
+  if (ins.error){ showToast('Coopérative non créée : '+ins.error.message, 'error'); return; }
+  const coop = ins.data || ligne; state.cooperatives = (state.cooperatives||[]).concat([coop]);
+  showToast('« '+nom+' » ajoutée à la base (fiche à compléter plus tard).', 'success');
+  if (apres) apres(coop);
+}
+function prefApresCreation(coop){
+  const sel = document.querySelector('#modal-fields [name="pf_coop"]'); if (!sel) return;
+  sel.add(new Option(coop.nom, coop.id, true, true)); sel.value = coop.id; prefFormCoop(coop.id);
+}
 function prefModalsHtml(){
   const m = state.modal; if (!m) return '';
   if (m.type==='prefinancement'){
@@ -12241,6 +12258,7 @@ function prefModalsHtml(){
     const coops = (state.cooperatives||[]).slice().sort((a,b)=>String(a.nom).localeCompare(String(b.nom),'fr',{sensitivity:'base'}));
     return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal wide"><h3>'+(pl.id?'Modifier le préfinancement':'Nouveau préfinancement')+'</h3><div id="modal-fields">'
       + '<label class="field">Coopérative'+ocSelectRechercheHtml()+'<select name="pf_coop" onchange="prefFormCoop(this.value)">'+'<option value="">— choisir —</option>'+coops.map(c=>'<option value="'+esc(c.id)+'"'+(c.id===pl.cooperative_id?' selected':'')+'>'+esc(c.nom)+'</option>').join('')+'</select></label>'
+      + '<div style="margin:-6px 0 10px"><button type="button" class="btn btn-compact" onclick="coopCreerRapide(prefApresCreation)">➕ La coopérative n\'est pas dans la liste : l\'ajouter</button></div>'
       + '<div class="hint" id="pf_repris" style="margin:-4px 0 10px;color:var(--ok);">'+(pl.id ? '' : prefRepriseTexte(pl.cooperative_id))+'</div>'
       + '<label class="field">Campagne<select name="pf_campagne">'+prefCampagnes().map(c=>'<option value="'+esc(c.id)+'"'+(c.id===pl.campagne_id?' selected':'')+'>'+esc(c.nom)+'</option>').join('')+'</select></label>'
       + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;"><label class="field">Date du financement<input type="date" name="pf_date" value="'+esc(pl.date_financement||'')+'"></label>'
@@ -32951,7 +32969,7 @@ function renderCoopCard(c){
     + '</div>'
     + '</div>'
     + (aVerifier ? '<div style="margin-bottom:10px;"><span class="badge warn">Auto-inscrite — à vérifier</span></div>' : '')
-    + (c.fiche_a_completer ? '<div style="margin-bottom:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;"><span class="badge warn" title="Créée automatiquement à partir d\'une pesée du SAIGIC : nom, n° CCC, localité et département viennent du Conseil. Complète le reste de la fiche (contacts, traçabilité gérée par l\'acheteur, emails…).">Créée depuis le SAIGIC — fiche à compléter</span><button class="btn btn-primary btn-compact" onclick="openModal(\'cooperative\', '+esc(JSON.stringify(c)).replace(/&#39;/g,"&apos;")+')">Compléter la fiche</button></div>' : '')
+    + (c.fiche_a_completer ? '<div style="margin-bottom:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;"><span class="badge warn" title="Fiche créée avec le minimum (à partir d\'une pesée du SAIGIC, ou ajoutée à la main avec son nom). Complète le reste de la fiche (contacts, traçabilité gérée par l\'acheteur, emails…).">Fiche à compléter</span><button class="btn btn-primary btn-compact" onclick="openModal(\'cooperative\', '+esc(JSON.stringify(c)).replace(/&#39;/g,"&apos;")+')">Compléter la fiche</button></div>' : '')
     + (c.diligence_externe ? '<div style="margin-bottom:10px;"><span class="badge info" title="'+esc('Le client final assure lui-même la diligence raisonnée EUDR (producteurs, polygones, documents) directement de son côté. ECORIGINE n\'enregistre que les livraisons et les connaissements, pour son propre circuit export.'+((c.contact_nom||c.contact_email||c.contact_contact)?' Contact : '+[c.contact_nom,c.contact_contact,c.contact_email].filter(Boolean).join(' · '):''))+'">Diligence EUDR assurée par '+(c.client?esc(c.client):'le client')+'</span></div>' : '')
     + '<div class="coop-card-stats">'
     + '<div><span class="lbl">Producteurs</span><span class="val">'+fmtNum(stats.count)+'</span></div>'
