@@ -6044,7 +6044,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-10-890';
+const APP_VERSION = '2026-12-10-891';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -9998,16 +9998,16 @@ const AF_A4 = [595.28, 841.89], AF_MAX_DOSSIER = 10;
 function afNum(n){ return String(Math.round(Number(n)||0)).replace(/\B(?=(\d{3})+(?!\d))/g,' '); }
 function afDateFr(iso){ const m = String(iso||'').match(/^(\d{4})-(\d{2})-(\d{2})/); return m ? m[3]+'/'+m[2]+'/'+m[1] : ''; }
 function afCategorie(traitant, K){
-  if (traitant!=='ECORIGINE') return traitant;
-  let prog = '';
-  K.lignes.forEach(l=>(l.fichiers||[]).forEach(f=>{ if (!prog && f.source!=='serge'){ const m = String(f.dossier_client||'').toUpperCase().match(/^ECORIGINE\/(RA|ORDINAIRE)/); if (m) prog = m[1]; } }));
-  if (!prog){ const c = (state.cooperatives||[]).find(x=>x.nom===K.coop); prog = c && prefTypeCacao(c)==='RA' ? 'RA' : 'ORDINAIRE'; }
-  return 'ECORIGINE — '+prog;
+  // ECORIGINE : un seul ensemble (plus de séparation RA / ordinaire : le traçage vers une coopérative certifiée rend la distinction inutile pour le dossier). Il est coupé en 2 grands dossiers par afGroupes.
+  return traitant;
 }
+// Coopérative affiliée à un autre client (champ « Client » de la fiche coopérative, ex. SUCDEN) : elle n'apparaît pas dans les fiches d'archivage d'ECORIGINE.
+function afAutreClient(nom){ const c = (state.cooperatives||[]).find(x=>x.nom===nom); const cl = String((c && c.client)||'').trim(); return !!cl && !/ECORIGINE/i.test(cl); }
 // Une entrée par catégorie : ses coopératives (toutes celles qui ont des camions déchargés dans la campagne) et, pour chacune, ses liasses présentes.
 function afInventaire(){
   const E = liasseEtat(), cats = {};
   Object.values(E.traitants).forEach(T=>Object.values(T.coops).forEach(K=>{
+    if (T.traitant==='ECORIGINE' && afAutreClient(K.coop)) return;
     const cat = afCategorie(T.traitant, K), C = cats[cat] = cats[cat] || { cat, traitant:T.traitant, coops:[] };
     const cns = K.lignes.filter(l=>!l.refoulee && l.statut==='present').map(l=>l.cn).sort((a,b)=>String(a).localeCompare(String(b),'fr',{numeric:true}));
     C.coops.push({ nom:K.coop, cns });
@@ -10016,9 +10016,9 @@ function afInventaire(){
   return Object.values(cats).sort((a,b)=>a.cat.localeCompare(b.cat,'fr'));
 }
 // Répartition en dossiers : 10 coopératives ou moins = 1 dossier ; sinon parts égales (13 → 7 + 6).
-function afGroupes(noms){
+function afGroupes(noms, kMin){
   const n = noms.length; if (!n) return [];
-  const k = Math.max(1, Math.ceil(n/AF_MAX_DOSSIER)), t = Math.ceil(n/k), out = [];
+  const k = Math.min(n, Math.max(kMin||1, Math.ceil(n/AF_MAX_DOSSIER))), t = Math.ceil(n/k), out = [];
   for (let i=0; i<n; i+=t) out.push(noms.slice(i, i+t));
   return out;
 }
@@ -10191,7 +10191,7 @@ async function afCreer(){
       const invF = afInventaire().filter(C=>!pl.trait || C.traitant===pl.trait);
       if (pl.gd){
         const D = await nouveau(); let n = 0;
-        invF.forEach(C=>{ const g = afGroupes(C.coops.map(k=>k.nom)); g.forEach((coops,i)=>{ afFicheGrandDossier(L, D.o, D.gras, D.norm, { cat:C.cat, rang:i+1, total:g.length, coops, pied }); n++; }); });
+        invF.forEach(C=>{ const g = afGroupes(C.coops.map(k=>k.nom), C.traitant==='ECORIGINE' ? 2 : 1); g.forEach((coops,i)=>{ afFicheGrandDossier(L, D.o, D.gras, D.norm, { cat:C.cat, rang:i+1, total:g.length, coops, pied }); n++; }); });
         if (n){ await sortie(D.o, 'Fiches grands dossiers'); bilan.push(n+' fiche'+(n>1?'s':'')+' de grand dossier'); }
       }
       if (pl.coop){
@@ -10223,7 +10223,7 @@ function renderArchFichesModal(m){
   const inv = afInventaire(), traits = Array.from(new Set(inv.map(C=>C.traitant))).sort((a,b)=>a.localeCompare(b,'fr'));
   const opts = '<option value="">Tous les traitants</option>'+traits.map(t=>'<option value="'+esc(t)+'"'+(pl.trait===t?' selected':'')+'>'+esc(t)+'</option>').join('');
   const apercu = inv.length ? '<div style="max-height:52vh;overflow-x:hidden;overflow-y:auto;margin-top:12px;border:1px solid #d7ded9;border-radius:8px"><table class="data-table" style="font-size:15px;margin:0;width:100%;min-width:0;table-layout:fixed;white-space:normal"><colgroup><col style="width:38%"><col style="width:16%"><col style="width:46%"></colgroup><thead style="position:sticky;top:0;background:#eef3f0;z-index:1"><tr><th>Traitant</th><th class="num">Coopératives</th><th>Dossiers</th></tr></thead><tbody>'
-    + inv.map(C=>{ const g = afGroupes(C.coops.map(k=>k.nom)); return '<tr><td><b>'+esc(C.cat)+'</b></td><td class="num">'+C.coops.length+'</td><td>'+(g.length>1 ? g.length+' dossiers ('+g.map(x=>x.length).join(' + ')+')' : '1 dossier')+'</td></tr>'; }).join('')
+    + inv.map(C=>{ const g = afGroupes(C.coops.map(k=>k.nom), C.traitant==='ECORIGINE' ? 2 : 1); return '<tr><td><b>'+esc(C.cat)+'</b></td><td class="num">'+C.coops.length+'</td><td>'+(g.length>1 ? g.length+' dossiers ('+g.map(x=>x.length).join(' + ')+')' : '1 dossier')+'</td></tr>'; }).join('')
     + '</tbody></table></div>' : '<div class="hint" style="margin-top:10px">Aucune coopérative avec des camions déchargés pour le moment.</div>';
   return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal" style="width:min(1250px,97vw);max-width:none;max-height:94vh;overflow-x:hidden;overflow-y:auto;font-size:15px;box-sizing:border-box"><h3 style="font-size:20px">🗂 Fiches des liasses documentaires pour l\'archivage</h3><div id="modal-fields">'
     + '<p class="hint" style="margin:0">Des feuilles A4 à imprimer et agrafer sur les dossiers papier. Chaque type de fiche donne un PDF.</p>'
