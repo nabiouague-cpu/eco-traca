@@ -6044,7 +6044,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-11-896';
+const APP_VERSION = '2026-12-11-897';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -33620,29 +33620,46 @@ async function mvOuvrir(finId){
   document.body.appendChild(el);
 }
 // Envoi groupé : pour le moment, UN brouillon par coopérative (chiffres et texte propres à chacune), préparés d'un coup.
+function mvGroupeListe(){
+  // Toutes les coopératives qui ont une base finale (la plus récente de chacune) ; celles qui sont déjà fournisseurs potentiels sont cochées d'office, les autres à cocher à la main.
+  const pot = new Set((state.fournPot||[]).filter(f=>f.statut!=='retire' && f.analyse_id).map(f=>String(f.nom||'').trim().toUpperCase()));
+  const vus = new Map();
+  (state.defo||[]).filter(z=>z.etape==='base_finale' && z.statut==='terminee' && z.cooperative_nom)
+    .sort((p,q)=>String(q.created_at).localeCompare(String(p.created_at)))
+    .forEach(z=>{ const k = String(z.cooperative_nom).trim().toUpperCase(); if (!vus.has(k)) vus.set(k, { nom:z.cooperative_nom, fin:z.id, pot:pot.has(k) }); });
+  return Array.from(vus.values()).sort((p,q)=>(q.pot - p.pot) || String(p.nom).localeCompare(String(q.nom)));
+}
+function mvGroupeCompter(){
+  const n = document.querySelectorAll('.mv-g-coche:checked').length, t = document.querySelectorAll('.mv-g-coche').length;
+  const e = document.getElementById('mv-g-compte'); if (e) e.textContent = n+' sélectionnée'+(n>1?'s':'')+' sur '+t;
+  const b = document.getElementById('mv-g-go'); if (b) b.disabled = !n;
+}
+function mvGroupeTout(v){ document.querySelectorAll('.mv-g-coche').forEach(c=>{ c.checked = !!v; }); mvGroupeCompter(); }
 async function mvGroupeOuvrir(){
-  const L = (state.fournPot||[]).filter(f=>f.statut!=='retire' && f.analyse_id && mvFinDeAnalyse(f.analyse_id));
+  const L = mvGroupeListe();
   const old = document.getElementById('mv-overlay'); if (old) old.remove();
   const el = document.createElement('div'); el.id = 'mv-overlay'; el.className = 'modal-overlay'; el.style.zIndex = 9999;
-  el.innerHTML = '<div class="modal" style="max-width:720px;max-height:92vh;overflow:auto"><h3>✉ Envoi groupé des résultats d\'analyse</h3>'
-    + '<div class="hint" style="margin-bottom:8px">Coche les coopératives et choisis le client de chacune : ORIGEN prépare <b>un brouillon par coopérative</b> (un fichier .eml chacun, avec son tableau et son modèle joint). Tu les envoies depuis ta boîte professionnelle.</div>'
-    + (L.length ? L.map(f=>'<div style="display:flex;gap:10px;align-items:center;padding:6px 4px;border-bottom:1px solid var(--line,#D5DDD9)"><input type="checkbox" class="mv-g-coche" data-fin="'+esc(mvFinDeAnalyse(f.analyse_id).id)+'" checked> <b style="flex:1">'+esc(f.nom)+'</b>'+mvSelectClientHtml('mv-gc-'+esc(f.id),'')+'</div>').join('')
-      : '<div class="hint">Aucune coopérative avec une base finale dans les fournisseurs potentiels.</div>')
-    + '<div class="actions" style="margin-top:12px"><button class="btn" onclick="document.getElementById(\'mv-overlay\').remove()">Fermer</button>'+(L.length ? '<button class="btn btn-primary" onclick="mvGroupeLancer()">✉ Préparer les brouillons</button>' : '')+'</div></div>';
+  el.innerHTML = '<div class="modal" style="max-width:760px;max-height:92vh;overflow:auto"><h3>✉ Envoi groupé des résultats d\'analyse</h3>'
+    + '<div class="hint" style="margin-bottom:8px">Coche ou décoche les coopératives et choisis le client de chacune : ORIGEN prépare <b>un brouillon par coopérative</b> (un fichier .eml chacun, avec son tableau et son modèle joint). Tu les envoies depuis ta boîte professionnelle. Les fournisseurs potentiels sont cochés d\'office ; les autres coopératives avec une base finale sont à cocher.</div>'
+    + (L.length ? '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:6px"><button class="btn btn-compact" onclick="mvGroupeTout(true)">Tout cocher</button><button class="btn btn-compact" onclick="mvGroupeTout(false)">Tout décocher</button><span class="hint" id="mv-g-compte"></span></div>' : '')
+    + (L.length ? L.map((f,k)=>'<label style="display:flex;gap:10px;align-items:center;padding:6px 4px;border-bottom:1px solid var(--line,#D5DDD9);cursor:pointer"><input type="checkbox" class="mv-g-coche" data-k="'+k+'" data-fin="'+esc(f.fin)+'"'+(f.pot?' checked':'')+' onchange="mvGroupeCompter()"> <b style="flex:1">'+esc(f.nom)+(f.pot?' <span class="hint" style="font-weight:400">· fournisseur potentiel</span>':'')+'</b>'+mvSelectClientHtml('mv-gc-'+k,'')+'</label>').join('')
+      : '<div class="hint">Aucune coopérative avec une base finale pour le moment.</div>')
+    + '<div class="actions" style="margin-top:12px"><button class="btn" onclick="document.getElementById(\'mv-overlay\').remove()">Fermer</button>'+(L.length ? '<button class="btn btn-primary" id="mv-g-go" onclick="mvGroupeLancer()">✉ Préparer les brouillons</button>' : '')+'</div></div>';
   document.body.appendChild(el);
-  state._mvG = L;
+  state._mvG = L; mvGroupeCompter();
 }
 async function mvGroupeLancer(){
-  const L = state._mvG||[], coches = Array.from(document.querySelectorAll('.mv-g-coche')); let n = 0;
-  for (let k=0; k<coches.length; k++){
-    if (!coches[k].checked) continue;
+  const L = state._mvG||[], coches = Array.from(document.querySelectorAll('.mv-g-coche:checked')); let n = 0;
+  if (!coches.length){ showToast('Aucune coopérative cochée.', 'error'); return; }
+  for (const c of coches){
+    const k = Number(c.getAttribute('data-k')), nom = L[k] ? L[k].nom : '';
     try{
-      const d = await mvDonnees(coches[k].getAttribute('data-fin')); if (!d) continue;
-      const sel = document.getElementById('mv-gc-'+L[k].id); d.client = sel && sel.value && sel.value!=='__autre' ? sel.value : '';
+      const d = await mvDonnees(c.getAttribute('data-fin')); if (!d) continue;
+      const sel = document.getElementById('mv-gc-'+k); d.client = sel && sel.value && sel.value!=='__autre' ? sel.value : '';
       const f = await mvFabriquerModele('decharg', d), eml = await mvConstruireEml(d, '', '['+d.nom+'] Validation de votre base de géolocalisation — suite de notre collaboration', f ? [f] : []);
       telechargerBlob(new Blob([eml], { type:'message/rfc822' }), 'Mail_'+String(d.nom).replace(/[^A-Za-z0-9]+/g,'_')+'.eml'); n++;
       await new Promise(r=>setTimeout(r, 700));
-    }catch(e){ showToast('Brouillon impossible pour '+(L[k]?L[k].nom:'')+' : '+e.message, 'error'); }
+    }catch(e){ showToast('Brouillon impossible pour '+nom+' : '+e.message, 'error'); }
   }
   showToast(n+' brouillon'+(n>1?'s':'')+' préparé'+(n>1?'s':'')+' : ouvre les fichiers .eml.', n ? 'success' : 'error');
 }
@@ -33691,7 +33708,7 @@ function dfaOutilsHtml(){
   let h = '';
   h += '<div class="panel" style="margin:14px 0"><div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding:14px 18px 16px">'
     + '<div><b>Outils</b><div class="hint" style="margin:2px 0 0">Rapports, comparaisons et envois pour plusieurs coopératives.</div></div>'
-    + '<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn btn-primary" onclick="ouvrirDefoRapports()" title="Choisir des coopératives, par période, et télécharger leurs rapports dans un seul zip">📥 Télécharger les rapports</button><button class="btn" onclick="defoTelechargerBase()" title="Télécharge la base consolidée ECORIGINE la plus récente (GeoJSON dans un zip)">🗺️ Base consolidée ECORIGINE</button><button class="btn" onclick="ouvrirDefoCombine()" title="Un seul rapport Excel pour plusieurs coopératives">📊 Rapport combiné</button><button class="btn" onclick="ouvrirDefoRG()" title="Retraits par motif, décision fournisseur et volumes livrables pour plusieurs coopératives">📑 Rapport général des suppressions</button><button class="btn" onclick="ouvrirDefoCompare()" title="Comparer la version initiale et la version actualisée des données d\'une coopérative">⚖ Comparer deux versions</button><button class="btn" onclick="ouvrirDefoEnvoi()" title="Mails individuels aux coopératives ou mail groupé à un partenaire">✉ Envoyer par e-mail</button></div></div></div>';
+    + '<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn" onclick="mvGroupeOuvrir()" title="Un brouillon de mail par coopérative, avec cases à cocher">✉ Envoi groupé des résultats</button><button class="btn btn-primary" onclick="ouvrirDefoRapports()" title="Choisir des coopératives, par période, et télécharger leurs rapports dans un seul zip">📥 Télécharger les rapports</button><button class="btn" onclick="defoTelechargerBase()" title="Télécharge la base consolidée ECORIGINE la plus récente (GeoJSON dans un zip)">🗺️ Base consolidée ECORIGINE</button><button class="btn" onclick="ouvrirDefoCombine()" title="Un seul rapport Excel pour plusieurs coopératives">📊 Rapport combiné</button><button class="btn" onclick="ouvrirDefoRG()" title="Retraits par motif, décision fournisseur et volumes livrables pour plusieurs coopératives">📑 Rapport général des suppressions</button><button class="btn" onclick="ouvrirDefoCompare()" title="Comparer la version initiale et la version actualisée des données d\'une coopérative">⚖ Comparer deux versions</button><button class="btn" onclick="ouvrirDefoEnvoi()" title="Mails individuels aux coopératives ou mail groupé à un partenaire">✉ Envoyer par e-mail</button></div></div></div>';
   h += fpPanelHtml();
   return h;
 }
