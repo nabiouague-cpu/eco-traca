@@ -6044,7 +6044,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-11-898';
+const APP_VERSION = '2026-12-11-899';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -42193,6 +42193,49 @@ function openCoopDashboard(coopId){
 function closeCoopDashboard(){ state.coopDashboardId = null; render(); }
 function goToTabForCoop(tab){ state.coopDashboardId = null; state.tab = tab; state.animEntree = true; render(); }
 
+// ===== PROJECTION DU VOLUME RESTANT D'UNE COOPÉRATIVE (11/12/2026) =====
+// Quand on n'a pas (encore) demandé à la coopérative ses livraisons faites ailleurs : les numéros de connaissement qui manquent dans ses séries sont des camions livrés ailleurs.
+// On les estime avec le poids MOYEN de ses camions déchargés chez nous (et non plus 35 t), puis on déduit le tout de son volume maximum livrable (potentiel × plafond).
+// Dès que la coopérative renvoie son fichier de livraisons (connExt), les numéros manquants prennent leur vrai poids et la projection se corrige toute seule.
+function coopProjection(coopId, campId){
+  const st = coopStats(coopId), plaf = plafondPrincipaleCoop(coopId), pot = Math.round(st.potentiel||0), max = Math.round(pot*plaf), sansEst = OC_SANS_ESTIMATION.has(coopId);
+  const chezNous = (state.achats||[]).filter(a=>!a.producteur_id && !a.refoulee && a.cooperative_id===coopId && (!campId || a.campagne_id===campId)).reduce((t,a)=>t+(Number(a.poids_net_produit)||Number(a.quantite_kg)||0),0);
+  const G = ocSimGroupes(coopId).filter(g=>!campId || g.camions.some(x=>x.camp===campId));
+  let manquants = 0, ext = 0, nExt = 0, nNous = 0; const poids = [];
+  G.forEach(g=>{ const vus = new Set(g.camions.map(x=>x.seq)); for (let i=1;i<=g.max;i++) if (!vus.has(i)) manquants++;
+    g.camions.forEach(x=>{ if (x.externe){ if (!sansEst || x.extCommun){ ext += x.kg; nExt++; } } else { nNous++; if (x.kg>0) poids.push(x.kg); } }); });
+  const moy = poids.length ? poids.reduce((a,b)=>a+b,0)/poids.length : 0, estime = sansEst ? 0 : Math.round(manquants*moy);
+  const reste = max - Math.round(chezNous) - Math.round(ext) - estime;
+  return { pot, plaf, max, chezNous:Math.round(chezNous), nNous, ext:Math.round(ext), nExt, manquants, moy:Math.round(moy), estime, reste, sansEst, nSeries:G.length,
+    camionsEncore: moy>0 ? Math.max(0, Math.floor(reste/moy)) : null, resteSi35: max - Math.round(chezNous) - Math.round(ext) - (sansEst ? 0 : manquants*35000) };
+}
+function coopProjectionHtml(coop){
+  const campId = (state.campagneFilter && state.campagneFilter!=='all') ? state.campagneFilter : '';
+  const P = coopProjection(coop.id, campId);
+  if (!P.nSeries && !(P.pot>0)) return '';
+  const t = kg=>fmtKg(kg), ligne = (a,b,c)=>'<tr><td>'+a+'</td><td class="num" style="text-align:right">'+b+'</td><td class="hint">'+(c||'')+'</td></tr>';
+  const col = P.reste<=0 ? '#c0392b' : (P.max>0 && P.reste<0.1*P.max ? '#c77a12' : '#2e7d32');
+  const etat = P.max<=0 ? 'Potentiel inconnu' : P.reste<=0 ? 'POTENTIEL ÉPUISÉ' : (P.reste<0.1*P.max ? 'Presque épuisé' : 'Encore de la marge');
+  return '<div class="panel" style="margin-bottom:14px"><div style="padding:14px 18px 16px">'
+    + '<div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;align-items:flex-start"><div><b>Projection du volume restant</b><div class="hint" style="margin:2px 0 8px">'+(campId ? 'Campagne <b>'+esc(lotsCampagneNom(campId))+'</b>.' : '<b>Choisis une campagne</b> (tableau de bord) pour une projection exacte : le potentiel est annuel.')+' Ce qu\'elle a livré ailleurs est estimé avec le poids moyen de ses camions chez nous.</div></div>'
+    + '<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn btn-compact" onclick="coopModeleDemande(\''+escJs(coop.id)+'\')" title="Classeur à lui envoyer pour qu\'elle déclare ses livraisons faites ailleurs">⬇ Modèle à lui envoyer</button>'
+    + '<label class="btn btn-compact" style="cursor:pointer;margin:0" title="Charge son fichier rempli : les numéros manquants prennent leur vrai poids">⬆ Fichier rempli<input type="file" accept=".xlsx,.xls" style="display:none" onchange="connExtImporter(this)"></label></div></div>'
+    + '<table class="tbl-fiches"><tbody>'
+    + ligne('Potentiel estimé', t(P.pot), 'issu des parcelles analysées')
+    + ligne('Volume maximum livrable ('+Math.round(P.plaf*100)+' % du potentiel)', t(P.max), '')
+    + ligne('Déjà déchargé chez nous', '− '+t(P.chezNous), P.nNous+' camion'+(P.nNous>1?'s':'')+(P.moy ? ' · moyenne '+t(P.moy)+' par camion' : ''))
+    + (P.nExt ? ligne('Livré ailleurs, déclaré par la coopérative', '− '+t(P.ext), P.nExt+' camion'+(P.nExt>1?'s':'')+' · vrai poids') : '')
+    + (P.sansEst ? ligne('Numéros manquants', '—', 'règle de Nabi : camions livrés ailleurs ignorés pour cette coopérative') : ligne('Numéros manquants = livrés ailleurs (estimés)', '− '+t(P.estime), P.manquants+' camion'+(P.manquants>1?'s':'')+' × '+(P.moy ? t(P.moy) : 'poids moyen inconnu')))
+    + '<tr style="background:#F2F5F4"><td><b>Volume encore acceptable (projection)</b></td><td class="num" style="text-align:right"><b style="color:'+col+'">'+t(Math.max(0,P.reste))+'</b></td><td><b style="color:'+col+'">'+etat+'</b>'+(P.camionsEncore!=null && P.reste>0 ? ' · environ '+P.camionsEncore+' camion'+(P.camionsEncore>1?'s':'')+' de plus' : '')+'</td></tr>'
+    + '</tbody></table>'
+    + '<div class="hint" style="margin-top:6px">C\'est une estimation : un numéro manquant peut être un camion annulé, et les camions après le dernier numéro connu ne sont pas comptés.'+(P.sansEst ? '' : ' Avec 35 t par camion le reste serait de '+t(Math.max(0,P.resteSi35))+'.')+' Le plus sûr reste de lui demander ses vraies livraisons.</div>'
+    + '</div></div>';
+}
+async function coopModeleDemande(coopId){
+  const c = coopById(coopId); if (!c) return;
+  const camp = (state.campagneFilter && state.campagneFilter!=='all') ? lotsCampagneNom(state.campagneFilter) : 'toutes campagnes';
+  await livrDemandeClasseur([c], 'Direct', camp, false, c.nom);
+}
 function renderCoopDashboard(){
   const coop = coopById(state.coopDashboardId);
   if (!coop){ state.coopDashboardId = null; return renderCooperativesTab(); }
@@ -42241,6 +42284,7 @@ function renderCoopDashboard(){
     + '<div class="ls-k'+(gapsCount>0?' bad':'')+'" style="cursor:pointer;" onclick="goToTabForCoop(\'conformite\')"><div class="k">Données manquantes</div><div class="v" data-n="'+gapsCount+'">'+fmtNum(gapsCount)+'</div></div>'
     + '</div>';
 
+  html += coopProjectionHtml(coop);
   html += '<div class="panel"><div class="panel-head"><h2>Producteurs ('+fmtNum(rows.length)+')</h2>'+sectionToggleHtml('coopdash-prod-'+coop.id, rows.length)+'</div>';
   if (rows.length===0){
     html += '<div class="empty">Aucun producteur importé pour cette coopérative.<br><button class="btn" onclick="goToTabForCoop(\'cooperatives\')">Importer des producteurs</button></div>';
