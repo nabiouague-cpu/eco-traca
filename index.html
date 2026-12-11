@@ -6044,7 +6044,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-11-895';
+const APP_VERSION = '2026-12-11-896';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -33533,10 +33533,14 @@ function mvTexte(d){
   const rows = [];
   if (d.sansPoly>0) rows.push(['Producteurs du registre sans polygone', d.sansPoly]);
   d.lignes.forEach(x=>rows.push([x.lib, x.n]));
-  const intro = 'Nous avons analysé la base de géolocalisation de la coopérative '+d.nom+(d.avant!=null ? ' ('+f1(d.avant)+' polygones reçus)' : '')+'. Voici ce qui a été retiré à l\'issue des contrôles :';
-  const bilan = 'Au final, sur '+(d.avant!=null ? f1(d.avant)+' polygones' : 'l\'ensemble de la base')+', '+f1(d.retenus)+' polygones ont été retenus, soit '+f0(d.ha)+' hectares, pour un potentiel estimé de '+f0(d.tonnes)+' tonnes de cacao.';
-  const suite = 'Votre coopérative remplit donc les conditions pour que nous puissions travailler ensemble. Pour poursuivre, nous vous remercions de bien vouloir nous transmettre :';
-  const pieces = ['les rapports de déchargement de votre coopérative, à remplir avec le modèle joint à ce mail ;', 'les certificats Rainforest Alliance de votre coopérative, en cours de validité.'];
+  const client = String(d.client||'').trim();
+  // Le discours s'adapte au contexte : client choisi, présence ou non de retraits, producteurs sans polygone.
+  const intro = (client ? 'Dans le cadre de nos livraisons à destination de '+client+', nous' : 'Nous')+' avons analysé la base de géolocalisation de la coopérative '+d.nom+(d.avant!=null ? ' ('+f1(d.avant)+' polygones reçus)' : '')+'. '
+    + (rows.length ? 'Voici ce qui a été retiré à l\'issue des contrôles :' : 'Aucun polygone n\'a eu à être retiré à l\'issue des contrôles.');
+  const bilan = 'Au final, sur '+(d.avant!=null ? f1(d.avant)+' polygones' : 'l\'ensemble de la base')+', '+f1(d.retenus)+' polygones ont été retenus, soit '+f0(d.ha)+' hectares, pour un potentiel estimé de '+f0(d.tonnes)+' tonnes de cacao.'
+    + (d.sansPoly>0 ? ' Les producteurs sans polygone ne pourront être pris en compte qu\'une fois leurs parcelles cartographiées.' : '');
+  const suite = 'Votre coopérative remplit donc les conditions pour que nous puissions travailler ensemble'+(client ? ' pour les livraisons destinées à '+client : '')+'. Pour poursuivre, nous vous remercions de bien vouloir nous transmettre :';
+  const pieces = ['les rapports de déchargement de votre coopérative, à remplir avec le modèle de demande de déchargement joint à ce mail ;', 'les certificats Rainforest Alliance de votre coopérative, en cours de validité.'];
   return { rows, intro, bilan, suite, pieces };
 }
 function mvHtml(d, signature){
@@ -33556,19 +33560,13 @@ const MV_SIGNATURE = ['Nabi OUAGUE','Chargé de durabilité et conformité RDUE'
 // Modèles joints : le modèle de déclaration des déchargements (le même que « Pour une coopérative pas encore dans la base », nom et potentiel déjà remplis) ;
 // et, si la coopérative est déjà connue d'ORIGEN avec Touton comme client, le modèle Touton. Chaque ligne se décoche dans la fenêtre.
 function mvModelesPropres(d){
-  const c = (typeof connExtCoopDe==='function') ? connExtCoopDe(d.nom) : null;
-  const touton = !!(c && /touton/i.test(String(c.client||'')));
-  return [ { id:'decharg', nom:'Modèle de déclaration des déchargements (Excel)', coche:true }, { id:'touton', nom:'Modèle Touton de traçabilité (Excel)', coche:touton } ];
+  return [ { id:'decharg', nom:'Modèle de demande de déchargement (Excel)', coche:true } ];
 }
 async function mvFabriquerModele(id, d){
   if (id==='decharg'){
     const L = [{ id:null, nom:d.nom, ccc_num:'', horsBase:true, potentielKg:Math.round(d.tonnes*1000) }];
     const camp = (state.campagneFilter && state.campagneFilter!=='all') ? lotsCampagneNom(state.campagneFilter) : 'toutes campagnes';
     return await livrDemandeClasseur(L, 'Direct', camp, true);
-  }
-  if (id==='touton'){
-    const rep = await fetch('modele-touton-tracabilite.xlsx?v='+encodeURIComponent(APP_VERSION)); if (!rep.ok) throw new Error('modèle Touton introuvable');
-    return { nom:'Modele_Touton_tracabilite.xlsx', bytes:new Uint8Array(await rep.arrayBuffer()) };
   }
   return null;
 }
@@ -33584,6 +33582,24 @@ async function mvConstruireEml(d, destinataire, sujet, fichiers){
     m += '--'+B1+'\r\nContent-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet; name="'+nom+'"\r\nContent-Disposition: attachment; filename="'+nom+'"\r\nContent-Transfer-Encoding: base64\r\n\r\n'+mvB64(f.bytes)+'\r\n'; });
   return m + '--'+B1+'--\r\n';
 }
+function mvClientsConnus(){
+  const v = new Map(); (state.contratsClients||[]).forEach(c=>{ const n = String(c.client||'').trim(); if (n) v.set(n.toUpperCase(), n.toUpperCase()); });
+  return Array.from(v.values()).sort((a,b)=>a.localeCompare(b,'fr'));
+}
+function mvSelectClientHtml(id, onch){
+  return '<select id="'+id+'" onchange="'+onch+'" style="padding:7px 10px;border:1px solid var(--line,#D5DDD9);border-radius:8px"><option value="">Ne pas préciser</option>'
+    + mvClientsConnus().map(c=>'<option value="'+esc(c)+'">'+esc(c)+'</option>').join('') + '<option value="__autre">Autre client…</option></select>';
+}
+function mvClientChoisi(idSel, idTxt){
+  const sel = document.getElementById(idSel); if (!sel) return '';
+  const txt = document.getElementById(idTxt); if (txt) txt.style.display = sel.value==='__autre' ? '' : 'none';
+  return sel.value==='__autre' ? ((txt && txt.value)||'').trim() : sel.value;
+}
+function mvRafraichir(){
+  const S = state._mv; if (!S) return;
+  S.d.client = mvClientChoisi('mv-client','mv-client-autre');
+  const a = document.getElementById('mv-apercu'); if (a) a.innerHTML = mvHtml(S.d, MV_SIGNATURE);
+}
 async function mvOuvrir(finId){
   const d = await mvDonnees(finId); if (!d){ showToast('Base finale introuvable.', 'error'); return; }
   state._mv = { d, modeles:mvModelesPropres(d) };
@@ -33592,20 +33608,50 @@ async function mvOuvrir(finId){
   const el = document.createElement('div'); el.id = 'mv-overlay'; el.className = 'modal-overlay'; el.style.zIndex = 9999;
   el.innerHTML = '<div class="modal" style="max-width:760px;max-height:92vh;overflow:auto"><h3>✉ Mail à la coopérative — '+esc(d.nom)+'</h3>'
     + '<div class="hint" style="margin-bottom:8px">Ce mail part de <b>ta boîte professionnelle</b>, pas d\'ORIGEN : le bouton ouvre un brouillon dans ton Outlook, tu ajoutes l\'adresse de la coopérative (si elle n\'est pas déjà remplie) et tu envoies toi-même. Les découpes de polygones ne sont pas mentionnées.</div>'
-    + '<label style="display:block;margin:6px 0 2px;font-weight:600">Adresse de la coopérative (facultatif)</label><input id="mv-to" type="email" placeholder="adresse@cooperative.ci" style="width:100%;padding:8px 10px;border:1px solid var(--line,#D5DDD9);border-radius:8px">'
+    + '<label style="display:block;margin:6px 0 2px;font-weight:600">Pour quel client ?</label><div style="display:flex;gap:8px;flex-wrap:wrap">'+mvSelectClientHtml('mv-client','mvRafraichir()')+'<input id="mv-client-autre" placeholder="Nom du client" oninput="mvRafraichir()" style="display:none;padding:7px 10px;border:1px solid var(--line,#D5DDD9);border-radius:8px"></div>'
+    + '<div class="hint" style="margin-top:2px">Le texte du mail s\'adapte au client choisi.</div>'
+    + '<label style="display:block;margin:10px 0 2px;font-weight:600">Adresse de la coopérative (facultatif)</label><input id="mv-to" type="email" placeholder="adresse@cooperative.ci" style="width:100%;padding:8px 10px;border:1px solid var(--line,#D5DDD9);border-radius:8px">'
     + '<label style="display:block;margin:10px 0 2px;font-weight:600">Objet</label><input id="mv-sujet" value="'+esc(sujet)+'" style="width:100%;padding:8px 10px;border:1px solid var(--line,#D5DDD9);border-radius:8px">'
-    + '<div style="margin:12px 0 4px;font-weight:600">Modèles joints</div>'
+    + '<div style="margin:12px 0 4px;font-weight:600">Fichier joint</div>'
     + state._mv.modeles.map(x=>'<label style="display:flex;gap:8px;align-items:center;padding:3px 0;cursor:pointer"><input type="checkbox" id="mv-m-'+x.id+'" '+(x.coche?'checked':'')+'> '+esc(x.nom)+'</label>').join('')
-    + '<div style="margin:12px 0 4px;font-weight:600">Aperçu</div><div style="border:1px solid var(--line,#D5DDD9);border-radius:8px;padding:12px 14px;background:#fff;color:#1e2b29">'+mvHtml(d, MV_SIGNATURE)+'</div>'
+    + '<div style="margin:12px 0 4px;font-weight:600">Aperçu</div><div id="mv-apercu" style="border:1px solid var(--line,#D5DDD9);border-radius:8px;padding:12px 14px;background:#fff;color:#1e2b29">'+mvHtml(d, MV_SIGNATURE)+'</div>'
     + '<div class="actions" style="margin-top:12px"><button class="btn" onclick="document.getElementById(\'mv-overlay\').remove()">Fermer</button>'
     + '<button class="btn" onclick="mvCopier()">Copier le mail</button><button class="btn btn-primary" onclick="mvBrouillon()">✉ Ouvrir le brouillon dans Outlook</button></div></div>';
   document.body.appendChild(el);
+}
+// Envoi groupé : pour le moment, UN brouillon par coopérative (chiffres et texte propres à chacune), préparés d'un coup.
+async function mvGroupeOuvrir(){
+  const L = (state.fournPot||[]).filter(f=>f.statut!=='retire' && f.analyse_id && mvFinDeAnalyse(f.analyse_id));
+  const old = document.getElementById('mv-overlay'); if (old) old.remove();
+  const el = document.createElement('div'); el.id = 'mv-overlay'; el.className = 'modal-overlay'; el.style.zIndex = 9999;
+  el.innerHTML = '<div class="modal" style="max-width:720px;max-height:92vh;overflow:auto"><h3>✉ Envoi groupé des résultats d\'analyse</h3>'
+    + '<div class="hint" style="margin-bottom:8px">Coche les coopératives et choisis le client de chacune : ORIGEN prépare <b>un brouillon par coopérative</b> (un fichier .eml chacun, avec son tableau et son modèle joint). Tu les envoies depuis ta boîte professionnelle.</div>'
+    + (L.length ? L.map(f=>'<div style="display:flex;gap:10px;align-items:center;padding:6px 4px;border-bottom:1px solid var(--line,#D5DDD9)"><input type="checkbox" class="mv-g-coche" data-fin="'+esc(mvFinDeAnalyse(f.analyse_id).id)+'" checked> <b style="flex:1">'+esc(f.nom)+'</b>'+mvSelectClientHtml('mv-gc-'+esc(f.id),'')+'</div>').join('')
+      : '<div class="hint">Aucune coopérative avec une base finale dans les fournisseurs potentiels.</div>')
+    + '<div class="actions" style="margin-top:12px"><button class="btn" onclick="document.getElementById(\'mv-overlay\').remove()">Fermer</button>'+(L.length ? '<button class="btn btn-primary" onclick="mvGroupeLancer()">✉ Préparer les brouillons</button>' : '')+'</div></div>';
+  document.body.appendChild(el);
+  state._mvG = L;
+}
+async function mvGroupeLancer(){
+  const L = state._mvG||[], coches = Array.from(document.querySelectorAll('.mv-g-coche')); let n = 0;
+  for (let k=0; k<coches.length; k++){
+    if (!coches[k].checked) continue;
+    try{
+      const d = await mvDonnees(coches[k].getAttribute('data-fin')); if (!d) continue;
+      const sel = document.getElementById('mv-gc-'+L[k].id); d.client = sel && sel.value && sel.value!=='__autre' ? sel.value : '';
+      const f = await mvFabriquerModele('decharg', d), eml = await mvConstruireEml(d, '', '['+d.nom+'] Validation de votre base de géolocalisation — suite de notre collaboration', f ? [f] : []);
+      telechargerBlob(new Blob([eml], { type:'message/rfc822' }), 'Mail_'+String(d.nom).replace(/[^A-Za-z0-9]+/g,'_')+'.eml'); n++;
+      await new Promise(r=>setTimeout(r, 700));
+    }catch(e){ showToast('Brouillon impossible pour '+(L[k]?L[k].nom:'')+' : '+e.message, 'error'); }
+  }
+  showToast(n+' brouillon'+(n>1?'s':'')+' préparé'+(n>1?'s':'')+' : ouvre les fichiers .eml.', n ? 'success' : 'error');
 }
 async function mvBrouillon(){
   const S = state._mv; if (!S) return;
   try{
     const fichiers = [];
     for (const x of S.modeles){ const c = document.getElementById('mv-m-'+x.id); if (c && c.checked){ const f = await mvFabriquerModele(x.id, S.d); if (f) fichiers.push(f); } }
+    S.d.client = mvClientChoisi('mv-client','mv-client-autre');
     const to = (document.getElementById('mv-to')||{}).value||'', sujet = (document.getElementById('mv-sujet')||{}).value||'';
     const eml = await mvConstruireEml(S.d, to.trim(), sujet, fichiers);
     telechargerBlob(new Blob([eml], { type:'message/rfc822' }), 'Mail_'+String(S.d.nom).replace(/[^A-Za-z0-9]+/g,'_')+'.eml');
@@ -33635,7 +33681,7 @@ function fpPanelHtml(){
       + '<td style="text-align:right">'+(f.analyse_id && mvFinDeAnalyse(f.analyse_id) ? '<button class="btn btn-compact" onclick="mvOuvrir(\''+escJs(mvFinDeAnalyse(f.analyse_id).id)+'\')" title="Prépare le mail de validation à envoyer depuis ta boîte">✉ Mail</button> ' : '')+'<button class="btn btn-compact" onclick="fpRetirer(\''+escJs(f.id)+'\')" title="Certificat RA expiré, licence qui ne permet pas de livrer en certifié…">Retirer</button></td></tr>';
   }).join('');
   return '<div class="panel" style="margin:14px 0"><div style="padding:14px 18px 16px">'
-    + '<div><b>Fournisseurs potentiels ('+act.length+')</b><div class="hint" style="margin:2px 0 8px">Coopératives analysées que tu retiens avant qu\'elles aient livré chez nous. Elles n\'apparaissent dans aucune liste de camions ni de paiements. Le n° CCC est reconnu à leur premier connaissement.</div></div>'
+    + '<div><b>Fournisseurs potentiels ('+act.length+')</b> '+(act.length ? '<button class="btn btn-compact" style="margin-left:8px" onclick="mvGroupeOuvrir()" title="Prépare un brouillon de mail par coopérative">✉ Envoi groupé des résultats</button>' : '')+'<div class="hint" style="margin:2px 0 8px">Coopératives analysées que tu retiens avant qu\'elles aient livré chez nous. Elles n\'apparaissent dans aucune liste de camions ni de paiements. Le n° CCC est reconnu à leur premier connaissement.</div></div>'
     + (act.length ? '<table class="tbl-fiches"><thead><tr><th>Coopérative</th><th>N° CCC</th>'+th('Potentiel estimé (kg)')+th('Plafond '+Math.round(PLAFOND_PRINCIPALE*100)+' % (kg)')+th('Déjà déclaré (kg)')+th('Encore acceptable (kg)')+'<th></th></tr></thead><tbody>'+lignes+'</tbody></table>' : '<div class="hint">Aucune pour l\'instant. La question est posée au téléchargement de la base finale d\'une coopérative qui n\'est pas encore dans ORIGEN.</div>')
     + (cand.length ? '<div style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap"><select id="fp-add" style="padding:6px 8px;border:1px solid var(--line,#D5DDD9);border-radius:8px"><option value="">Ajouter une coopérative déjà analysée…</option>'+cand.map(z=>'<option value="'+esc(z.id)+'">'+esc(z.cooperative_nom)+'</option>').join('')+'</select><button class="btn btn-compact" onclick="fpAjouterChoix()">Ajouter</button></div>' : '')
     + (ret.length ? '<details style="margin-top:10px"><summary class="hint" style="cursor:pointer">'+ret.length+' retirée'+(ret.length>1?'s':'')+' (ne peuvent pas livrer en certifié)</summary><table class="tbl-fiches" style="margin-top:6px"><tbody>'+ret.map(f=>'<tr><td><b>'+esc(f.nom)+'</b></td><td>'+esc(f.motif||'')+'</td><td>'+esc(String(f.retire_le||'').slice(0,10))+'</td><td style="text-align:right"><button class="btn btn-compact" onclick="fpRetablir(\''+escJs(f.id)+'\')">Rétablir</button></td></tr>').join('')+'</tbody></table></details>' : '')
