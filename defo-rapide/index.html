@@ -1492,6 +1492,9 @@ const CONFIG = {
   sommetsMin: 4, decimalesMin: 5,
   chevMinM2: 50,            // m² : recouvrement ignoré en dessous de 0,005 ha (seuil de détection interne d'ORIGEN, pas de plancher en %)
   fragmentPct: 0.5,         // % : après réduction, les morceaux de moins de 0,5 % de la surface sont écartés
+  // Adoucissement des bords après une découpe (mêmes valeurs que le robot ORIGEN : analyser_defo.py, ADOUCI_*) — fiche RYOMEN du 27/11/2026
+  adouciEcartM: 1.0, adouciOuvertureM: 3.0, adouciFermetureM: 6.0, adouciPassesChaikin: 2, adouciSimplifM: 0.2,
+  adouciEcartMinM: 0.6, adouciZoneM: 25.0, adouciPerteMaxPct: 4.0, adouciRepli: { ecart:0.8, ouv:1.5, ferm:3.0, passes:1 },
   chevReduit: 20,           // % : jusqu'à 20,99 on réduit la parcelle (on lui enlève la partie qui chevauche), à partir de 21 on la supprime
   chevGardeMax: 50, resteGrandMinHa: 1,   // de 21 à 50 % : on garde la parcelle réduite à son plus grand morceau si celui-ci fait au moins 1 ha ; au-delà de 50 % : suppression
   resteMinHa: 0.5,          // ha : après réduction, une parcelle qui reste sous 0,5 ha est retirée ; au-dessus on la garde réduite
@@ -2241,6 +2244,68 @@ function voisinsDe(i, feats, boites){
   return out;
 }
 // Écarte les morceaux de moins de 0,5 % de la surface d'origine ; renvoie null s'il ne reste rien
+// ====== ADOUCISSEMENT DES BORDS (même procédé que le robot ORIGEN, adoucir_bord) ======
+// Après une découpe, le bord n'est pas laissé droit « comme au laser » : décalage de 1 m du voisin, ouverture (retire pointes), fermeture (comble encoches),
+// lissage de Chaikin + simplification, écart minimum de 0,6 m garanti avec le voisin, seulement dans une bande de 25 m autour du voisin.
+// Si la perte de surface dépasse 4 %, repli sur des paramètres plus doux. Retourne une géométrie Polygon (ou la géométrie reçue si rien n'est possible).
+function plusGrandMorceau(g){
+  if (!g || g.type!=='MultiPolygon') return g;
+  let best = null, ba = -1;
+  g.coordinates.forEach(c=>{ const a = turf.area({type:'Feature',properties:{},geometry:{type:'Polygon',coordinates:c}}); if (a>ba){ ba = a; best = c; } });
+  return best ? { type:'Polygon', coordinates:best } : g;
+}
+function adoucirBord(gDeg, voisinDeg){
+  const F = g=>({type:'Feature',properties:{},geometry:g});
+  const plusGrand = f=>{
+    if (!f || !f.geometry) return null;
+    if (f.geometry.type==='Polygon') return f;
+    if (f.geometry.type!=='MultiPolygon') return null;
+    let best = null, ba = 0;
+    f.geometry.coordinates.forEach(c=>{ const g = F({type:'Polygon',coordinates:c}); const a = turf.area(g); if (a>ba){ ba = a; best = g; } });
+    return best;
+  };
+  const buf = (f, m)=>{ try { const b = turf.buffer(f, m, {units:'meters', steps:8}); return b && b.geometry ? b : null; } catch(e){ return null; } };
+  const chaikin = (ring, passes)=>{
+    let pts = ring.slice(); if (pts.length>=2 && pts[0][0]===pts[pts.length-1][0] && pts[0][1]===pts[pts.length-1][1]) pts = pts.slice(0,-1);
+    if (pts.length<3) return ring;
+    for (let k=0;k<Math.max(0,passes);k++){ const nv = []; const m = pts.length;
+      for (let i=0;i<m;i++){ const a = pts[i], b = pts[(i+1)%m]; nv.push([a[0]*0.75+b[0]*0.25, a[1]*0.75+b[1]*0.25]); nv.push([a[0]*0.25+b[0]*0.75, a[1]*0.25+b[1]*0.75]); }
+      pts = nv; }
+    pts.push(pts[0]); return pts;
+  };
+  try {
+    const g0 = F(gDeg), v0 = F(voisinDeg), surf0 = turf.area(g0);
+    if (!(surf0>0)) return gDeg;
+    const zone = buf(v0, CONFIG.adouciZoneM);
+    const essai = (ecart, ouv, ferm, passes)=>{
+      const bv = buf(v0, ecart); if (!bv) return null;
+      let g2 = plusGrand(turf.difference(g0, bv)); if (!g2) return null;
+      let g3 = g2; if (ouv>0){ const e = buf(g2, -ouv); if (!e) return null; const d = buf(e, ouv); if (!d) return null; g3 = d; }
+      let g4 = g3; if (ferm>0){ const e = buf(g3, ferm); if (!e) return null; const d = buf(e, -ferm); if (!d) return null; g4 = d; }
+      const g4i = turf.intersect(g4, g0); if (!g4i) return null;                  // jamais de gain de surface hors de ce qu'on avait
+      let g5;
+      if (zone){
+        const hors = turf.difference(g0, zone), dans = turf.intersect(g4i, zone);
+        if (!dans) g5 = plusGrand(hors); else if (!hors) g5 = plusGrand(dans); else { const u = turf.union(hors, dans); g5 = plusGrand(u); }
+      } else g5 = plusGrand(g4i);
+      if (!g5) return null;
+      let g6 = g5;
+      try {
+        const ex = chaikin(g5.geometry.coordinates[0], passes), ints = g5.geometry.coordinates.slice(1).map(r=>chaikin(r, passes));
+        g6 = turf.simplify(F({type:'Polygon',coordinates:[ex].concat(ints)}), {tolerance: CONFIG.adouciSimplifM/111320, highQuality:false, mutate:false});
+        g6 = plusGrand(g6) || g5;
+      } catch(e){ g6 = g5; }
+      const bm = buf(v0, CONFIG.adouciEcartMinM); let g7 = g6;
+      if (bm){ g7 = plusGrand(turf.difference(g6, bm)); if (!g7) return null; }          // écart minimum garanti avec le voisin
+      return turf.area(g7)>0 ? g7 : null;
+    };
+    const doux = essai(CONFIG.adouciEcartM, CONFIG.adouciOuvertureM, CONFIG.adouciFermetureM, CONFIG.adouciPassesChaikin);
+    if (doux && (surf0 - turf.area(doux))/surf0*100 <= CONFIG.adouciPerteMaxPct) return doux.geometry;
+    const r = CONFIG.adouciRepli, doux2 = essai(r.ecart, r.ouv, r.ferm, r.passes);
+    return doux2 ? doux2.geometry : gDeg;
+  } catch(e){ return gDeg; }
+}
+
 function retirerFragments(g, aireOrigine){
   if (g.type!=='MultiPolygon') return g;
   const seuil = aireOrigine*CONFIG.fragmentPct/100;
@@ -2282,7 +2347,7 @@ function appliquerPlan(S, T){
           if (d){ const parts = d.geometry.type==='MultiPolygon' ? d.geometry.coordinates : [d.geometry.coordinates];
             parts.forEach(c=>{ const a = turf.area({type:'Feature',properties:{},geometry:{type:'Polygon',coordinates:c}})/10000; if (a>ha){ ha = a; gros = c; } }); }
           if (!gros || ha < CONFIG.resteGrandMinHa) motif(p.petit, 'Chevauche '+S.res[p.grand].id+' ('+p.pct.toFixed(0)+' %) : le plus grand morceau restant ferait '+ha.toFixed(2)+' ha (moins de '+CONFIG.resteGrandMinHa+' ha) : retiré');
-          else { geom[p.petit] = { type:'Polygon', coordinates:gros }; modif[p.petit] = { type:'réduit au plus grand morceau', detail:'−'+p.pct.toFixed(0)+' % (chevauche '+S.res[p.grand].id+'), reste '+ha.toFixed(2)+' ha' }; }
+          else { geom[p.petit] = adoucirBord({ type:'Polygon', coordinates:gros }, geom[p.grand]); modif[p.petit] = { type:'réduit au plus grand morceau', detail:'−'+p.pct.toFixed(0)+' % (chevauche '+S.res[p.grand].id+'), reste '+ha.toFixed(2)+' ha' }; }
         } catch(e){}
       }
     } else if (reduire && T.reduire){
@@ -2293,7 +2358,7 @@ function appliquerPlan(S, T){
         const reste = g2 ? turf.area({type:'Feature',properties:{},geometry:g2})/10000 : 0;
         if (!g2) { motif(p.petit, 'Entièrement recouvert par '+S.res[p.grand].id); }
         else if (reste < CONFIG.resteMinHa) { motif(p.petit, 'Chevauche '+S.res[p.grand].id+' ('+p.pct.toFixed(0)+' %) : il resterait '+reste.toFixed(2)+' ha après réduction (moins de '+CONFIG.resteMinHa+' ha) : retiré'); }
-        else { geom[p.petit] = g2; modif[p.petit] = { type:'réduit', detail:'−'+p.pct.toFixed(0)+' % (chevauche '+S.res[p.grand].id+'), reste '+reste.toFixed(2)+' ha' }; }
+        else { geom[p.petit] = adoucirBord(plusGrandMorceau(g2), geom[p.grand]); modif[p.petit] = { type:'réduit', detail:'−'+p.pct.toFixed(0)+' % (chevauche '+S.res[p.grand].id+'), reste '+reste.toFixed(2)+' ha' }; }
       } catch(e){}
     } else if (p.cat==='supprimer' && T.supprimer){
       motif(p.petit, 'Chevauche '+S.res[p.grand].id+' ('+p.pct.toFixed(0)+' %) : supprimé');
@@ -2916,7 +2981,7 @@ async function analyserTout(){
 }
 
 // Version des règles de nettoyage : à changer à chaque modification des règles (elle est enregistrée avec l'avancement pour avertir à la réouverture)
-const REGLES_VERSION = '2026-12-10';
+const REGLES_VERSION = '2026-12-11';
 const REGLES = [
   ['main',      'Mettre de côté les polygones dessinés à la main', 'main'],
   ['doublons',  'Retirer les doublons identiques (même géométrie)', 'doublons'],
