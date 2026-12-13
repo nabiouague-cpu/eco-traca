@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Elijah — contrôle des déclarations RACP (ORIGEN)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.5.2
+// @version      0.5.3
 // @description  Fait des tours réguliers sur MultiTrace (RACP), envoie ses verdicts à ORIGEN (onglet Déclaration) et confirme sur RACP uniquement les lignes que Nabi a demandées. Lit les transactions affichées dans MultiTrace (RACP), ouvre leur détail et les compare avec ORIGEN selon le guide de déclaration (poids net payé, prime, code RA, camion/remorque, dates, pièces jointes, doublons) et dit quelles lignes valider. Lecture seule : ne clique jamais sur Confirmer/Rejeter.
 // @author       ECORIGINE — ORIGEN
 // @match        https://portal.ra.org/*
@@ -18,7 +18,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.5.2';
+  const VERSION = '0.5.3';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/multitrace-controle';
   const API2 = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/racp-declarations';   // tours, ordres de validation
   const PHRASE_PRIME = 'Prime utilisée pour la déclaration : 121,06 USD/t (= 70 FCFA/kg), au taux du 1er octobre 2026 : 1 USD = 578,248 FCFA.';  // doit figurer dans le commentaire de la déclaration (demande de Nabi, 30/11)
@@ -31,6 +31,24 @@
   const usd = (kg) => Math.round(kg * PRIME_USD_TONNE / 1000 * 100) / 100;
   const EST_CONNAISSEMENT = /^SC\d{5,7}-\d{4}-\d+-\d+$/i;
 
+  // ---------- RECONNAISSANCE SOUPLE DU NOM D'UNE COOPÉRATIVE (demande de Nabi, 13/12) ----------
+  // Le nom dans ORIGEN peut différer de celui de RACP (ex. « SCOOPS-REUSSITE » / « Société Coopérative Réussite Simplifié (SCRSCOOPS) » / « SCR SCOOPS »).
+  // On accepte dès qu'une ressemblance logique existe : un mot distinctif commun (à une faute près, singulier/pluriel), ou un mot collé dans l'autre (SCOOPS dans SCRSCOOPS).
+  // Les mots génériques (coopérative, société, scoops, ca…) ne suffisent pas seuls, sauf si le nom n'a rien d'autre. Le numéro de connaissement reste la clé qui identifie le camion.
+  const MOTS_GENERIQUES = new Set(['COOP', 'COOPS', 'COOPERATIVE', 'COOPERATIVES', 'SOCIETE', 'SOC', 'SCOOP', 'SCOOPS', 'SCOOPSCA', 'SCOOPCA', 'CA', 'SC', 'SA', 'SARL', 'SCA', 'SCR', 'SIMPLIFIE', 'SIMPLIFIEE', 'SIMPLIFIES', 'DE', 'DU', 'DES', 'LA', 'LE', 'LES', 'ET', 'D', 'L', 'AGRICOLE', 'AGRICOLES', 'GROUPEMENT', 'GROUPE', 'UNION', 'PRODUCTEURS', 'PRODUCTEUR', 'CACAO', 'CACAOYERS', 'CAFE', 'CAFECACAO', 'COOPCA', 'ECORIGINE']);
+  const racine = (t) => { t = String(t || '').replace(/(.)\1+/g, '$1'); return t.length > 4 ? t.replace(/[SXE]$/, '') : t; };
+  const dist1 = (a, b) => { if (a === b) return true; if (Math.abs(a.length - b.length) > 1) return false; let i = 0; while (i < a.length && i < b.length && a[i] === b[i]) i++; if (a.length === b.length) return a.slice(i + 1) === b.slice(i + 1); return a.length > b.length ? a.slice(i + 1) === b.slice(i) : b.slice(i + 1) === a.slice(i); };
+  const motsDe = (s) => { const t = N(s).split(' ').filter((x) => x.length >= 3); const d = t.filter((x) => !MOTS_GENERIQUES.has(x)); return (d.length ? d : t).map(racine); };
+  const motsProches = (x, y) => x === y || (Math.min(x.length, y.length) >= 4 && (x.indexOf(y) === 0 || y.indexOf(x) === 0)) || (Math.min(x.length, y.length) >= 5 && dist1(x, y)) || (Math.min(x.length, y.length) >= 5 && (x.indexOf(y) >= 0 || y.indexOf(x) >= 0));
+  function memeCoop(nomsRacp, nomsOrigen) {
+    const A = (nomsRacp || []).map(N).filter(Boolean), B = (nomsOrigen || []).map(N).filter(Boolean);
+    return A.some((a) => B.some((b) => {
+      if (a === b || (a.length > 4 && b.length > 4 && (a.indexOf(b) >= 0 || b.indexOf(a) >= 0))) return true;
+      const ma = motsDe(a), mb = motsDe(b);
+      return ma.some((x) => mb.some((y) => motsProches(x, y)));
+    }));
+  }
+
   // ---------- LOGIQUE (pure, testable) ----------
   // lignes : [{ id, activite, statut, de, refVendeur, vers, refAcheteur, rapportePar, sousProduit, volume, date }]
   // camions : camions d'ORIGEN (action « camions »)
@@ -38,7 +56,7 @@
   // niveau : 'ok' (valider) · 'arrondi' (valider, écart d'1 kg) · 'examiner' · 'erreur' · 'hors' (pas un camion) · 'clos' (annulé / rejeté / retiré)
   function evaluer(lignes, camions, coopsCampagne) {
     // coopsCampagne : noms (normalisés) des coopératives qui ont déchargé cette campagne selon ORIGEN ; null = liste indisponible, pas de filtre
-    const dansCampagne = (nom) => { const a = N(nom); return !coopsCampagne || !a || coopsCampagne.some((n) => n === a || (a.length > 4 && n.length > 4 && (n.indexOf(a) >= 0 || a.indexOf(n) >= 0))); };
+    const dansCampagne = (nom) => { const a = N(nom); return !coopsCampagne || !a || coopsCampagne.some((n) => n === a || (a.length > 4 && n.length > 4 && (n.indexOf(a) >= 0 || a.indexOf(n) >= 0))) || memeCoop([nom], coopsCampagne); };
     const parConn = {}; (camions || []).forEach((c) => { (parConn[c.connaissement] = parConn[c.connaissement] || []).push(c); });
     const actifs = ['A confirmer', 'Confirmé'];
     const groupes = {};
@@ -89,7 +107,9 @@
       else if (g.ventes.length > 1) examiner.push(g.ventes.length + ' ventes pour ce connaissement mais annulation(s) passée(s) : net conforme (' + fmt(g.net) + ' kg)');
       // 2. coopérative
       const acheteurRef = N(l.refAcheteur), nom = N(o.coop), complet = N(o.coop_complet);
-      if (nom && acheteurRef && acheteurRef !== nom && complet.indexOf(acheteurRef) < 0 && acheteurRef.indexOf(nom) < 0) erreurs.push('Coopérative : RACP « ' + l.refAcheteur + ' » ≠ ORIGEN « ' + o.coop + ' »');
+      // le nom côté RACP peut être écrit autrement que dans ORIGEN : on compare le nom complet de la coopérative (« de ») ET la référence acheteur, avec une reconnaissance souple
+      const memeNomRacp = acheteurRef === nom || (acheteurRef && (complet.indexOf(acheteurRef) >= 0 || acheteurRef.indexOf(nom) >= 0)) || memeCoop([l.de, l.refAcheteur], [o.coop, o.coop_complet, o.fournisseur]);
+      if (nom && (acheteurRef || N(l.de)) && !memeNomRacp) erreurs.push('Coopérative : RACP « ' + (l.refAcheteur || l.de) + ' » ≠ ORIGEN « ' + o.coop + ' »');
       // 3. acheteur = ECORIGINE
       if (N(l.vers).indexOf('ECORIGINE') < 0) erreurs.push('Acheteur « ' + l.vers + ' » ≠ ECORIGINE S.A');
       // 4. camion refoulé / pas RA
@@ -135,7 +155,8 @@
     // Vendeur
     // Le code RA n'est pas contrôlé (certificats non saisis dans ORIGEN) : on vérifie le NOM de la coopérative
     const noms = [o.fournisseur, o.coop, o.coop_complet].map(N).filter(Boolean);
-    const memeNom = (a) => { a = N(a); return !!a && noms.some((n) => n === a || (a.length > 4 && (n.indexOf(a) >= 0 || a.indexOf(n) >= 0))); };
+    // Reconnaissance souple (13/12) : le nom RACP peut différer de celui d'ORIGEN ; on regarde ensemble le nom du vendeur, la référence acheteur et le nom de la ligne
+    const memeNom = (a) => { const x = N(a); return !!x && (noms.some((n) => n === x || (x.length > 4 && (n.indexOf(x) >= 0 || x.indexOf(n) >= 0))) || memeCoop([a, d.vendeurNom, d.acheteurRef, l && l.de], noms)); };
     ctrl(memeNom(d.vendeurNom), 'Nom du vendeur = coopérative (' + d.vendeurNom + ')', 'Nom du vendeur « ' + d.vendeurNom + ' » ≠ coopérative ORIGEN « ' + (o.fournisseur || o.coop) + ' »');
     ctrl(d.vendeurRef === conn, 'Référence vendeur = connaissement', 'Référence vendeur « ' + d.vendeurRef + ' » ≠ connaissement ' + conn);
     ctrl(d.vendeurContrat === conn, 'N° de contrat vendeur = connaissement', 'N° de contrat vendeur « ' + d.vendeurContrat + ' » ≠ connaissement ' + conn);
@@ -164,12 +185,11 @@
     ctrl(N(d.commentaire).indexOf(N(PHRASE_PRIME)) >= 0, 'Commentaire : phrase sur la prime utilisée présente', d.commentaire ? 'Commentaire « ' + d.commentaire + ' » : la phrase sur la prime utilisée est absente' : 'Commentaire vide : la phrase sur la prime utilisée est absente (« ' + PHRASE_PRIME + ' »)');
     // Pièces jointes : liasse = connaissement + ticket de pesée
     const pj = d.pieces || [];
-    // Le ticket de pesée est la pièce sur laquelle on déclare : indispensable. Le connaissement l'accompagne normalement.
-    if (!pj.length) E.push('Aucune pièce jointe : il faut au moins le ticket de pesée (idéalement + le connaissement)');
+    // Décision de Nabi (13/12) : ce qui compte, c'est qu'un document soit déposé. Le nom du fichier peut être différent de celui d'ORIGEN (« B16.pdf », « C1.pdf »…) : il n'est plus exigé.
+    if (!pj.length) E.push('Aucune pièce jointe : la coopérative doit déposer au moins la liasse (ticket de pesée, idéalement + connaissement)');
     else {
       const aPes = pj.some((n) => /pes|ticket|bulletin|reception/i.test(n)), aCon = pj.some((n) => /connaiss/i.test(n));
-      if (!aPes) E.push('Ticket de pesée non reconnu dans les pièces jointes « ' + pj.join(' ; ') + ' » : à vérifier');
-      else OK.push('Ticket de pesée joint' + (aCon ? ' + connaissement' : ' (sans connaissement)') + ' : ' + pj.join(' + '));
+      OK.push(pj.length + ' pièce' + (pj.length > 1 ? 's' : '') + ' jointe' + (pj.length > 1 ? 's' : '') + ' : ' + pj.join(' + ') + (aPes ? (aCon ? ' (ticket + connaissement reconnus)' : ' (ticket de pesée reconnu)') : ' (noms libres, acceptés : l\u2019important est que le document soit déposé)'));
     }
     if (d.redevance !== null) OK.push('Redevance de participation : ' + d.redevance + ' USD (calculée par RACP)');
     return { E, X, OK };
@@ -186,7 +206,7 @@
     if (!has((v) => N(v).indexOf('ECORIGINE') === 0)) R.push('acheteur ECORIGINE absent');
     return { ok: !R.length, raisons: R };
   }
-  if (typeof module !== 'undefined' && module.exports) { module.exports = { evaluer, manquants, controleDetail, verifierConfirmation }; }
+  if (typeof module !== 'undefined' && module.exports) { module.exports = { evaluer, manquants, controleDetail, verifierConfirmation, memeCoop }; }
   if (typeof document === 'undefined') return;
 
   // ---------- LECTURE DE LA PAGE (OutSystems : tableau « wtTableTransactions ») ----------
