@@ -6044,7 +6044,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-13-905';
+const APP_VERSION = '2026-12-13-906';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -41414,6 +41414,27 @@ function declAnoCoopIds(nomRacp){
   if (mots.length) (state.cooperatives||[]).forEach(c=>{ const nc = declAliasCle((c.nom||'')+' '+(c.nom_complet||'')).split(' '); if (mots.some(m=>nc.indexOf(m)>=0)) ids.add(c.id); });
   return ids;
 }
+// Nom court (sigle) d'une coopérative pour nommer son fichier : « DMD COOPCA », « CTW COOPCA », « SCOOPS CPASD »… On part du nom ORIGEN de la coopérative reconnue (alias, puis meilleure ressemblance de mots) ;
+// à défaut, du sigle entre parenthèses ou des mots utiles du nom RACP. « COOP-CA » (n'importe où dans le nom) est rangé à la fin sous la forme « COOPCA ».
+function declAnoSigle(nomRacp){
+  const cle = declAliasCle(nomRacp), mots = cle.split(' ').filter(x=>x.length>=3 && DECL_MOTS_GEN.indexOf(x)<0);
+  const ali = (state.declAlias||[]).filter(a=>a.cle===cle && a.cooperative_id).map(a=>a.cooperative_id);
+  let best = null, top = 0, egal = false;
+  (state.cooperatives||[]).forEach(c=>{
+    const nc = declAliasCle((c.nom||'')+' '+(c.nom_complet||'')).split(' ');
+    const sc = ali.indexOf(c.id)>=0 ? 1000 : mots.filter(m=>nc.indexOf(m)>=0).length;
+    if (sc>top){ top = sc; best = c; egal = false; } else if (sc===top && sc>0) egal = true;
+  });
+  let base;
+  if (best && !egal && top>0) base = best.nom || best.nom_complet;
+  else { const par = /\(([^)]{2,30})\)/.exec(String(nomRacp||'')); base = par ? par[1] : (mots.length ? mots.join(' ') : cle); }
+  let t = declAliasCle(base).split(' ').filter(Boolean), coopca = false;
+  for (let i=0;i<t.length;i++){ if (t[i]==='COOPCA'){ t.splice(i,1); coopca = true; break; } if (t[i]==='COOP' && t[i+1]==='CA'){ t.splice(i,2); coopca = true; break; } }
+  if (coopca) t.push('COOPCA');
+  return (t.join(' ').replace(/\bSCPOOS\b/g,'SCOOPS') || 'COOPERATIVE').slice(0,50);   // le nom ORIGEN d'Agri-Bio contient la faute « SCPOOS » : corrigée dans le nom du fichier seulement
+}
+// Nom du fichier demandé par Nabi (13/12) : « Rapport d'anomalie déclaration RA <coopérative> »
+function declAnoNomFichier(g){ return 'Rapport d\'anomalie déclaration RA '+declAnoSigle(g.nom)+'.xlsx'; }
 // Déclaration dont la référence vendeur n'est pas un connaissement (ex. le code RA de la coopérative) : on cherche, parmi les camions RA de cette coopérative pas encore déclarés, ceux qui ont exactement ce poids net.
 function declAnoSuggerer(l){
   const ids = declAnoCoopIds(l.cooperative), vol = Number(l.volume_kg)||0, pris = {};
@@ -41530,16 +41551,16 @@ async function declAnoLancer(){
   const p = state.modal && state.modal.type==='declAno' ? state.modal.payload : null; if (!p) return;
   const G = declAnoGroupes(p.incl).filter(g=>p.sel.has(g.cle)); if (!G.length){ showToast('Coche au moins une coopérative.'); return; }
   let ExcelJS; try{ ExcelJS = await qcChargerExcelJS(); }catch(e){ showToast('Impossible de préparer le classeur : '+e.message, 'error'); return; }
-  const date = new Date().toISOString().slice(0,10);
   try{
     if (G.length===1){
-      await qcTelechargerClasseur(declAnoClasseur(ExcelJS, G[0]), 'Rapport_anomalies_declarations_RA_'+declEtatNomFichier(G[0].nom)+'_'+date+'.xlsx');
+      await qcTelechargerClasseur(declAnoClasseur(ExcelJS, G[0]), declAnoNomFichier(G[0]));
       showToast('Rapport Excel prêt : '+G[0].nom+'.', 'success');
     } else {
       if (typeof JSZip === 'undefined'){ showToast('La bibliothèque de compression n\'a pas pu se charger (connexion internet requise).', 'error'); return; }
       const zip = new JSZip();
-      for (const g of G) zip.file('Rapport_anomalies_declarations_RA_'+declEtatNomFichier(g.nom)+'_'+date+'.xlsx', await declAnoClasseur(ExcelJS, g).xlsx.writeBuffer());
-      telechargerBlob(await zip.generateAsync({ type:'blob' }), 'Rapports_anomalies_declarations_RA_'+date+'.zip');
+      const pris = {};
+      for (const g of G){ let nf = declAnoNomFichier(g), k = 2; while (pris[nf]) nf = declAnoNomFichier(g).replace(/\.xlsx$/,' ('+(k++)+').xlsx'); pris[nf] = 1; zip.file(nf, await declAnoClasseur(ExcelJS, g).xlsx.writeBuffer()); }
+      telechargerBlob(await zip.generateAsync({ type:'blob' }), 'Rapports d\'anomalie déclaration RA.zip');
       showToast(G.length+' rapports prêts : un fichier Excel par coopérative (ZIP).', 'success');
     }
     closeModal();
