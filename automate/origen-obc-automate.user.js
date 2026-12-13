@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ORIGEN → OBC (automate de saisie des achats)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.4.81
+// @version      0.4.82
 // @description  Renseigne l'ERP OBC (onpointsunrise.com) à partir d'un lot copié depuis ORIGEN : compte tiers, coopérative, transporteur, producteur, connaissement brousse, données livraison, pesée, bordereau. Cherche avant de créer, remplit chaque écran et s'arrête avant « Enregistrer » pour validation.
 // @author       ECORIGINE — ORIGEN
 // @match        https://onpointsunrise.com/*
@@ -14,7 +14,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.4.81';
+  const VERSION = '0.4.82';
   const CLE = 'origen_obc_etat';
   const ORIGEN_URL = 'https://nabiouague-cpu.github.io/eco-traca/index.html';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/obc-file';   // file d'attente ORIGEN (lecture des lots, retour des résultats)
@@ -297,6 +297,7 @@
   const ANOMALIES = [
     { id: 'transporteur-liste-tronquee', motif: /sans effet après 90 s[\s\S]*Enregistrement effectué|Transporteur .*introuvable dans OBC/i, resume: 'transporteur enregistré mais non retrouvé : liste d\u2019OBC tronquée quand le nom commence par un mot courant (COOP-CA, COMPAGNIE…)', corrigee: '0.4.78 (recherche sur le mot le plus distinctif)' },
     { id: 'formulaire-non-ouvert', motif: /Le formulaire ne s'est pas ouvert/i, resume: 'formulaire OBC qui ne s\u2019ouvre pas (incident passager)', corrigee: '0.4.78 (3 nouveaux essais automatiques)' },
+    { id: 'parcelle-sans-code', motif: /n.a PAS gardé le code de sa parcelle|OBC efface les cases de la parcelle/i, resume: 'le code de parcelle (P001) du producteur ne s\u2019enregistre pas dans OBC', corrigee: null },
     { id: 'producteur-sans-parcelle', motif: /a de parcelle avec un code/i, resume: 'OBC ne renvoie aucune parcelle avec code pour les producteurs de la coopérative (souvent 1er camion d\u2019une coopérative)', corrigee: null },
     { id: 'net-bordereau', motif: /Bordereau › net à payer/i, resume: 'net à payer d\u2019OBC différent d\u2019ORIGEN (voir l\u2019écart par kg)', corrigee: null },
     { id: 'liste-non-prise-en-compte', motif: /Liste non prise en compte par OBC/i, resume: 'une liste déroulante d\u2019OBC (campagne, connaissement usine…) ne retient pas la valeur : regarder « OBC contient » pour voir si l\u2019élément est déjà consommé ou absent', corrigee: null },
@@ -332,6 +333,7 @@
     try {
       const lib = (el) => { if (!el) return ''; const o = el.options && el.options[el.selectedIndex]; return o ? String(o.text || '').trim().slice(0, 40) : ''; };
       const lst = (id, nom) => { const el = q(id); if (el && el.options) d.push('liste ' + nom + ' : ' + (el.options.length - 1) + ' choix' + (lib(el) ? ', choisi « ' + lib(el) + ' »' : ', rien de choisi')); };
+      { const cp = q('#txtproducteur_parcelle_codeAdd0'); if (cp) d.push('formulaire producteur : code parcelle « ' + cp.value + ' », superficie « ' + ((q('#txtparcelle_superficie_totaleAdd0') || {}).value || '') + ' », potentiel « ' + ((q('#txtparcelle_production_potentielleAdd0') || {}).value || '') + ' », commodité « ' + lib(q('#txtcommodite_idAdd0')) + ' »'); }
       lst('#txtcampagne_idAdd', 'campagne'); lst('#txtpesee_brousse_idAdd', 'pesées'); lst('#txtconnaissement_usine_idAdd', 'connaissements usine'); lst('#txtproducteur_parcelle_idAdd0', 'parcelles');
       const code = e && e.lot && e.lot.pesee && e.lot.pesee.code; const sp = q('#txtpesee_brousse_idAdd');
       if (sp && code) d.push('pesée ' + code + (Array.from(sp.options).some((o) => String(o.text).includes(code)) ? ' PRÉSENTE' : ' ABSENTE') + ' dans la liste du formulaire');
@@ -995,6 +997,23 @@
     setInput(q('#txttransporteur_nom_chauffeurAdd'), lot.transporteur.chauffeur);
     e.note = 'Transporteur « ' + ch.nouveauNom + ' »' + (ch.nouveauNom !== lot.transporteur.nom.trim() ? ' (nouveau camion pour un transporteur déjà connu).' : '.'); return 'rempli';
   }
+  // 0.4.82 : Nabi signale que le code de la parcelle (P001) ne s'enregistre pas : les parcelles des producteurs sortent d'OBC sans code (« - CACAO »), et l'étape brousse ne trouve alors aucune parcelle utilisable.
+  // Noah (1) remet les 4 cases de la parcelle APRÈS que les listes d'OBC se sont stabilisées (OBC peut les vider quand il recharge une liste) et vérifie qu'elles tiennent, (2) après l'enregistrement, relit la parcelle du producteur créé et s'arrête avec un message clair si le code n'a pas été gardé.
+  async function parcellesCodees(prodId) {
+    const rep = await getJson('/AppMethods1/LoadAgroParcellesByCommoditeEtProducteurId?CommoditeId=2&ProducteurId=' + encodeURIComponent(prodId));
+    return (Array.isArray(rep) ? rep : []).filter((x) => x && x.Value !== '' && x.Value != null && x.Text && !/^\s*-/.test(x.Text));
+  }
+  async function fixerParcelleProducteur() {
+    const VAL = [['#txtproducteur_parcelle_codeAdd0', 'P001'], ['#txtparcelle_superficie_totaleAdd0', '1'], ['#txtparcelle_superficie_commoditeAdd0', '1'], ['#txtparcelle_production_potentielleAdd0', '1000']];
+    for (let i = 0; i < 4; i++) {
+      let bouge = false;
+      const cm = q('#txtcommodite_idAdd0'); if (cm && cm.value !== '2') { setSelect(cm, '2'); bouge = true; await dormir(1200); }
+      for (const [id, v] of VAL) { const el = q(id); if (el && String(el.value).trim() !== v) { setInput(el, v); bouge = true; await dormir(300); } }
+      await dormir(1200);
+      if (!bouge) { await dormir(1500); if (VAL.every(([id, v]) => { const el = q(id); return !el || String(el.value).trim() === v; })) return true; }
+    }
+    return VAL.every(([id, v]) => { const el = q(id); return !el || String(el.value).trim() === v; });
+  }
   async function etapeProducteur(e) {
     const lot = e.lot;
     // 1) page Historique des producteurs filtrée sur la coopérative ; 2) en secours, la liste qu'OBC utilise dans ses formulaires
@@ -1005,7 +1024,11 @@
     if (e.ids.fournisseur_id) {
       let liste = []; try { liste = await getJson('/AppMethods1/LoadAgroProducteursByFournisseurId2?FournisseurId=' + e.ids.fournisseur_id); } catch (err) { liste = []; }
       const prods = liste.filter((p) => jsonVal(p) !== '' && jsonTxt(p) !== '');
-      if (prods.length) { const nomL = N((lot.producteur.nom || '') + ' ' + (lot.producteur.prenoms || '')); const choisi = prods.find((p) => N(jsonTxt(p)).startsWith(nomL)) || prods[0]; e.ids.producteur_id = jsonVal(choisi); e.fait[6] = 'déjà dans OBC : ' + jsonTxt(choisi); journal(e, 'Producteur trouvé : ' + jsonTxt(choisi)); return 'suivant'; }
+      if (prods.length) { const nomL = N((lot.producteur.nom || '') + ' ' + (lot.producteur.prenoms || '')); const choisi = prods.find((p) => N(jsonTxt(p)).startsWith(nomL)) || prods[0]; e.ids.producteur_id = jsonVal(choisi); e.fait[6] = 'déjà dans OBC : ' + jsonTxt(choisi); journal(e, 'Producteur trouvé : ' + jsonTxt(choisi));
+        if (e.producteurCree) { let ok = []; try { ok = await parcellesCodees(jsonVal(choisi)); } catch (er) { journal(e, 'Parcelles du producteur créé illisibles : ' + String(er && er.message || er).slice(0, 80)); ok = null; }
+          if (ok && !ok.length) throw new Error('Le producteur ' + jsonTxt(choisi) + ' est enregistré dans OBC, mais OBC n\u2019a PAS gardé le code de sa parcelle (P001) : sa parcelle sort sans code. Noah ne peut pas saisir le connaissement tant qu\u2019une parcelle n\u2019a pas de code.');
+          if (ok) journal(e, 'Parcelle du producteur créé vérifiée dans OBC : ' + ok.map((x) => x.Text).join(', ')); }
+        return 'suivant'; }
     }
     let lignesP = [];
     for (const mot of motsCle) { const docP = await getHtml('/AgroAchatProducteur/Index?filter=' + encodeURIComponent(mot) + '&pageSize=200'); lignesP = lignesTable(docP).filter((l) => N(l.c[2]) === N(nomCoop)); if (lignesP.length) break; }
@@ -1031,6 +1054,8 @@
     setInput(q('#txtproducteur_parcelle_codeAdd0'), 'P001');
     setInput(q('#txtparcelle_superficie_totaleAdd0'), '1'); setInput(q('#txtparcelle_superficie_commoditeAdd0'), '1'); setInput(q('#txtparcelle_production_potentielleAdd0'), '1000');
     const manques = await reappliquer(f); if (manques.length) throw new Error('Liste non prise en compte par OBC : ' + manques.join(', '));
+    if (!(await fixerParcelleProducteur())) throw new Error('OBC efface les cases de la parcelle du producteur (code P001, superficies, production) : code lu « ' + ((q('#txtproducteur_parcelle_codeAdd0') || {}).value || '') + ' » au lieu de P001. Rien n\u2019est enregistré.');
+    e.producteurCree = true; ecrireEtat(e);
     e.note = 'Producteur ' + p.nom + ' ' + p.prenoms + (p.pca ? ' (PCA de la coopérative).' : p.chauffeur ? ' (PCA non renseigné : nom du chauffeur).' : p.fictif ? ' (nom neutre : ni PCA ni producteur dans ORIGEN).' : '.'); return 'rempli';
   }
   // Existence : les pages « Historique » d'OBC acceptent un filtre exact dans l'adresse ; la colonne 4 porte le numéro.
