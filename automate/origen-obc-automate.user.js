@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ORIGEN → OBC (automate de saisie des achats)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.4.84
+// @version      0.4.85
 // @description  Renseigne l'ERP OBC (onpointsunrise.com) à partir d'un lot copié depuis ORIGEN : compte tiers, coopérative, transporteur, producteur, connaissement brousse, données livraison, pesée, bordereau. Cherche avant de créer, remplit chaque écran et s'arrête avant « Enregistrer » pour validation.
 // @author       ECORIGINE — ORIGEN
 // @match        https://onpointsunrise.com/*
@@ -14,7 +14,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.4.84';
+  const VERSION = '0.4.85';
   const CLE = 'origen_obc_etat';
   const ORIGEN_URL = 'https://nabiouague-cpu.github.io/eco-traca/index.html';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/obc-file';   // file d'attente ORIGEN (lecture des lots, retour des résultats)
@@ -297,6 +297,7 @@
   const ANOMALIES = [
     { id: 'transporteur-liste-tronquee', motif: /sans effet après 90 s[\s\S]*Enregistrement effectué|Transporteur .*introuvable dans OBC/i, resume: 'transporteur enregistré mais non retrouvé : liste d\u2019OBC tronquée quand le nom commence par un mot courant (COOP-CA, COMPAGNIE…)', corrigee: '0.4.78 (recherche sur le mot le plus distinctif)' },
     { id: 'formulaire-non-ouvert', motif: /Le formulaire ne s'est pas ouvert/i, resume: 'formulaire OBC qui ne s\u2019ouvre pas (incident passager)', corrigee: '0.4.78 (3 nouveaux essais automatiques)' },
+    { id: 'bordereau-programme-paiement', motif: /rattach[ée] à une programmation de paiement/i, resume: 'OBC refuse de supprimer le bordereau : il est rattaché à une programmation de paiement fournisseur. Noah ne peut pas le refaire tant que cette programmation existe : à supprimer par la comptabilité dans OBC, puis redemander le camion', corrigee: 'non corrigeable par Noah (refus d\u2019OBC)' },
     { id: 'parcelle-sans-code', motif: /n.a PAS gardé le code de sa parcelle|OBC efface les cases de la parcelle/i, resume: 'le code de parcelle (P001) du producteur ne s\u2019enregistre pas dans OBC', corrigee: null },
     { id: 'producteur-sans-parcelle', motif: /a de parcelle avec un code/i, resume: 'OBC ne renvoie aucune parcelle avec code pour les producteurs de la coopérative (souvent 1er camion d\u2019une coopérative)', corrigee: null },
     { id: 'net-bordereau', motif: /Bordereau › net à payer/i, resume: 'net à payer d\u2019OBC différent d\u2019ORIGEN (voir l\u2019écart par kg)', corrigee: null },
@@ -343,7 +344,7 @@
   }
   function etiqueterAnomalie(e, texte, diag) {
     const a = ANOMALIES.find((x) => x.motif.test(String(texte || '')));
-    const marque = a ? ' ‹anomalie connue « ' + a.id + ' » : ' + a.resume + ' — ' + (a.corrigee ? 'corrigée dans Noah ' + a.corrigee : 'pas encore corrigée') + '›' : ' ‹NOUVELLE anomalie, inconnue de Noah›';
+    const marque = a ? ' ‹anomalie connue « ' + a.id + ' » : ' + a.resume + ' — ' + (a.corrigee ? (/^non /.test(a.corrigee) ? a.corrigee : 'corrigée dans Noah ' + a.corrigee) : 'pas encore corrigée') + '›' : ' ‹NOUVELLE anomalie, inconnue de Noah›';
     let vis = ''; try { const v = erreurVisible(); if (v && String(texte).indexOf(v.slice(0, 40)) < 0) vis = ' | Écran OBC : ' + v; } catch (er) { /* facultatif */ }
     let ctx = ''; try { const j = ((e && e.journal) || []).slice(-3).join(' // '); if (j) ctx = ' | Journal : ' + j; } catch (er) { /* facultatif */ }
     return (String(texte) + marque + (diag ? ' | OBC contient : ' + diag : '') + vis + ctx).slice(0, 1800);
@@ -1560,7 +1561,7 @@
   }
   // Ce qu'OBC a répondu à la dernière suppression (avant, Noah ne lisait que le code HTTP : un refus d'OBC en 200 passait inaperçu).
   let reponseSuppr = null;
-  const repSuppr = () => reponseSuppr ? ' — OBC a répondu (HTTP ' + reponseSuppr.http + (/Login|Account/i.test(reponseSuppr.url) ? ', renvoyé vers la connexion : session expirée ?' : '') + ') : « ' + (reponseSuppr.texte || '(réponse vide)') + ' »' : '';
+  const repSuppr = () => { if (!reponseSuppr) return ''; let t = reponseSuppr.texte || ''; try { const j = JSON.parse(t); if (j && j.mess) t = j.mess; } catch (_) { /* texte brut */ } return ' — OBC a répondu (HTTP ' + reponseSuppr.http + (/Login|Account/i.test(reponseSuppr.url) ? ', renvoyé vers la connexion : session expirée ?' : '') + ') : « ' + (t || '(réponse vide)') + ' »'; };
   // Après une suppression, OBC peut mettre quelques secondes à retirer la ligne de sa liste : on revérifie 3 fois avant de conclure qu'elle est restée.
   const encore = async (fn, e) => { for (let i = 0; i < 3; i++) { if (!(await fn(e))) return false; await dormir(2000); } return !!(await fn(e)); };
   const NOMS_REPRISE = { 7: 'la saisie depuis le début', 8: 'les données livraison', 9: 'la pesée', 10: 'le bordereau' };
