@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ORIGEN → OBC (automate de saisie des achats)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.4.77
+// @version      0.4.78
 // @description  Renseigne l'ERP OBC (onpointsunrise.com) à partir d'un lot copié depuis ORIGEN : compte tiers, coopérative, transporteur, producteur, connaissement brousse, données livraison, pesée, bordereau. Cherche avant de créer, remplit chaque écran et s'arrête avant « Enregistrer » pour validation.
 // @author       ECORIGINE — ORIGEN
 // @match        https://onpointsunrise.com/*
@@ -14,7 +14,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.4.77';
+  const VERSION = '0.4.78';
   const CLE = 'origen_obc_etat';
   const ORIGEN_URL = 'https://nabiouague-cpu.github.io/eco-traca/index.html';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/obc-file';   // file d'attente ORIGEN (lecture des lots, retour des résultats)
@@ -119,7 +119,7 @@
   // 0.4.75 : refus passagers d'OBC (HTTP 403/429, listes déroulantes qui ne se chargent pas, pesée brousse absente de la liste) à N'IMPORTE QUELLE étape (8 à 10 comprises).
   // Rien n'est enregistré avant « Enregistrer » : Noah attend de plus en plus longtemps (45 s, 90 s, 150 s) puis refait la MÊME étape, avant de compter un échec.
   // Les listes « Origine / Destination » (référentiel d'OBC à compléter à la main) sont exclues : un nouvel essai n'y changerait rien.
-  const incidentOBC = (m) => /HTTP (403|429) sur|Liste non prise en compte par OBC|non reconnu dans la liste OBC(?![\s\S]*référentiel)/i.test(m || '');
+  const incidentOBC = (m) => /HTTP (403|429) sur|Liste non prise en compte par OBC|non reconnu dans la liste OBC(?![\s\S]*référentiel)|Le formulaire ne s'est pas ouvert|a de parcelle avec un code/i.test(m || '');
   const DELAIS_INCIDENT = [45000, 90000, 150000];   // redirection d'OBC vers le menu : quelques nouveaux essais suffisent, pas 10 minutes
   async function suivantFile() {
     const f = lireFile(); if (!f.actif || f.pause) return false;
@@ -284,12 +284,29 @@
     const f = lireFile(); const num = (e.lot.bordereau && e.lot.bordereau.numero) || '';
     let an = []; try { an = await controleLot(e.lot); } catch (er) { an = [{ maillon: 'Lecture OBC', etape: 1, champ: 'erreur', attendu: '', trouve: String(er && er.message || er).slice(0, 120) }]; }
     try { await api('controle', { achat_id: e.lot.achat_id, anomalies: an, mineurs: an.mineurs || [] }); } catch (er) { /* le contrôle sera refait */ }
-    if (an.length) { const t = 'Contrôle OBC : ' + an.slice(0, 4).map((a) => a.maillon + ' › ' + a.champ + ' (attendu ' + a.attendu + ', trouvé ' + a.trouve + ')').join(' ; '); await rapporter(e.lot.achat_id, 'echec', t, ''); noterEchec(f, e.lot, t); ecrireFile(f); noterResultat(false, e.lot.connaissement.numero + ' : ' + t); effacerEtat(); afficherEtat(); afficherFile(); dormir(600).then(boucle); return; }
+    if (an.length) { const t = 'Contrôle OBC : ' + an.slice(0, 4).map((a) => a.maillon + ' › ' + a.champ + ' (attendu ' + a.attendu + ', trouvé ' + a.trouve + ')').join(' ; '); await rapporter(e.lot.achat_id, 'echec', etiqueterAnomalie(e, t), ''); noterEchec(f, e.lot, t); ecrireFile(f); noterResultat(false, e.lot.connaissement.numero + ' : ' + t); effacerEtat(); afficherEtat(); afficherFile(); dormir(600).then(boucle); return; }
     let valid = ''; try { valid = await validerWorkflowBordereau(e); journal(e, 'Validation du workflow : ' + valid); } catch (er) { valid = 'impossible (' + (er && er.message || er) + ') : à approuver à la main'; }
     await rapporter(e.lot.achat_id, 'saisi', '', num);
     const ratt = noterRattrape(f, e.lot);
     f.saisis = (f.saisis || 0) + 1; f.consecutifs = 0; ecrireFile(f); noterResultat(true, e.lot.connaissement.numero + ' : saisi et contrôlé dans OBC (bordereau ' + num + '). Tous les champs concordent avec ORIGEN. Workflow : ' + valid + '.' + (ratt ? ' ⚠ La saisie avait échoué (' + ratt.texte + ') : refaite, rattrapée et validée.' : ''));
     effacerEtat(); afficherEtat(); afficherFile(); dormir(600).then(boucle);
+  }
+  // ---------- mémoire des anomalies (0.4.78) ----------
+  // Chaque échec est reconnu d'après ce registre et étiqueté « anomalie connue » (avec l'état de sa correction) ou « NOUVELLE anomalie ».
+  // On y ajoute, à chaque anomalie traitée, une ligne : ainsi Nabi voit tout de suite si un échec est un revenant (et pourquoi), et une anomalie nouvelle arrive avec son contexte (journal du camion + message affiché par OBC).
+  const ANOMALIES = [
+    { id: 'transporteur-liste-tronquee', motif: /sans effet après 90 s[\s\S]*Enregistrement effectué|Transporteur .*introuvable dans OBC/i, resume: 'transporteur enregistré mais non retrouvé : liste d\u2019OBC tronquée quand le nom commence par un mot courant (COOP-CA, COMPAGNIE…)', corrigee: '0.4.78 (recherche sur le mot le plus distinctif)' },
+    { id: 'formulaire-non-ouvert', motif: /Le formulaire ne s'est pas ouvert/i, resume: 'formulaire OBC qui ne s\u2019ouvre pas (incident passager)', corrigee: '0.4.78 (3 nouveaux essais automatiques)' },
+    { id: 'producteur-sans-parcelle', motif: /a de parcelle avec un code/i, resume: 'OBC ne renvoie aucune parcelle avec code pour les producteurs de la coopérative (souvent 1er camion d\u2019une coopérative)', corrigee: null },
+    { id: 'net-bordereau', motif: /Bordereau › net à payer/i, resume: 'net à payer d\u2019OBC différent d\u2019ORIGEN (voir l\u2019écart par kg)', corrigee: null },
+    { id: 'fournisseur-bordereau', motif: /fournisseur du bordereau est introuvable/i, resume: 'OBC ne retrouve pas le fournisseur à partir de la pesée', corrigee: null }
+  ];
+  function etiqueterAnomalie(e, texte) {
+    const a = ANOMALIES.find((x) => x.motif.test(String(texte || '')));
+    const marque = a ? ' ‹anomalie connue « ' + a.id + ' » : ' + a.resume + ' — ' + (a.corrigee ? 'corrigée dans Noah ' + a.corrigee : 'pas encore corrigée') + '›' : ' ‹NOUVELLE anomalie, inconnue de Noah›';
+    let vis = ''; try { const v = erreurVisible(); if (v && String(texte).indexOf(v.slice(0, 40)) < 0) vis = ' | Écran OBC : ' + v; } catch (er) { /* facultatif */ }
+    let ctx = ''; try { const j = ((e && e.journal) || []).slice(-3).join(' // '); if (j) ctx = ' | Journal : ' + j; } catch (er) { /* facultatif */ }
+    return (String(texte) + marque + vis + ctx).slice(0, 900);
   }
   async function echecLot(e, msg) {
     const f = lireFile(); const texte = ETAPES[e.etape - 1] + ' : ' + msg;
@@ -305,7 +322,7 @@
         }
       }
     }
-    await rapporter(e.lot.achat_id, 'echec', texte, '');
+    await rapporter(e.lot.achat_id, 'echec', etiqueterAnomalie(e, texte), '');
     noterEchec(f, e.lot, texte); f.consecutifs = (f.consecutifs || 0) + 1;
     if (f.consecutifs >= 3) { f.actif = false; f.dernier = 'File arrêtée : 3 échecs de suite. Dernier : ' + texte; }
     ecrireFile(f); noterResultat(false, e.lot.connaissement.numero + ' : ÉCHEC — ' + texte); effacerEtat(); afficherEtat(); afficherFile(); dormir(600).then(boucle);
@@ -691,6 +708,14 @@
       if (s) { const opts = [...s.options].filter((o) => o.value !== ''); const sel = opts.find((o) => o.selected && o.value !== ''); res = { choisi: sel ? sel.text.trim() : '', options: opts.map((o) => o.text.trim()) }; } } catch (er) { /* fiche illisible : on garde le comportement d'avant */ }
     return (_cacheFiches[id] = res);
   }
+  // 0.4.78 : le filtre d'OBC ne prend qu'UN mot. Chercher sur le 1er mot d'un nom comme « COOP-CA FOUDANRA » ou « COMPAGNIE ABDUL TRANSPORT » ramène des dizaines de transporteurs : la liste est tronquée,
+  // le transporteur qu'on vient d'enregistrer n'y apparaît plus, Noah croit que l'enregistrement est « sans effet » (13/12/2026 : COOP-CA WENDE, COOP-CA FOUDANRA) ou en recrée un. On cherche donc sur le mot le plus distinctif.
+  const MOTS_COURANTS_TRANSP = ['COOP-CA', 'COOPCA', 'COOP', 'CA', 'SCOOPS', 'SCOOP', 'SOCIETE', 'COOPERATIVE', 'COMPAGNIE', 'TRANSPORT', 'TRANSPORTS', 'TRANSPORTEUR', 'ETS', 'ETABLISSEMENT', 'ETABLISSEMENTS', 'STE', 'SARL', 'SA', 'SAS', 'GROUPE', 'DE', 'DU', 'DES', 'LA', 'LE', 'ET', 'AND', 'ET-FILS', 'FILS', 'SERVICES', 'SERVICE', 'LOGISTIQUE', 'CI'];
+  function motTransporteur(nom) {
+    const mots = N(nom).split(' ').filter(Boolean); if (!mots.length) return '';
+    const utiles = mots.filter((m) => m.length >= 3 && !MOTS_COURANTS_TRANSP.includes(m));
+    return utiles.length ? utiles.reduce((a, b) => (b.length > a.length ? b : a)) : mots[0];
+  }
   async function listerTransporteurs(nom) {
     const doc = await getHtml('/AgroParametrageTransporteur/GetAllAgroTransporteurs?id_entite=&filter=' + encodeURIComponent(nom));
     return lignesTable(doc).map((l) => ({ nom: l.c[2], code: l.c[3], veh: l.c[4], rem: l.c[5], chauffeur: l.c[6] })).filter((r) => r.nom);
@@ -906,7 +931,7 @@
     const lot = e.lot;
     if (e.ids.transporteur_nom) return 'suivant';
     if (!lot.transporteur.nom) { e.fait[5] = 'pas de transporteur sur le connaissement'; journal(e, 'Transporteur absent du lot : étape sautée'); return 'suivant'; }
-    const rows = await listerTransporteurs(lot.transporteur.nom.split(' ')[0]);
+    const rows = await listerTransporteurs(motTransporteur(lot.transporteur.nom));
     const ch = choisirTransporteur(lot, rows);
     if (ch.existant) { e.ids.transporteur_nom = ch.existant.nom; e.fait[5] = 'déjà dans OBC : ' + ch.existant.nom; journal(e, 'Transporteur trouvé : ' + ch.existant.nom + ' (' + ch.existant.veh + ' / ' + ch.existant.rem + ')'); return 'suivant'; }
     if (e.statut === 'attente_enregistrement' || e.statut === 'verifier') return 'attendre';
@@ -1567,7 +1592,7 @@
       const brutNet = bo.c.length > 27 ? bo.c[26] : bo.c[bo.c.length - 1]; const net = nb(brutNet);
       if (String(brutNet || '').trim() !== '' && b.net_attendu != null && !(Math.abs(net - Number(b.net_attendu)) < 0.5)) { const bicM = (Number(String(b.pu_bic == null ? 0 : b.pu_bic).replace(',', '.')) || 0) * (Number(lot.pesee && lot.pesee.poids_net_paye_attendu) || 0);
         const sansBic = bicM > 0 && Math.abs((net - Number(b.net_attendu)) - bicM) < 1;   // l'écart est exactement la retenue BIC : OBC ne l'a pas appliquée
-        ajout('Bordereau', 10, sansBic ? 'net à payer — OBC n\'a PAS retenu le BIC (' + Math.round(bicM).toLocaleString('fr-FR') + ' F) : coopérative exonérée dans OBC ?' : 'net à payer', b.net_attendu, brutNet); }
+        ajout('Bordereau', 10, sansBic ? 'net à payer — OBC n\'a PAS retenu le BIC (' + Math.round(bicM).toLocaleString('fr-FR') + ' F) : coopérative exonérée dans OBC ?' : 'net à payer' + (() => { const kg = Number(lot.pesee && lot.pesee.poids_net_paye_attendu) || 0; return kg > 0 ? ' (écart de ' + (Math.round(((net - Number(b.net_attendu)) / kg) * 100) / 100).toLocaleString('fr-FR') + ' F par kg payé)' : ''; })(), b.net_attendu, brutNet); }
     }
     // Écart d'arrondi toléré (≤ 1 kg ou 1 sac) sur le net livré / les sacs acceptés / la tare, UNIQUEMENT si le net payé et le bordereau sont exacts :
     // OBC recalcule la tare par sac et peut décaler de 1 ; ce qui est payé (net payé, bordereau) reste identique à ORIGEN.
@@ -1606,7 +1631,7 @@
       e.ids.fournisseur_id = r.id; e.ids.fournisseur_nom = r.code; journal(e, 'Reprise : coopérative retrouvée dans OBC : ' + r.code + ' (id ' + r.id + ')');
     }
     if (!e.ids.transporteur_nom && !e.ids.transporteur_nouveau && e.lot.transporteur && e.lot.transporteur.nom) {
-      const ch = choisirTransporteur(e.lot, await listerTransporteurs(e.lot.transporteur.nom.split(' ')[0]));
+      const ch = choisirTransporteur(e.lot, await listerTransporteurs(motTransporteur(e.lot.transporteur.nom)));
       if (!ch.existant) throw new Error('Transporteur « ' + e.lot.transporteur.nom + ' » introuvable dans OBC : reprends depuis le début (étapes 1 à 7)');
       e.ids.transporteur_nom = ch.existant.nom; journal(e, 'Reprise : transporteur retrouvé dans OBC : ' + ch.existant.nom);
     }
