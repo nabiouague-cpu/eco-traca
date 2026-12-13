@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ORIGEN → OBC (automate de saisie des achats)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.4.86
+// @version      0.4.87
 // @description  Renseigne l'ERP OBC (onpointsunrise.com) à partir d'un lot copié depuis ORIGEN : compte tiers, coopérative, transporteur, producteur, connaissement brousse, données livraison, pesée, bordereau. Cherche avant de créer, remplit chaque écran et s'arrête avant « Enregistrer » pour validation.
 // @author       ECORIGINE — ORIGEN
 // @match        https://onpointsunrise.com/*
@@ -14,7 +14,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.4.86';
+  const VERSION = '0.4.87';
   const CLE = 'origen_obc_etat';
   const ORIGEN_URL = 'https://nabiouague-cpu.github.io/eco-traca/index.html';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/obc-file';   // file d'attente ORIGEN (lecture des lots, retour des résultats)
@@ -463,6 +463,7 @@
       + '<button id="oo-continuer" style="background:#fff;border:1px solid #cfd8d4;border-radius:8px;padding:7px 10px;cursor:pointer;">Continuer</button>'
       + '<button id="oo-pause" style="background:#fff;border:1px solid #cfd8d4;border-radius:8px;padding:7px 10px;cursor:pointer;">Pause</button>'
       + '<button id="oo-journal" style="background:#fff;border:1px solid #cfd8d4;border-radius:8px;padding:7px 10px;cursor:pointer;">Copier le journal</button>'
+      + '<button id="oo-enqueter" title="Lecture seule : relit dans OBC tout ce qui concerne un camion (lignes, boutons, page Corriger) et copie le résultat" style="background:#fff;border:1px solid #0E3B36;color:#0E3B36;border-radius:8px;padding:7px 10px;cursor:pointer;">🔎 Enquêter</button>'
       + '<button id="oo-echecs-copier" title="Copie tous les échecs avec le message d\'OBC et le journal de chaque camion" style="background:#fff;border:1px solid #B3261E;color:#B3261E;border-radius:8px;padding:7px 10px;cursor:pointer;">📋 Copier les échecs</button>'
       + '</div>'
       + '<div id="oo-conseil" style="display:none;margin-top:8px;background:#fff6d6;border:1px solid #e0a030;border-radius:8px;padding:6px 8px;font-size:12px;"></div>'
@@ -516,6 +517,13 @@
       const t = L.join('\n'); let ok = false;
       try { await navigator.clipboard.writeText(t); ok = true; } catch (er) { try { const ta = document.createElement('textarea'); ta.value = t; ta.style.cssText = 'position:fixed;left:-9999px'; document.body.appendChild(ta); ta.select(); ok = document.execCommand('copy'); ta.remove(); } catch (er2) { ok = false; } }
       const b = panneau.querySelector('#oo-echecs-copier'); const avant = b.textContent; b.textContent = ok ? '✓ Copié (' + nbEchecs(f) + ')' : '✗ Copie impossible'; setTimeout(() => { b.textContent = avant; }, 2500);
+    };
+    panneau.querySelector('#oo-enqueter').onclick = async () => {
+      const b = panneau.querySelector('#oo-enqueter'); const avant = b.textContent; b.textContent = '… lecture d\'OBC'; b.disabled = true;
+      let t; try { t = await enqueter(); } catch (er) { t = 'Enquête impossible : ' + (er && er.message || er); }
+      let ok = false; try { await navigator.clipboard.writeText(t); ok = true; } catch (er) { try { const ta = document.createElement('textarea'); ta.value = t; ta.style.cssText = 'position:fixed;left:-9999px'; document.body.appendChild(ta); ta.select(); ok = document.execCommand('copy'); ta.remove(); } catch (er2) { ok = false; } }
+      b.disabled = false; b.textContent = ok ? '✓ Copié (' + t.length + ' car.)' : '✗ Copie impossible'; setTimeout(() => { b.textContent = avant; }, 3500);
+      if (!ok) { const zone = panneau.querySelector('#oo-lot'); if (zone) zone.value = t; }
     };
     panneau.querySelector('#oo-journal').onclick = () => { const e = lireEtat(); navigator.clipboard.writeText(JSON.stringify({ origen_obc_journal: true, etape: e && e.etape, statut: e && e.statut, ids: e && e.ids, journal: e && e.journal, pause: !!(e && e.pause), erreur: e && e.erreur, note: e && e.note, enFile: !!(e && e.enFile), retries: e && e.retries, page: location.pathname + location.search, heure: new Date().toLocaleTimeString('fr-FR'), version: VERSION }, null, 1)); };
     panneau.querySelector('#oo-refaire7').onclick = () => refaireDepuis(7);
@@ -1562,12 +1570,39 @@
     if (!r.ok) throw new Error('OBC a refusé la suppression (HTTP ' + r.status + ')' + repSuppr());
   }
   // Résumé en lecture seule d'un formulaire : « id=valeur » ; [verrouillé] = case non modifiable.
-  const resumeFormulaire = (doc) => { const out = []; doc.querySelectorAll('input,select,textarea').forEach((el) => { const id = el.id || el.name; if (!id || /RequestVerificationToken/i.test(id) || el.type === 'hidden' && !/id$/i.test(id)) return; let v = el.tagName === 'SELECT' ? ((el.options[el.selectedIndex] || {}).text || '').trim() : (el.value || '').trim(); const bloque = el.readOnly || el.disabled; out.push(id.replace(/^txt/, '') + '=' + v.slice(0, 30) + (bloque ? '[verrouillé]' : '')); }); const bt = [...doc.querySelectorAll('button,input[type=submit],a.btn')].map((b) => (b.textContent || b.value || '').trim()).filter(Boolean).slice(0, 6); return out.slice(0, 45).join(' ; ') + (bt.length ? ' | boutons : ' + bt.join(' / ') : ''); };
+  const resumeFormulaire = (doc, max) => { const out = []; doc.querySelectorAll('input,select,textarea').forEach((el) => { const id = el.id || el.name; if (!id || /RequestVerificationToken/i.test(id) || el.type === 'hidden' && !/id$/i.test(id)) return; let v = el.tagName === 'SELECT' ? ((el.options[el.selectedIndex] || {}).text || '').trim() : (el.value || '').trim(); const bloque = el.readOnly || el.disabled; out.push(id.replace(/^txt/, '') + '=' + v.slice(0, 30) + (bloque ? '[verrouillé]' : '')); }); const bt = [...doc.querySelectorAll('button,input[type=submit],a.btn')].map((b) => (b.textContent || b.value || '').trim()).filter(Boolean).slice(0, 6); return out.slice(0, max || 45).join(' ; ') + (bt.length ? ' | boutons : ' + bt.join(' / ') : ''); };
   // Ce qu'OBC a répondu à la dernière suppression (avant, Noah ne lisait que le code HTTP : un refus d'OBC en 200 passait inaperçu).
   let reponseSuppr = null;
   const repSuppr = () => { if (!reponseSuppr) return ''; let t = reponseSuppr.texte || ''; try { const j = JSON.parse(t); if (j && j.mess) t = j.mess; } catch (_) { /* texte brut */ } return ' — OBC a répondu (HTTP ' + reponseSuppr.http + (/Login|Account/i.test(reponseSuppr.url) ? ', renvoyé vers la connexion : session expirée ?' : '') + ') : « ' + (t || '(réponse vide)') + ' »' + (reponseSuppr.edition ? ' | Page « Corriger » (lecture seule) : ' + reponseSuppr.edition : ''); };
   // Après une suppression, OBC peut mettre quelques secondes à retirer la ligne de sa liste : on revérifie 3 fois avant de conclure qu'elle est restée.
   const encore = async (fn, e) => { for (let i = 0; i < 3; i++) { if (!(await fn(e))) return false; await dormir(2000); } return !!(await fn(e)); };
+  // Enquête en LECTURE SEULE sur un camion : pour chaque maillon OBC (brousse, livraison, pesée, bordereau) : la ligne, ses liens/boutons, la page « Corriger » (cases, valeurs, verrouillées) et la page de détail. Rien n'est modifié.
+  async function enqueter() {
+    let e = lireEtat(), lot = e && e.lot;
+    if (!lot) {
+      const r = await api('echecs'); const cand = (r.lots || []); if (!cand.length) throw new Error('Aucun camion en échec dans ORIGEN : lance d\'abord « Refaire à partir de… » ou colle un lot.');
+      let ch = cand[0];
+      if (cand.length > 1) { const defaut = (cand.find((x) => /SC081427/.test(x.connaissement)) || cand[0]).connaissement; const rep = prompt('Quel camion enquêter ?\n' + cand.map((x) => x.connaissement).join('\n'), defaut); if (!rep) throw new Error('annulé'); ch = cand.find((x) => String(x.connaissement).trim() === rep.trim()); if (!ch) throw new Error('Numéro non reconnu'); }
+      lot = ch.lot;
+    }
+    e = { lot, ids: {}, fait: {}, journal: [] };
+    const L = ['Enquête Noah v' + VERSION + ' (lecture seule) — ' + new Date().toLocaleString('fr-FR') + ' — camion ' + lot.connaissement.numero];
+    try { L.push('ORIGEN attend : ' + JSON.stringify({ bordereau: lot.bordereau, pesee: lot.pesee }).slice(0, 1500)); } catch (_) { /* facultatif */ }
+    const maillons = [['Connaissement brousse', existeBrousse, 'AgroAchatConnaissementBrousse'], ['Données livraison', existeUsine, 'AgroAchatConnaissementUsine'], ['Pesée', existePesee, 'AgroAchatPeseeBrousse'], ['Bordereau', existeBordereau, 'AgroAchatBordereauReception']];
+    for (const [nom, fn, page] of maillons) {
+      L.push('', '== ' + nom + ' ==');
+      let l; try { l = await fn(e); } catch (er) { L.push('lecture impossible : ' + (er && er.message || er)); continue; }
+      if (!l) { L.push('absent d\'OBC'); continue; } if (l.illisible) { L.push('OBC plante en affichant cette liste'); continue; }
+      L.push('ligne : ' + l.c.join(' | '));
+      const liens = [...l.tr.querySelectorAll('a[href],button')].map((a) => ((a.title || a.textContent || '').trim().slice(0, 25) || '(icône)') + ' → ' + (a.getAttribute('href') || '(bouton)').slice(0, 80));
+      L.push('liens/boutons de la ligne : ' + liens.join(' ; '));
+      for (const [cle, motif] of [['Corriger', new RegExp(page + '/Edit/')], ['Détail', new RegExp(page + '/(Details?|Show|View)/')]]) {
+        const a = [...l.tr.querySelectorAll('a[href]')].find((x) => motif.test(x.getAttribute('href'))); if (!a) { L.push('page « ' + cle + ' » : pas de lien'); continue; }
+        try { const d = await getHtml(a.getAttribute('href')); L.push('page « ' + cle + ' » : ' + (cle === 'Corriger' ? resumeFormulaire(d, 90) : (d.body.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 700))); } catch (er) { L.push('page « ' + cle + ' » illisible : ' + (er && er.message || er)); }
+      }
+    }
+    return L.join('\n');
+  }
   const NOMS_REPRISE = { 7: 'la saisie depuis le début', 8: 'les données livraison', 9: 'la pesée', 10: 'le bordereau' };
   // k = 8 (données livraison), 9 (pesée) ou 10 (bordereau) : supprime dans OBC ce qui est après ce point (bordereau, puis pesée, puis livraison), seulement après confirmation, puis Noah refait avec ORIGEN.
   async function refaireDepuis(k) {
