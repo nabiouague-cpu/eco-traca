@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Elijah — contrôle des déclarations RACP (ORIGEN)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.5.4
+// @version      0.5.5
 // @description  Fait des tours réguliers sur MultiTrace (RACP), envoie ses verdicts à ORIGEN (onglet Déclaration) et confirme sur RACP uniquement les lignes que Nabi a demandées. Lit les transactions affichées dans MultiTrace (RACP), ouvre leur détail et les compare avec ORIGEN selon le guide de déclaration (poids net payé, prime, code RA, camion/remorque, dates, pièces jointes, doublons) et dit quelles lignes valider. Lecture seule : ne clique jamais sur Confirmer/Rejeter.
 // @author       ECORIGINE — ORIGEN
 // @match        https://portal.ra.org/*
@@ -18,7 +18,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.5.4';
+  const VERSION = '0.5.5';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/multitrace-controle';
   const API2 = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/racp-declarations';   // tours, ordres de validation
   const PHRASE_PRIME = 'Prime utilisée pour la déclaration : 121,06 USD/t (= 70 FCFA/kg), au taux du 1er octobre 2026 : 1 USD = 578,248 FCFA.';  // doit figurer dans le commentaire de la déclaration (demande de Nabi, 30/11)
@@ -106,12 +106,12 @@
       if (ori.length > 1) examiner.push('ORIGEN a ' + ori.length + ' camions avec ce n° de connaissement');
       // 1. volume : net du connaissement dans RACP (ventes actives − annulations passées) contre poids net payé d'ORIGEN
       const ecart = g.net - o.net;
-      let arrondi = false;
+      let arrondi = false, noteArrondi = '';
       if (Math.abs(ecart) > TOLERANCE_KG) {
         const k = o.net > 0 ? g.net / o.net : 0;
         if (g.ventes.length > 1 && Math.abs(k - Math.round(k)) < 0.01 && Math.round(k) >= 2) erreurs.push('Doublon : ' + g.ventes.length + ' ventes actives (' + fmt(g.net) + ' kg déclarés = ' + Math.round(k) + ' × ORIGEN)');
         else erreurs.push('Volume : RACP ' + fmt(g.net) + ' kg ≠ ORIGEN ' + fmt(o.net) + ' kg net payé (écart ' + (ecart > 0 ? '+' : '') + fmt(ecart) + ' kg)' + conseilTicket(o));
-      } else if (Math.abs(ecart) > 0) { arrondi = true; examiner.push('Écart de ' + (ecart > 0 ? '+' : '') + ecart + ' kg (RACP ' + fmt(g.net) + ' / ORIGEN ' + fmt(o.net) + ')' + conseilTicket(o)); }
+      } else if (Math.abs(ecart) > 0) { arrondi = true; noteArrondi = 'écart d\u2019arrondi toléré de ' + (ecart > 0 ? '+' : '') + ecart + ' kg (RACP ' + fmt(g.net) + ' / ORIGEN ' + fmt(o.net) + ')'; }
       else if (g.ventes.length > 1) examiner.push(g.ventes.length + ' ventes pour ce connaissement mais annulation(s) passée(s) : net conforme (' + fmt(g.net) + ' kg)');
       // 2. coopérative
       const acheteurRef = N(l.refAcheteur), nom = N(o.coop), complet = N(o.coop_complet);
@@ -132,7 +132,7 @@
       // résultat
       if (erreurs.length) { v.niveau = 'erreur'; v.raisons = erreurs.concat(examiner); }
       else if (examiner.length) { v.niveau = 'examiner'; v.raisons = examiner; }
-      else { v.niveau = 'ok'; v.raisons = ['Conforme à ORIGEN : ' + fmt(o.net) + ' kg net payé, ' + o.coop + ', livraison du ' + o.date]; }
+      else { v.niveau = arrondi ? 'arrondi' : 'ok'; v.raisons = ['Conforme à ORIGEN : ' + fmt(o.net) + ' kg net payé, ' + o.coop + ', livraison du ' + o.date + (arrondi ? ' — ' + noteArrondi : '')]; }
       v.usd = usd(o.net);
     });
     return { verdicts, groupes };
@@ -181,8 +181,9 @@
     // Produit
     ctrl(/^cacao$/i.test(d.produit), 'Produit : Cacao', 'Produit « ' + d.produit + ' » au lieu de Cacao');
     ctrl(/non applicable/i.test(d.variete) && /non applicable/i.test(d.classification), 'Variété et classification : Non applicable', 'Variété « ' + d.variete + ' » / classification « ' + d.classification + ' » : attendu « Non applicable »');
-    ctrl(Math.round(d.volume) === o.net, 'Volume commercé = poids net payé (' + fmt(o.net) + ' kg)', 'Volume commercé ' + fmt(d.volume) + ' kg ≠ poids net payé ORIGEN ' + fmt(o.net) + ' kg' + conseilTicket(o));
-    if (o.ticket_net !== null && o.ticket_net !== undefined && o.ticket_net !== o.net) E.push('Dans ORIGEN, le poids net payé (' + fmt(o.net) + ' kg) ≠ poids du ticket de pesée (' + fmt(o.ticket_net) + ' kg) : corriger ORIGEN d’abord');
+    const ecVol = Math.round(d.volume) - o.net;   // 13/12 : le Conseil enregistre parfois un poids théorique (tare 0,67 kg/sac) : ±1 kg d'écart est toléré (arrondi)
+    ctrl(Math.abs(ecVol) <= TOLERANCE_KG, ecVol === 0 ? 'Volume commercé = poids net payé (' + fmt(o.net) + ' kg)' : 'Volume commercé ' + fmt(d.volume) + ' kg : écart d\u2019arrondi toléré de ' + (ecVol > 0 ? '+' : '') + ecVol + ' kg avec le poids net payé ' + fmt(o.net) + ' kg', 'Volume commercé ' + fmt(d.volume) + ' kg ≠ poids net payé ORIGEN ' + fmt(o.net) + ' kg' + conseilTicket(o));
+    if (o.ticket_net !== null && o.ticket_net !== undefined && Math.abs(o.ticket_net - o.net) > TOLERANCE_KG) E.push('Dans ORIGEN, le poids net payé (' + fmt(o.net) + ' kg) ≠ poids du ticket de pesée (' + fmt(o.ticket_net) + ' kg) : corriger ORIGEN d’abord');
     ctrl(/volume certif/i.test(d.produitLigne) && /s[eé]ch/i.test(d.produitLigne) && /identity preserved/i.test(d.produitLigne), 'Ligne produit : volume certifié, fèves séchées, Identity Preserved', 'Ligne produit « ' + d.produitLigne + ' » ≠ volume certifié / fèves de cacao séchées / Identity Preserved');
     ctrl(/identity preserved|segregated|identit/i.test(d.niveau), 'Niveau de traçabilité : ' + d.niveau, 'Niveau de traçabilité « ' + d.niveau + ' » : attendu Segregated ou Identité Préservée');
     // Empreinte : prime = 121,06 USD/tonne sur le poids net payé
@@ -460,8 +461,8 @@
         const res = controleDetail(det, l, parConn[l.refVendeur]);
         v.ok = res.OK;
         if (res.E.length) { v.niveau = 'erreur'; const volDetail = res.E.some((e) => /^Volume commercé/.test(e)); v.raisons = res.E.concat(v.raisons.filter((x) => !/^Conforme/.test(x) && !(volDetail && /^(Écart de|Volume :)/.test(x)))); }
-        else if (res.X.length || v.niveau !== 'ok') { v.niveau = v.niveau === 'erreur' ? 'erreur' : 'examiner'; v.raisons = v.raisons.filter((x) => !/^Conforme/.test(x)).concat(res.X); }
-        else v.raisons = ['Conforme au guide et à ORIGEN (' + res.OK.length + ' points) : ' + fmt(parConn[l.refVendeur].net) + ' kg net payé, prime ' + usd(parConn[l.refVendeur].net).toFixed(2) + ' USD'];
+        else if (res.X.length || (v.niveau !== 'ok' && v.niveau !== 'arrondi')) { v.niveau = v.niveau === 'erreur' ? 'erreur' : 'examiner'; v.raisons = v.raisons.filter((x) => !/^Conforme/.test(x)).concat(res.X); }
+        else v.raisons = ['Conforme au guide et à ORIGEN (' + res.OK.length + ' points) : ' + fmt(parConn[l.refVendeur].net) + ' kg net payé, prime ' + usd(parConn[l.refVendeur].net).toFixed(2) + ' USD' + (v.niveau === 'arrondi' ? ' — écart d\u2019arrondi de 1 kg toléré' : '')];
       } catch (e) { pannes++; v.raisons.push('Détail non lu : ' + e.message); if (v.niveau === 'ok') v.niveau = 'examiner'; }
     }
     const cpt = { ok: 0, arrondi: 0, examiner: 0, erreur: 0, clos: 0, hors: 0 }; let volOK = 0;
