@@ -6044,7 +6044,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-13-906';
+const APP_VERSION = '2026-12-13-907';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -39536,9 +39536,9 @@ function obcFileMentionBase(a){
   if (f.statut==='echec' && f.controle && f.controle.anomalies && f.controle.anomalies.length){
     const an = f.controle.anomalies, mail = {}; an.forEach(x=>{ (mail[x.maillon] = mail[x.maillon]||[]).push(x.champ); });
     const txt = Object.keys(mail).map(k=>k+' ('+mail[k].join(', ')+')').join(' · ');
-    return '<div style="font-size:10px;color:#B3261E" title="'+esc(f.message||'')+'">⚠ Incomplet dans OBC : '+esc(txt)+'<br><span class="vide">À redemander à Noah : reprise à l\'étape « '+esc(({8:'Données livraison',9:'Pesée',10:'Bordereau'})[f.controle.etape_depart]||'début')+' » (bouton Envoyer à l\'automate).</span></div>';
+    return '<div style="font-size:10px;color:#B3261E" title="'+esc(f.message||'')+'">⚠ Incomplet dans OBC : '+esc(txt)+'<br><span class="vide">À redemander à Noah : reprise à l\'étape « '+esc(({8:'Données livraison',9:'Pesée',10:'Bordereau'})[f.controle.etape_depart]||'début')+' ».</span><br><button type="button" class="btn btn-compact" onclick="obcFileRedemanderSeul(\''+a.id+'\')" title="Envoie à Noah ce camion seulement (les autres échecs ne sont pas relancés)">↩ Redemander ce camion seul à Noah</button></div>';
   }
-  if (f.statut==='echec') return '<div style="font-size:10px;color:#B3261E" title="'+esc(f.message||'')+'">⚠ Échec : '+esc(String(f.message||'').slice(0,70))+'</div>';
+  if (f.statut==='echec') return '<div style="font-size:10px;color:#B3261E" title="'+esc(f.message||'')+'">⚠ Échec : '+esc(String(f.message||'').slice(0,70))+'<br><button type="button" class="btn btn-compact" onclick="obcFileRedemanderSeul(\''+a.id+'\')" title="Envoie à Noah ce camion seulement (les autres échecs ne sont pas relancés)">↩ Redemander ce camion seul à Noah</button></div>';
   return '';
 }
 function obcFileCandidats(){
@@ -39658,6 +39658,29 @@ async function obcFileEnvoyerSuite(){
   await obcFileCharger();
   showToast(lignes.length+' connaissement(s) dans la file de l\'automate'+(ignores.length ? ' · '+ignores.length+' ignoré(s) : '+ignores.slice(0,2).join(' ; ')+(ignores.length>2 ? '…' : '') : '')+'. Ouvre OBC (Chrome) et clique « Lancer la file » dans l\'automate.', 'success');
   render();
+}
+// Redemande à Noah UN SEUL camion en échec (le bouton « Envoyer à l'automate » renvoie tous les échecs : Noah les reprenait tous depuis le début, SCABB compris, et la file s'arrêtait après 3 échecs de suite).
+// Reprise à l'étape fautive relevée par le contrôle d'OBC (bordereau = 10 : Noah supprime ce bordereau seul dans OBC, puis le refait avec les valeurs d'ORIGEN).
+async function obcFileRedemanderSeul(id){
+  await obcFileCharger();
+  const a = (state.achats||[]).find(x=>x.id===id); if (!a){ showToast('Camion introuvable.'); return; }
+  const f = state.obcFile && state.obcFile[id];
+  if (f && (f.statut==='attente' || f.statut==='en_cours')){ showToast('Noah a déjà ce camion dans sa file : attends la fin.'); return; }
+  const dep = (f && f.controle && f.controle.etape_depart) || null;
+  if (!state.prefCharge) await chargerPrefinancements();
+  let lot;
+  try{ lot = obcLot(a); const manques = obcManques(lot); if (manques.length){ showToast('Ce camion n\'est pas prêt pour Noah : '+manques.join(', ')); return; } }
+  catch(e){ showToast('Lot illisible pour ce camion.'); return; }
+  if (dep===10) lot.refaire_bordereau = true;
+  const etape = ({8:'Données livraison',9:'Pesée',10:'Bordereau'})[dep] || 'début (Noah revérifie chaque étape : ce qui est déjà dans OBC est gardé)';
+  askConfirm('Redemander à Noah le camion '+a.connaissement+' SEUL ?\n\n• Reprise à l\'étape : '+etape+'.\n'+(dep===10 ? '• Dans OBC, Noah supprime le bordereau de ce camion (lui seul) puis le refait avec les valeurs d\'ORIGEN.\n' : '')+'• Les autres camions en échec ne sont PAS relancés.\n\nEnsuite : ouvre OBC (Chrome) et clique « Lancer la file ».', async ()=>{
+    const quand = new Date().toISOString();
+    const r1 = await supabaseClient.from('obc_file').upsert([{ achat_id:a.id, connaissement:a.connaissement, lot, statut:'attente', message:null, bordereau_numero:null, controle:null, controle_le:null, refaire_depuis:dep||null, envoye_le:quand, maj_le:quand }], { onConflict:'achat_id' });
+    if (r1.error){ showToast('Échec de l\'envoi : '+r1.error.message); return; }
+    await obcFileCharger();
+    showToast(a.connaissement+' : envoyé seul à Noah (reprise : '+etape.split(' (')[0]+'). Ouvre OBC et clique « Lancer la file ».', 'success');
+    render();
+  });
 }
 async function obcFileVider(){
   askConfirm('Retirer de la file tous les connaissements en attente ou en échec ? (Ce qui est déjà saisi dans OBC reste saisi.)', async ()=>{
