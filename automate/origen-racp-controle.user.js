@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Elijah — contrôle des déclarations RACP (ORIGEN)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.5.3
+// @version      0.5.4
 // @description  Fait des tours réguliers sur MultiTrace (RACP), envoie ses verdicts à ORIGEN (onglet Déclaration) et confirme sur RACP uniquement les lignes que Nabi a demandées. Lit les transactions affichées dans MultiTrace (RACP), ouvre leur détail et les compare avec ORIGEN selon le guide de déclaration (poids net payé, prime, code RA, camion/remorque, dates, pièces jointes, doublons) et dit quelles lignes valider. Lecture seule : ne clique jamais sur Confirmer/Rejeter.
 // @author       ECORIGINE — ORIGEN
 // @match        https://portal.ra.org/*
@@ -18,7 +18,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.5.3';
+  const VERSION = '0.5.4';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/multitrace-controle';
   const API2 = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/racp-declarations';   // tours, ordres de validation
   const PHRASE_PRIME = 'Prime utilisée pour la déclaration : 121,06 USD/t (= 70 FCFA/kg), au taux du 1er octobre 2026 : 1 USD = 578,248 FCFA.';  // doit figurer dans le commentaire de la déclaration (demande de Nabi, 30/11)
@@ -40,8 +40,16 @@
   const dist1 = (a, b) => { if (a === b) return true; if (Math.abs(a.length - b.length) > 1) return false; let i = 0; while (i < a.length && i < b.length && a[i] === b[i]) i++; if (a.length === b.length) return a.slice(i + 1) === b.slice(i + 1); return a.length > b.length ? a.slice(i + 1) === b.slice(i) : b.slice(i + 1) === a.slice(i); };
   const motsDe = (s) => { const t = N(s).split(' ').filter((x) => x.length >= 3); const d = t.filter((x) => !MOTS_GENERIQUES.has(x)); return (d.length ? d : t).map(racine); };
   const motsProches = (x, y) => x === y || (Math.min(x.length, y.length) >= 4 && (x.indexOf(y) === 0 || y.indexOf(x) === 0)) || (Math.min(x.length, y.length) >= 5 && dist1(x, y)) || (Math.min(x.length, y.length) >= 5 && (x.indexOf(y) >= 0 || y.indexOf(x) >= 0));
+  // Mémoire des correspondances confirmées par Nabi dans ORIGEN (table racp_alias_coop) : nom vu sur RACP (normalisé) → noms ORIGEN (normalisés). Rechargée à chaque tour.
+  let ALIAS = {};
+  function chargerAlias(liste) {
+    const a = {}; (Array.isArray(liste) ? liste : []).forEach((x) => { const k = N(x && x.nom_racp), v = N(x && x.nom_origen); if (k && v) (a[k] = a[k] || []).push(v); });
+    ALIAS = a; return Object.keys(a).length;
+  }
   function memeCoop(nomsRacp, nomsOrigen) {
     const A = (nomsRacp || []).map(N).filter(Boolean), B = (nomsOrigen || []).map(N).filter(Boolean);
+    // 1. correspondance confirmée par Nabi : elle prime sur toute ressemblance
+    if (A.some((a) => (ALIAS[a] || []).some((v) => B.some((b) => b === v || (v.length > 4 && b.length > 4 && (b.indexOf(v) >= 0 || v.indexOf(b) >= 0)))))) return true;
     return A.some((a) => B.some((b) => {
       if (a === b || (a.length > 4 && b.length > 4 && (a.indexOf(b) >= 0 || b.indexOf(a) >= 0))) return true;
       const ma = motsDe(a), mb = motsDe(b);
@@ -206,7 +214,7 @@
     if (!has((v) => N(v).indexOf('ECORIGINE') === 0)) R.push('acheteur ECORIGINE absent');
     return { ok: !R.length, raisons: R };
   }
-  if (typeof module !== 'undefined' && module.exports) { module.exports = { evaluer, manquants, controleDetail, verifierConfirmation, memeCoop }; }
+  if (typeof module !== 'undefined' && module.exports) { module.exports = { evaluer, manquants, controleDetail, verifierConfirmation, memeCoop, chargerAlias }; }
   if (typeof document === 'undefined') return;
 
   // ---------- LECTURE DE LA PAGE (OutSystems : tableau « wtTableTransactions ») ----------
@@ -435,6 +443,8 @@
     let r; try { r = await appeler('camions', { connaissements: [...new Set(lignes.map((l) => l.refVendeur).filter((x) => EST_CONNAISSEMENT.test(x)))] }); } catch (e) { dire('<b style="color:#b3261e">' + esc(e.message) + '</b>'); panneau().querySelector('#or-token').style.display = ''; return; }
     // coopératives qui ont déchargé cette campagne selon ORIGEN : seules leurs déclarations sont contrôlées
     let coopsCamp = null; try { const rc = await appeler('coops_campagne', { depuis: '2026-09-01' }); if (rc && rc.noms && rc.noms.length) coopsCamp = rc.noms.map((x) => N(x)).filter(Boolean); } catch (e) { /* liste indisponible : pas de filtre */ }
+    // correspondances de noms de coopérative confirmées par Nabi dans ORIGEN (mémoire) : si la lecture échoue, on garde celles du tour précédent
+    try { const ra = await appeler('alias', {}, API2); if (ra && ra.alias) chargerAlias(ra.alias); } catch (e) { /* on garde la mémoire du tour précédent */ }
     const ev = evaluer(lignes, r.camions, coopsCamp);
     const parConn = {}; (r.camions || []).forEach((c) => { if (!parConn[c.connaissement]) parConn[c.connaissement] = c; });
     // 2e niveau : détail de chaque ligne « A confirmer » (lecture seule), comparé au guide de déclaration et à ORIGEN
