@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ORIGEN → OBC (automate de saisie des achats)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.4.78
+// @version      0.4.79
 // @description  Renseigne l'ERP OBC (onpointsunrise.com) à partir d'un lot copié depuis ORIGEN : compte tiers, coopérative, transporteur, producteur, connaissement brousse, données livraison, pesée, bordereau. Cherche avant de créer, remplit chaque écran et s'arrête avant « Enregistrer » pour validation.
 // @author       ECORIGINE — ORIGEN
 // @match        https://onpointsunrise.com/*
@@ -14,7 +14,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.4.78';
+  const VERSION = '0.4.79';
   const CLE = 'origen_obc_etat';
   const ORIGEN_URL = 'https://nabiouague-cpu.github.io/eco-traca/index.html';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/obc-file';   // file d'attente ORIGEN (lecture des lots, retour des résultats)
@@ -213,7 +213,7 @@
   }
   function noterResultat(ok, texte) { const f = lireFile(); f.resultat = { ok, texte, quand: new Date().toLocaleTimeString('fr-FR') }; ecrireFile(f); }
   // Échecs non rattrapés (par connaissement) et échecs rattrapés par une reprise réussie
-  function noterEchec(f, lot, texte) { f.echecsLots = f.echecsLots || {}; f.echecsLots[lot.achat_id] = { num: lot.connaissement.numero, texte: String(texte || '').slice(0, 160), quand: new Date().toLocaleTimeString('fr-FR') }; f.echecs = Object.keys(f.echecsLots).length; }
+  function noterEchec(f, lot, texte, journal) { f.echecsLots = f.echecsLots || {}; f.echecsLots[lot.achat_id] = { num: lot.connaissement.numero, texte: String(texte || '').slice(0, 900), journal: (journal || []).slice(-12), quand: new Date().toLocaleTimeString('fr-FR') }; f.echecs = Object.keys(f.echecsLots).length; }
   function nbEchecs(f) { return Object.keys(f.echecsLots || {}).length; }
   function noterRattrape(f, lot) { const a = (f.echecsLots || {})[lot.achat_id]; if (!a) return null; delete f.echecsLots[lot.achat_id]; f.echecs = nbEchecs(f); f.rattrapes = (f.rattrapes || []).concat([{ num: a.num, texte: a.texte, quand: new Date().toLocaleTimeString('fr-FR') }]); return a; }
 
@@ -284,7 +284,7 @@
     const f = lireFile(); const num = (e.lot.bordereau && e.lot.bordereau.numero) || '';
     let an = []; try { an = await controleLot(e.lot); } catch (er) { an = [{ maillon: 'Lecture OBC', etape: 1, champ: 'erreur', attendu: '', trouve: String(er && er.message || er).slice(0, 120) }]; }
     try { await api('controle', { achat_id: e.lot.achat_id, anomalies: an, mineurs: an.mineurs || [] }); } catch (er) { /* le contrôle sera refait */ }
-    if (an.length) { const t = 'Contrôle OBC : ' + an.slice(0, 4).map((a) => a.maillon + ' › ' + a.champ + ' (attendu ' + a.attendu + ', trouvé ' + a.trouve + ')').join(' ; '); await rapporter(e.lot.achat_id, 'echec', etiqueterAnomalie(e, t), ''); noterEchec(f, e.lot, t); ecrireFile(f); noterResultat(false, e.lot.connaissement.numero + ' : ' + t); effacerEtat(); afficherEtat(); afficherFile(); dormir(600).then(boucle); return; }
+    if (an.length) { const t = 'Contrôle OBC : ' + an.slice(0, 4).map((a) => a.maillon + ' › ' + a.champ + ' (attendu ' + a.attendu + ', trouvé ' + a.trouve + ')').join(' ; '); await rapporter(e.lot.achat_id, 'echec', etiqueterAnomalie(e, t), ''); noterEchec(f, e.lot, etiqueterAnomalie(e, t), e.journal); ecrireFile(f); noterResultat(false, e.lot.connaissement.numero + ' : ' + t); effacerEtat(); afficherEtat(); afficherFile(); dormir(600).then(boucle); return; }
     let valid = ''; try { valid = await validerWorkflowBordereau(e); journal(e, 'Validation du workflow : ' + valid); } catch (er) { valid = 'impossible (' + (er && er.message || er) + ') : à approuver à la main'; }
     await rapporter(e.lot.achat_id, 'saisi', '', num);
     const ratt = noterRattrape(f, e.lot);
@@ -323,7 +323,7 @@
       }
     }
     await rapporter(e.lot.achat_id, 'echec', etiqueterAnomalie(e, texte), '');
-    noterEchec(f, e.lot, texte); f.consecutifs = (f.consecutifs || 0) + 1;
+    noterEchec(f, e.lot, etiqueterAnomalie(e, texte), e.journal); f.consecutifs = (f.consecutifs || 0) + 1;
     if (f.consecutifs >= 3) { f.actif = false; f.dernier = 'File arrêtée : 3 échecs de suite. Dernier : ' + texte; }
     ecrireFile(f); noterResultat(false, e.lot.connaissement.numero + ' : ÉCHEC — ' + texte); effacerEtat(); afficherEtat(); afficherFile(); dormir(600).then(boucle);
   }
@@ -403,7 +403,7 @@
     if (document.getElementById('origen-obc')) return;
     panneau = document.createElement('div');
     panneau.id = 'origen-obc';
-    panneau.style.cssText = 'position:fixed;top:60px;right:12px;z-index:2147483647;width:360px;background:#fff;border:1px solid #cfd8d4;border-radius:12px;box-shadow:0 10px 30px rgba(14,59,54,.18);font:13px/1.45 Arial,Helvetica,sans-serif;color:#1e2b29;';
+    panneau.style.cssText = 'position:fixed;top:60px;right:12px;z-index:2147483647;width:360px;max-height:calc(100vh - 80px);overflow-y:auto;overflow-x:hidden;background:#fff;border:1px solid #cfd8d4;border-radius:12px;box-shadow:0 10px 30px rgba(14,59,54,.18);font:13px/1.45 Arial,Helvetica,sans-serif;color:#1e2b29;';
     panneau.innerHTML = '<div style="background:#0E3B36;color:#fff;padding:10px 14px;border-radius:12px 12px 0 0;font-weight:700;display:flex;justify-content:space-between;align-items:center;cursor:move;" id="oo-tete"><span>🤖 Noah · ORIGEN → OBC <small style="font-weight:400;opacity:.75">v' + VERSION + '</small></span><span id="oo-ferme" style="cursor:pointer;opacity:.8;">✕</span></div>'
       + '<div style="padding:12px 14px;">'
       + '<div id="oo-etat" style="margin-bottom:10px;white-space:pre-wrap;max-height:260px;overflow:auto;"></div>'
@@ -420,6 +420,7 @@
       + '<button id="oo-continuer" style="background:#fff;border:1px solid #cfd8d4;border-radius:8px;padding:7px 10px;cursor:pointer;">Continuer</button>'
       + '<button id="oo-pause" style="background:#fff;border:1px solid #cfd8d4;border-radius:8px;padding:7px 10px;cursor:pointer;">Pause</button>'
       + '<button id="oo-journal" style="background:#fff;border:1px solid #cfd8d4;border-radius:8px;padding:7px 10px;cursor:pointer;">Copier le journal</button>'
+      + '<button id="oo-echecs-copier" title="Copie tous les échecs avec le message d\'OBC et le journal de chaque camion" style="background:#fff;border:1px solid #B3261E;color:#B3261E;border-radius:8px;padding:7px 10px;cursor:pointer;">📋 Copier les échecs</button>'
       + '</div>'
       + '<div id="oo-conseil" style="display:none;margin-top:8px;background:#fff6d6;border:1px solid #e0a030;border-radius:8px;padding:6px 8px;font-size:12px;"></div>'
       + '<div style="margin-top:10px;border:1px solid #f0c9c6;border-radius:10px;background:#fff8f7;padding:8px;">'
@@ -462,6 +463,17 @@
     panneau.querySelector('#oo-auto').onchange = (ev) => { const f = lireFile(); f.auto = ev.target.checked; ecrireFile(f); };
     panneau.querySelector('#oo-continuer').onclick = () => { const e = lireEtat(); if (!e) return; e.pause = false; e.erreur = null; if (e.statut === 'attente_enregistrement') e.statut = 'verifier'; ecrireEtat(e); boucle(); };
     panneau.querySelector('#oo-pause').onclick = () => { const e = lireEtat(); if (!e) return; e.pause = !e.pause; ecrireEtat(e); afficherEtat(); if (!e.pause) boucle(); };
+    panneau.querySelector('#oo-echecs-copier').onclick = async () => {
+      const f = lireFile(), e = lireEtat(), L = [];
+      L.push('Noah v' + VERSION + ' — échecs au ' + new Date().toLocaleString('fr-FR') + ' — page ' + location.pathname);
+      L.push(nbEchecs(f) + ' échec(s) à reprendre, ' + (f.saisis || 0) + ' saisi(s), ' + (f.rattrapes || []).length + ' rattrapé(s)');
+      Object.values(f.echecsLots || {}).forEach((x, i) => { L.push('', (i + 1) + ') ' + x.num + ' (à ' + x.quand + ') : ' + x.texte); (x.journal || []).forEach((j) => L.push('     ' + j)); });
+      if ((f.rattrapes || []).length) { L.push('', 'Rattrapés :'); f.rattrapes.forEach((x) => L.push(' - ' + x.num + ' : ' + x.texte)); }
+      if (e) { L.push('', 'Camion en cours : ' + (e.lot && e.lot.connaissement && e.lot.connaissement.numero) + ', étape ' + e.etape + ' (' + e.statut + ')' + (e.erreur ? ', erreur : ' + e.erreur : '')); (e.journal || []).slice(-15).forEach((j) => L.push('     ' + j)); }
+      const t = L.join('\n'); let ok = false;
+      try { await navigator.clipboard.writeText(t); ok = true; } catch (er) { try { const ta = document.createElement('textarea'); ta.value = t; ta.style.cssText = 'position:fixed;left:-9999px'; document.body.appendChild(ta); ta.select(); ok = document.execCommand('copy'); ta.remove(); } catch (er2) { ok = false; } }
+      const b = panneau.querySelector('#oo-echecs-copier'); const avant = b.textContent; b.textContent = ok ? '✓ Copié (' + nbEchecs(f) + ')' : '✗ Copie impossible'; setTimeout(() => { b.textContent = avant; }, 2500);
+    };
     panneau.querySelector('#oo-journal').onclick = () => { const e = lireEtat(); navigator.clipboard.writeText(JSON.stringify({ origen_obc_journal: true, etape: e && e.etape, statut: e && e.statut, ids: e && e.ids, journal: e && e.journal, pause: !!(e && e.pause), erreur: e && e.erreur, note: e && e.note, enFile: !!(e && e.enFile), retries: e && e.retries, page: location.pathname + location.search, heure: new Date().toLocaleTimeString('fr-FR'), version: VERSION }, null, 1)); };
     panneau.querySelector('#oo-refaire7').onclick = () => refaireDepuis(7);
     panneau.querySelector('#oo-refaire8').onclick = () => refaireDepuis(8);
@@ -504,8 +516,8 @@
     const tok = document.getElementById('oo-token'); if (tok) tok.style.display = f.token ? 'none' : '';
     const auto = document.getElementById('oo-auto'); if (auto && f.auto === false) auto.checked = false;
     z.innerHTML = (f.actif ? '<b style="color:#1f7a4d">en marche</b> — ' + (f.saisis || 0) + ' saisi(s), ' + nbEchecs(f) + ' échec(s) à reprendre' + ((f.rattrapes || []).length ? ', ' + f.rattrapes.length + ' rattrapé(s)' : '') : 'arrêtée' + (f.token ? ' — liaison ✓' : '')) + (f.erreurApi ? '<div style="color:#B3261E">' + croix('api') + '⚠ ' + f.erreurApi + '</div>' : '') + (f.dernier ? '<div style="color:#0E3B36;font-weight:700">' + croix('dernier') + f.dernier + '</div>' : '')
-      + ((f.rattrapes || []).length ? '<div style="margin-top:4px;padding:6px 8px;border-radius:8px;background:#fff6e0;color:#8f5209;font-size:11.5px">'+ croix('rattr') + '<b>✓ Échecs rattrapés (validés après reprise)</b>' + f.rattrapes.map((x) => '<div>' + x.num + ' — ' + x.texte + ' <i>(rattrapé à ' + x.quand + ')</i></div>').join('') + '</div>' : '')
-      + (nbEchecs(f) && f.echecsVus !== signatureEchecs(f) ? '<div style="margin-top:4px;padding:6px 8px;border-radius:8px;background:#fdecea;color:#B3261E;font-size:11.5px">' + croix('echecs') + '<b>✗ À reprendre</b>' + Object.values(f.echecsLots).map((x) => '<div>' + x.num + ' — ' + x.texte + '</div>').join('') + '</div>' : '');
+      + ((f.rattrapes || []).length ? '<div style="margin-top:4px;padding:6px 8px;border-radius:8px;background:#fff6e0;color:#8f5209;font-size:11.5px;max-height:140px;overflow-y:auto;word-break:break-word;user-select:text">'+ croix('rattr') + '<b>✓ Échecs rattrapés (validés après reprise)</b>' + f.rattrapes.map((x) => '<div>' + x.num + ' — ' + x.texte + ' <i>(rattrapé à ' + x.quand + ')</i></div>').join('') + '</div>' : '')
+      + (nbEchecs(f) && f.echecsVus !== signatureEchecs(f) ? '<div style="margin-top:4px;padding:6px 8px;border-radius:8px;background:#fdecea;color:#B3261E;font-size:11.5px;max-height:240px;overflow-y:auto;word-break:break-word;user-select:text">' + croix('echecs') + '<b>✗ À reprendre (' + nbEchecs(f) + ') — fais défiler, ou « 📋 Copier les échecs »</b>' + Object.values(f.echecsLots).map((x) => '<div style="border-top:1px solid #f0c9c6;margin-top:4px;padding-top:4px"><b>' + x.num + '</b> — ' + String(x.texte).slice(0, 320) + (String(x.texte).length > 320 ? ' […]' : '') + '</div>').join('') + '</div>' : '');
   }
   // Indique quel bouton « Refaire à partir de… » correspond à l'erreur affichée, et le met en évidence.
   function majConseil(e) {
