@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ORIGEN → OBC (automate de saisie des achats)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.4.80
+// @version      0.4.81
 // @description  Renseigne l'ERP OBC (onpointsunrise.com) à partir d'un lot copié depuis ORIGEN : compte tiers, coopérative, transporteur, producteur, connaissement brousse, données livraison, pesée, bordereau. Cherche avant de créer, remplit chaque écran et s'arrête avant « Enregistrer » pour validation.
 // @author       ECORIGINE — ORIGEN
 // @match        https://onpointsunrise.com/*
@@ -14,7 +14,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.4.80';
+  const VERSION = '0.4.81';
   const CLE = 'origen_obc_etat';
   const ORIGEN_URL = 'https://nabiouague-cpu.github.io/eco-traca/index.html';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/obc-file';   // file d'attente ORIGEN (lecture des lots, retour des résultats)
@@ -306,7 +306,23 @@
   // 0.4.80 : à chaque échec, Noah va LUI-MÊME regarder dans OBC (lecture seule) où en est le camion et l'écrit dans le message d'échec :
   // brousse / livraison / pesée / bordereau présents ou absents (avec leur ligne), listes ouvertes du formulaire (nombre d'options, campagne choisie).
   // Ainsi une anomalie arrive avec ce qu'OBC contient vraiment, sans qu'il faille ouvrir OBC pour comprendre (ex. « pesée non reconnue dans la liste » : est-elle déjà dans un bordereau ? absente ? incomplète ?).
-  async function diagnostiquer(e) {
+  // 0.4.81 : cas « aucun producteur avec parcelle codée » : on lit la liste des producteurs d'OBC pour cette coopérative et la fiche des 2 premiers (champs « parcelle » / « commodité »),
+  // pour voir si leurs parcelles existent sans code, sont d'une autre commodité ou n'existent pas. Lecture seule.
+  async function diagProducteurs(e) {
+    const out = []; const idF = e && e.ids && e.ids.fournisseur_id; if (!idF) return 'fournisseur OBC inconnu';
+    let liste = []; try { liste = await getJson('/AppMethods1/LoadAgroProducteursByFournisseurId2?FournisseurId=' + idF); } catch (er) { return 'liste des producteurs illisible'; }
+    const prods = (liste || []).filter((p) => jsonVal(p) !== '' && jsonTxt(p) !== '');
+    out.push(prods.length + ' producteur(s) dans OBC pour cette coopérative (fournisseur ' + idF + ') : ' + prods.slice(0, 5).map((p) => jsonVal(p) + '=' + jsonTxt(p)).join(', '));
+    for (const p of prods.slice(0, 2)) {
+      let doc = null, err = '';
+      for (const u of ['/AgroAchatProducteur/Edit/' + encodeURIComponent(jsonVal(p)), '/AgroAchatProducteur/Edit?id=' + encodeURIComponent(jsonVal(p))]) { try { doc = await getHtml(u); if (doc && doc.querySelector('input,select')) break; } catch (er) { err = String(er && er.message || er).slice(0, 50); doc = null; } }
+      if (!doc) { out.push('fiche producteur ' + jsonVal(p) + ' illisible' + (err ? ' (' + err + ')' : '')); continue; }
+      const champs = [...doc.querySelectorAll('input,select')].filter((x) => /parcelle|commodite/i.test(x.id || x.name || '')).map((x) => { const v = x.tagName === 'SELECT' ? ((x.options[x.selectedIndex] || {}).text || '') : x.value; return String(x.id || x.name).replace(/^txt/, '') + '=' + String(v || '').trim().slice(0, 25); });
+      out.push('fiche producteur ' + jsonVal(p) + ' : ' + (champs.length ? champs.slice(0, 14).join(', ') : 'aucun champ parcelle lu (page « ' + String(doc.title || '?').slice(0, 30) + ' »)'));
+    }
+    return out.join(' ; ');
+  }
+  async function diagnostiquer(e, msg) {
     const d = [];
     const resume = (r) => !r ? 'absente' : r.illisible ? 'présente mais OBC plante en l\u2019affichant' : 'présente [' + (r.c || []).map((x) => String(x || '').trim().replace(/\s+/g, ' ')).filter(Boolean).slice(0, 16).join(' | ').slice(0, 230) + ']';
     const sur = async (lib, f) => { try { d.push(lib + ' ' + resume(await f())); } catch (er) { d.push(lib + ' illisible (' + String(er && er.message || er).slice(0, 60) + ')'); } };
@@ -320,6 +336,7 @@
       const code = e && e.lot && e.lot.pesee && e.lot.pesee.code; const sp = q('#txtpesee_brousse_idAdd');
       if (sp && code) d.push('pesée ' + code + (Array.from(sp.options).some((o) => String(o.text).includes(code)) ? ' PRÉSENTE' : ' ABSENTE') + ' dans la liste du formulaire');
     } catch (er) { /* facultatif */ }
+    if (/a de parcelle avec un code/i.test(String(msg || ''))) { try { d.push(await diagProducteurs(e)); } catch (er) { d.push('producteurs illisibles'); } }
     return d.join(' ; ');
   }
   function etiqueterAnomalie(e, texte, diag) {
@@ -343,7 +360,7 @@
         }
       }
     }
-    let diag = ''; try { diag = await avecDelai(diagnostiquer(e), 30000, 'diagnostic OBC'); } catch (er) { diag = 'diagnostic impossible (' + String(er && er.message || er).slice(0, 80) + ')'; }
+    let diag = ''; try { diag = await avecDelai(diagnostiquer(e, msg), 45000, 'diagnostic OBC'); } catch (er) { diag = 'diagnostic impossible (' + String(er && er.message || er).slice(0, 80) + ')'; }
     const complet = etiqueterAnomalie(e, texte, diag);
     await rapporter(e.lot.achat_id, 'echec', complet, '');
     noterEchec(f, e.lot, complet, e.journal); f.consecutifs = (f.consecutifs || 0) + 1;
