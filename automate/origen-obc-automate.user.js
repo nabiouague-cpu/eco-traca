@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ORIGEN → OBC (automate de saisie des achats)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.4.85
+// @version      0.4.86
 // @description  Renseigne l'ERP OBC (onpointsunrise.com) à partir d'un lot copié depuis ORIGEN : compte tiers, coopérative, transporteur, producteur, connaissement brousse, données livraison, pesée, bordereau. Cherche avant de créer, remplit chaque écran et s'arrête avant « Enregistrer » pour validation.
 // @author       ECORIGINE — ORIGEN
 // @match        https://onpointsunrise.com/*
@@ -14,7 +14,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.4.85';
+  const VERSION = '0.4.86';
   const CLE = 'origen_obc_etat';
   const ORIGEN_URL = 'https://nabiouague-cpu.github.io/eco-traca/index.html';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/obc-file';   // file d'attente ORIGEN (lecture des lots, retour des résultats)
@@ -1557,11 +1557,15 @@
     const r = await fetch(form.getAttribute('action'), { method: 'POST', credentials: 'same-origin', headers: { 'X-Requested-With': 'XMLHttpRequest', 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' }, body: corps.toString() });
     let txt = ''; try { txt = await r.text(); } catch (_) { /* ignoré */ }
     reponseSuppr = { http: r.status, url: r.url || '', texte: String(txt || '').replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' ').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300) };
+    // Suppression refusée par OBC : on LIT (sans rien modifier) la page « Corriger » de cette ligne, pour voir quelles cases OBC laisse modifier (modifier à la place de supprimer).
+    if (/"success"\s*:\s*false/i.test(txt)) { try { const ed = ligne.tr.querySelector('a[href*="' + page + '/Edit/"]'); if (ed) { const d2 = await getHtml(ed.getAttribute('href')); reponseSuppr.edition = resumeFormulaire(d2); } else reponseSuppr.edition = '(pas de lien « Corriger » sur la ligne)'; } catch (er2) { reponseSuppr.edition = '(page « Corriger » illisible : ' + (er2 && er2.message || er2) + ')'; } }
     if (!r.ok) throw new Error('OBC a refusé la suppression (HTTP ' + r.status + ')' + repSuppr());
   }
+  // Résumé en lecture seule d'un formulaire : « id=valeur » ; [verrouillé] = case non modifiable.
+  const resumeFormulaire = (doc) => { const out = []; doc.querySelectorAll('input,select,textarea').forEach((el) => { const id = el.id || el.name; if (!id || /RequestVerificationToken/i.test(id) || el.type === 'hidden' && !/id$/i.test(id)) return; let v = el.tagName === 'SELECT' ? ((el.options[el.selectedIndex] || {}).text || '').trim() : (el.value || '').trim(); const bloque = el.readOnly || el.disabled; out.push(id.replace(/^txt/, '') + '=' + v.slice(0, 30) + (bloque ? '[verrouillé]' : '')); }); const bt = [...doc.querySelectorAll('button,input[type=submit],a.btn')].map((b) => (b.textContent || b.value || '').trim()).filter(Boolean).slice(0, 6); return out.slice(0, 45).join(' ; ') + (bt.length ? ' | boutons : ' + bt.join(' / ') : ''); };
   // Ce qu'OBC a répondu à la dernière suppression (avant, Noah ne lisait que le code HTTP : un refus d'OBC en 200 passait inaperçu).
   let reponseSuppr = null;
-  const repSuppr = () => { if (!reponseSuppr) return ''; let t = reponseSuppr.texte || ''; try { const j = JSON.parse(t); if (j && j.mess) t = j.mess; } catch (_) { /* texte brut */ } return ' — OBC a répondu (HTTP ' + reponseSuppr.http + (/Login|Account/i.test(reponseSuppr.url) ? ', renvoyé vers la connexion : session expirée ?' : '') + ') : « ' + (t || '(réponse vide)') + ' »'; };
+  const repSuppr = () => { if (!reponseSuppr) return ''; let t = reponseSuppr.texte || ''; try { const j = JSON.parse(t); if (j && j.mess) t = j.mess; } catch (_) { /* texte brut */ } return ' — OBC a répondu (HTTP ' + reponseSuppr.http + (/Login|Account/i.test(reponseSuppr.url) ? ', renvoyé vers la connexion : session expirée ?' : '') + ') : « ' + (t || '(réponse vide)') + ' »' + (reponseSuppr.edition ? ' | Page « Corriger » (lecture seule) : ' + reponseSuppr.edition : ''); };
   // Après une suppression, OBC peut mettre quelques secondes à retirer la ligne de sa liste : on revérifie 3 fois avant de conclure qu'elle est restée.
   const encore = async (fn, e) => { for (let i = 0; i < 3; i++) { if (!(await fn(e))) return false; await dormir(2000); } return !!(await fn(e)); };
   const NOMS_REPRISE = { 7: 'la saisie depuis le début', 8: 'les données livraison', 9: 'la pesée', 10: 'le bordereau' };
