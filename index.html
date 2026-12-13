@@ -6044,7 +6044,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-13-902';
+const APP_VERSION = '2026-12-13-903';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -17745,6 +17745,7 @@ function lotsModalsHtml(){
   if (m.type==='tracageLot') return renderTracageLotModal(m);
   if (m.type==='bordereauParticulier') return renderBordereauParticulierModal(m);
   if (m.type==='declEtat') return renderDeclEtatModal(m);
+  if (m.type==='declAlias') return renderDeclAliasModal(m);
   if (m.type==='liasseCompil') return renderLiasseCompilModal(m);
   if (m.type==='archFiches') return renderArchFichesModal(m);
   if (m.type==='liasseTri') return renderLiasseTriModal(m);
@@ -40824,6 +40825,7 @@ async function declCharger(silencieux){
     // Une ligne confirmée par Elijah (ordre « fait ») est confirmée tout de suite, sans attendre le tour suivant de lecture de RACP
     state.declLignes.forEach(l=>{ if (l.ordre_statut==='fait' && l.statut_racp==='A confirmer' && /^Confirmée sur RACP/i.test(l.ordre_message||'')) l.statut_racp = 'Confirmé'; });
     declSynchroValidees();
+    try{ const ra = await supabaseClient.from('racp_alias_coop').select('*').order('cree_le',{ascending:false}); if (!ra.error) state.declAlias = ra.data||[]; }catch(e){ /* mémoire des noms indisponible : l'écran reste utilisable */ }
   }catch(e){ console.warn('racp_scan', e); state.declErreur = (e && e.message) || String(e); state.declLignes = state.declLignes || []; }
   state.declCharge = true; state.declChargeLe = Date.now();
   if (!silencieux || state.tab==='saisieobc') render();
@@ -40966,10 +40968,13 @@ function declTableau(lignes, vue){
   lignes.forEach(l=>{
     const n = NIV[l.niveau]||['','—']; const rs = (l.raisons||[]).filter(x=>!/^Conforme/.test(x));
     const raisons = (l.raisons||[]).length ? '<div class="hint" style="margin-top:2px;white-space:normal">'+(l.niveau==='ok'||l.niveau==='arrondi' ? esc((l.raisons||[])[0]||'') : rs.map(esc).join('<br>'))+'</div>' : '';
+    // Erreur de NOM de coopérative : Nabi dit de quelle coopérative d'ORIGEN il s'agit, ORIGEN le mémorise et Elijah l'applique ensuite
+    const pbNom = l.niveau==='erreur' && rs.some(x=>/^Coopérative :|^Nom du vendeur|^Référence acheteur/.test(x));
+    const btnAlias = pbNom ? '<div><button class="btn btn-compact" onclick="declAliasOuvrir(\''+l.transaction_id+'\')" title="Dis à ORIGEN de quelle coopérative il s\'agit : il le mémorise et Elijah reconnaît ce nom aux prochains tours">🔗 C\'est quelle coopérative ?</button></div>' : '';
     h += '<tr>'+(cases?'<td><input type="checkbox" '+((state.declCoches||{})[l.transaction_id]?'checked':'')+' onclick="declCocher(\''+l.transaction_id+'\')"></td>':'')
       + '<td>'+esc(l.transaction_id)+'</td><td><b>'+esc(l.connaissement||'')+'</b></td><td>'+esc(l.cooperative||'')+'</td>'
       + '<td style="text-align:right">'+fmtNum(l.volume_kg)+'</td><td style="text-align:right">'+declUsd(l.prime_usd)+'</td>'
-      + '<td style="white-space:normal;min-width:260px"><span class="ls-n '+n[0]+'"><b>'+n[1]+'</b></span>'+raisons+'</td>'
+      + '<td style="white-space:normal;min-width:260px"><span class="ls-n '+n[0]+'"><b>'+n[1]+'</b></span>'+raisons+btnAlias+'</td>'
       + '<td>'+declDepuis(l.scan_le)+'</td>'
       + (vue==='ordres' ? '<td style="white-space:normal">'+(ORD[l.ordre_statut]||'')+(l.ordre_message?'<div class="hint">'+esc(l.ordre_message)+'</div>':'')+(l.ordre_statut==='demande'?'<div><button class="btn" onclick="declAnnulerOrdre(\''+l.transaction_id+'\')">Annuler</button></div>':'')+'</td>' : '')
       + '</tr>';
@@ -41344,6 +41349,48 @@ function renderDeclEtatModal(m){
     + '</div><div class="actions"><button class="btn" onclick="closeModal()">Annuler</button><button id="de-ok" class="btn btn-primary" onclick="declEtatLancer()" '+(n?'':'disabled')+'>⬇ Télécharger (Excel)</button></div></div></div>';
 }
 // ===== État des déclarations par coopérative (Excel) : fin =====
+// ===== Mémoire des noms de coopérative vus sur RACP : début =====
+// Le nom d'une coopérative sur RACP peut différer de celui d'ORIGEN. Nabi dit « ce nom RACP = telle coopérative » : ORIGEN l'enregistre (table racp_alias_coop) et Elijah l'applique à chaque tour.
+function declAliasCle(s){ return String(s||'').normalize('NFD').replace(/[̀-ͯ]/g,'').toUpperCase().replace(/[^A-Z0-9]+/g,' ').trim(); }
+function declAliasOuvrir(transactionId){
+  const l = transactionId ? (state.declLignes||[]).find(x=>String(x.transaction_id)===String(transactionId)) : null;
+  const achat = l ? declCamionOrigen(l.connaissement) : null;
+  state.modal = { type:'declAlias', payload:{ nomRacp: l ? (l.cooperative||'') : '', conn: l ? (l.connaissement||'') : '', coopId: (achat && achat.cooperative_id) || '' } };
+  render();
+}
+function renderDeclAliasModal(m){
+  const pl = m.payload, coops = (state.cooperatives||[]).slice().sort((a,b)=>String(a.nom||'').localeCompare(String(b.nom||''),'fr'));
+  const exist = pl.nomRacp ? (state.declAlias||[]).find(x=>x.cle===declAliasCle(pl.nomRacp)) : null;
+  const formulaire = pl.nomRacp ? ('<div class="hint" style="margin-bottom:8px">Sur RACP, la coopérative s\'appelle :</div>'
+      + '<div style="padding:8px 10px;border:1px solid #d7ded9;border-radius:8px;font-weight:700;margin-bottom:10px">'+esc(pl.nomRacp)+'</div>'
+      + '<label style="display:block;font-weight:700;margin-bottom:4px">Dans ORIGEN, c\'est la coopérative :</label>'
+      + '<select id="da-coop" style="width:100%;padding:8px;border:1px solid #d7ded9;border-radius:8px" onchange="state.modal.payload.coopId=this.value"><option value="">— choisir —</option>'
+      + coops.map(c=>'<option value="'+esc(c.id)+'"'+(c.id===pl.coopId?' selected':'')+'>'+esc(c.nom||c.id)+'</option>').join('')+'</select>'
+      + (pl.conn && pl.coopId ? '<div class="hint" style="margin-top:6px">Proposé d\'après le connaissement <b>'+esc(pl.conn)+'</b> dans ORIGEN : vérifie avant d\'enregistrer.</div>' : '')
+      + (exist ? '<div class="hint" style="margin-top:6px">⚠ Ce nom est déjà relié à « '+esc(exist.nom_origen)+' » : enregistrer remplace.</div>' : '')) : '';
+  const liste = (state.declAlias||[]).length
+    ? '<div style="max-height:30vh;overflow:auto;border:1px solid #d7ded9;border-radius:8px;margin-top:12px"><table class="ls-tb" style="width:100%"><thead><tr><th>Nom sur RACP</th><th>Coopérative ORIGEN</th><th></th></tr></thead><tbody>'
+      + (state.declAlias||[]).map(a=>'<tr><td style="white-space:normal">'+esc(a.nom_racp)+'</td><td style="white-space:normal"><b>'+esc(a.nom_origen)+'</b></td><td><button class="btn btn-compact" onclick="declAliasSupprimer('+a.id+')" title="Elijah ne reconnaîtra plus ce nom comme cette coopérative">✕</button></td></tr>').join('')+'</tbody></table></div>'
+    : '<div class="hint" style="margin-top:12px">Aucun nom mémorisé pour le moment.</div>';
+  return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal"><h3>🔗 Noms de coopérative reconnus par Elijah</h3><div id="modal-fields">'
+    + '<div class="hint" style="margin-bottom:10px">Un nom écrit autrement sur RACP n\'est plus un problème : tu dis de quelle coopérative il s\'agit, ORIGEN le garde en mémoire et Elijah le reconnaît à ses prochains tours (aucun volume n\'est validé tout seul).</div>'
+    + formulaire + '<div style="font-weight:700;margin-top:14px">Noms déjà mémorisés ('+(state.declAlias||[]).length+')</div>' + liste
+    + '</div><div class="actions"><button class="btn" onclick="closeModal()">Fermer</button>'+(pl.nomRacp ? '<button class="btn btn-primary" onclick="declAliasEnregistrer()">✔ Enregistrer</button>' : '')+'</div></div></div>';
+}
+async function declAliasEnregistrer(){
+  const pl = state.modal && state.modal.payload; if (!pl) return;
+  const c = coopById(pl.coopId); if (!c){ showToast('Choisis la coopérative d\'ORIGEN.'); return; }
+  const cle = declAliasCle(pl.nomRacp); if (!cle){ showToast('Nom RACP vide.'); return; }
+  try{
+    const r = await supabaseClient.from('racp_alias_coop').upsert({ nom_racp:pl.nomRacp, cle, cooperative_id:c.id, nom_origen:c.nom||c.id, cree_par:(state.user && state.user.email)||'' }, { onConflict:'cle' });
+    if (r.error) throw r.error;
+    closeModal(); showToast('Mémorisé : « '+pl.nomRacp+' » = '+(c.nom||c.id)+'. Elijah l\'applique à son prochain tour.'); await declCharger();
+  }catch(e){ showToast('Enregistrement impossible : '+((e&&e.message)||e)); }
+}
+async function declAliasSupprimer(id){
+  try{ const r = await supabaseClient.from('racp_alias_coop').delete().eq('id',id); if (r.error) throw r.error; await declCharger(); render(); }catch(e){ showToast('Suppression impossible : '+((e&&e.message)||e)); }
+}
+// ===== Mémoire des noms de coopérative vus sur RACP : fin =====
 function declChargerSiBesoin(){ if (!state.declCharge && !state.declChargeEnCours){ state.declChargeEnCours = true; declCharger(true).then(()=>{ state.declChargeEnCours = false; }); } }
 function renderDeclarationTab(){
   declChargerSiBesoin();
@@ -41357,7 +41404,7 @@ function renderDeclarationTab(){
   const nCoche = Object.keys(state.declCoches||{}).length;
   let h = '<div class="ls">';
   h += '<div class="ls-head"><div><h3>Déclaration de certification <small style="font-weight:600;color:var(--ink-faint)">· Rainforest Alliance</small></h3><p>Elijah fait des tours sur MultiTrace (RACP), lit les déclarations des coopératives « A confirmer » et les compare au guide de déclaration et à ORIGEN. Ici tu vois celles qui peuvent être validées : tu coches, tu demandes la validation, et Elijah les confirme sur RACP après un dernier contrôle de chaque ligne.</p></div>'
-    + '<div class="ls-actions"><div class="ls-grp"><input type="file" id="declRapportFile" accept=".csv,text/csv" style="display:none" onchange="declRapportCharger(this)"><button class="btn btn-primary" onclick="document.getElementById(\'declRapportFile\').click()" title="Ouvre un rapport d\'anomalies téléchargé par Elijah (fichier .csv) : ORIGEN l\'analyse et dit qui doit corriger quoi">📥 Analyser un rapport (CSV)</button><button class="btn btn-primary" onclick="declEtatOuvrir()" title="État simple à transmettre aux coopératives : leurs connaissements par traitant et le reste à déclarer (Excel)">📊 État des déclarations (Excel)</button><button class="btn" onclick="obcCodeLiaison()" title="Copie le code à coller une seule fois dans le panneau d\'Elijah (sur MultiTrace)">🔑 Code de liaison</button><button class="btn" onclick="declCharger()">↻ Actualiser</button></div></div></div>';
+    + '<div class="ls-actions"><div class="ls-grp"><input type="file" id="declRapportFile" accept=".csv,text/csv" style="display:none" onchange="declRapportCharger(this)"><button class="btn btn-primary" onclick="document.getElementById(\'declRapportFile\').click()" title="Ouvre un rapport d\'anomalies téléchargé par Elijah (fichier .csv) : ORIGEN l\'analyse et dit qui doit corriger quoi">📥 Analyser un rapport (CSV)</button><button class="btn btn-primary" onclick="declEtatOuvrir()" title="État simple à transmettre aux coopératives : leurs connaissements par traitant et le reste à déclarer (Excel)">📊 État des déclarations (Excel)</button><button class="btn" onclick="declAliasOuvrir()" title="Noms de coopérative vus sur RACP et reliés à une coopérative d\'ORIGEN : Elijah les applique">🔗 Noms reconnus ('+((state.declAlias||[]).length)+')</button><button class="btn" onclick="obcCodeLiaison()" title="Copie le code à coller une seule fois dans le panneau d\'Elijah (sur MultiTrace)">🔑 Code de liaison</button><button class="btn" onclick="declCharger()">↻ Actualiser</button></div></div></div>';
   h += '<div class="ls-vide '+(vivant?'':'warn')+'" style="margin-bottom:12px;text-align:left">'+(vivant ? '🟢 <b>Elijah est actif</b> — dernier passage '+declDepuis(rb.vu_le)+(rb.nb_lignes!=null?' · '+fmtNum(rb.nb_lignes)+' ligne(s) lue(s)':'')+(rb.version?' · v'+esc(rb.version):'') : '🔴 <b>Elijah n\'est pas ouvert.</b> '+(rb?'Dernier passage '+declDepuis(rb.vu_le)+'. ':'Il n\'est encore jamais passé. ')+'Ouvre MultiTrace › Transaction dans Chrome (avec le script Elijah installé) et laisse l\'onglet ouvert : il reprend ses tours tout seul.')
     + (rb && rb.essai!==false ? '<br>🧪 <b>Essai à blanc</b> : Elijah vérifie chaque ligne demandée mais ne clique pas « Confirmer ». Il se désactive dans son panneau.' : (rb ? '<br>⚠ <b>Mode réel</b> : Elijah clique « Confirmer » sur RACP pour les lignes que tu demandes.' : ''))
     + (rb && rb.message ? '<br><span class="hint">'+esc(rb.message)+'</span>' : '')+'</div>';
