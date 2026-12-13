@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ORIGEN → OBC (automate de saisie des achats)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.4.83
+// @version      0.4.84
 // @description  Renseigne l'ERP OBC (onpointsunrise.com) à partir d'un lot copié depuis ORIGEN : compte tiers, coopérative, transporteur, producteur, connaissement brousse, données livraison, pesée, bordereau. Cherche avant de créer, remplit chaque écran et s'arrête avant « Enregistrer » pour validation.
 // @author       ECORIGINE — ORIGEN
 // @match        https://onpointsunrise.com/*
@@ -14,7 +14,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.4.83';
+  const VERSION = '0.4.84';
   const CLE = 'origen_obc_etat';
   const ORIGEN_URL = 'https://nabiouague-cpu.github.io/eco-traca/index.html';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/obc-file';   // file d'attente ORIGEN (lecture des lots, retour des résultats)
@@ -1383,15 +1383,15 @@
           const bor0 = await existeBordereau(e);
           if (bor0) throw new Error('Pesée ' + e.lot.pesee.code + ' enregistrée dans OBC sans ' + [videP(11) ? 'commodité' : '', videP(12) ? 'type' : ''].filter(Boolean).join(' ni ') + ', et un bordereau existe déjà : rien n\'est supprimé. Utilise « Refaire à partir de la pesée ».');
           await supprimerLigne('AgroAchatPeseeBrousse', ex); journal(e, 'Pesée incomplète (' + [videP(11) ? 'commodité' : '', videP(12) ? 'type' : ''].filter(Boolean).join(', ') + ' vide) : supprimée dans OBC, refaite complète');
-          if (await existePesee(e)) throw new Error('Pesée incomplète : elle est toujours dans OBC après suppression : arrêt');
+          if (await encore(existePesee, e)) throw new Error('Pesée incomplète : elle est toujours dans OBC après suppression : arrêt' + repSuppr() + '');
           if (e.fait) { delete e.fait[9]; delete e.fait[10]; }
         } else
         if (e.lot.reprise_maj && nv(10) > 0 && isFinite(attMaj) && Math.abs(nv(10) - attMaj) >= 0.5) {
           const bor = await existeBordereau(e);
           if (bor && bor.illisible) throw new Error('Correction : OBC plante en affichant le bordereau de ' + e.lot.connaissement.numero + ' : rien n\'a été supprimé. Corrige à la main ou dis-le-moi.');
-          if (bor) { await supprimerLigne('AgroAchatBordereauReception', bor); journal(e, 'Correction : bordereau supprimé dans OBC (net payé OBC ' + ex.c[10] + ' ≠ ORIGEN ' + attMaj + ')'); if (await existeBordereau(e)) throw new Error('Correction : le bordereau est toujours dans OBC après suppression : arrêt, la pesée n\'est pas touchée'); }
+          if (bor) { await supprimerLigne('AgroAchatBordereauReception', bor); journal(e, 'Correction : bordereau supprimé dans OBC (net payé OBC ' + ex.c[10] + ' ≠ ORIGEN ' + attMaj + ')'); if (await encore(existeBordereau, e)) throw new Error('Correction : le bordereau est toujours dans OBC après suppression : arrêt' + repSuppr() + ', la pesée n\'est pas touchée'); }
           await supprimerLigne('AgroAchatPeseeBrousse', ex); journal(e, 'Correction : pesée supprimée dans OBC (refaite avec ORIGEN)');
-          if (await existePesee(e)) throw new Error('Correction : la pesée est toujours dans OBC après suppression : arrêt');
+          if (await encore(existePesee, e)) throw new Error('Correction : la pesée est toujours dans OBC après suppression : arrêt' + repSuppr() + '');
           if (e.fait) { delete e.fait[9]; delete e.fait[10]; }
         } else {
         if (!(nv(5) > 0) || !(nv(8) > 0) || !(nv(10) > 0)) throw new Error('Pesée ' + e.lot.pesee.code + ' DÉJÀ ENREGISTRÉE avec des poids à zéro dans OBC (brut ' + ex.c[5] + ', net livré ' + ex.c[8] + ', net payé ' + ex.c[10] + '). À refaire : supprimer dans OBC, dans cet ordre, 1) le bordereau ' + ((e.lot.bordereau && e.lot.bordereau.numero) || '') + ', 2) la pesée ' + e.lot.pesee.code + ' ; Noah reprend ensuite à la pesée.');
@@ -1478,7 +1478,7 @@
     if (exB && (lot.correction_bic || lot.refaire_bordereau) && !e.fait.bic_supprime) {
       if (exB.illisible) throw new Error('Reprise du bordereau : OBC plante en affichant le bordereau de ' + lot.connaissement.numero + ' : rien n\'a été supprimé. Corrige à la main ou dis-le-moi.');
       await supprimerLigne('AgroAchatBordereauReception', exB); journal(e, (lot.correction_bic ? 'Correction BIC' : 'Reprise du bordereau demandée depuis ORIGEN') + ' : ancien bordereau supprimé dans OBC');
-      if (await existeBordereau(e)) throw new Error('Reprise du bordereau : le bordereau est toujours dans OBC après suppression : arrêt');
+      if (await encore(existeBordereau, e)) throw new Error('Reprise du bordereau : le bordereau est toujours dans OBC après suppression : arrêt' + repSuppr() + '');
       e.fait.bic_supprime = true; ecrireEtat(e); exB = null;
     }
     if (exB) { e.fait[10] = 'déjà dans OBC'; journal(e, 'Bordereau déjà saisi'); return 'suivant'; }
@@ -1554,8 +1554,15 @@
     const form = doc.querySelector('form[action*="/Delete/"]'); if (!form) throw new Error('Formulaire de suppression introuvable');
     const fd = new FormData(form); const corps = new URLSearchParams(); fd.forEach((v, k) => { if (typeof v === 'string') corps.append(k, v); });
     const r = await fetch(form.getAttribute('action'), { method: 'POST', credentials: 'same-origin', headers: { 'X-Requested-With': 'XMLHttpRequest', 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' }, body: corps.toString() });
-    if (!r.ok) throw new Error('OBC a refusé la suppression (HTTP ' + r.status + ')');
+    let txt = ''; try { txt = await r.text(); } catch (_) { /* ignoré */ }
+    reponseSuppr = { http: r.status, url: r.url || '', texte: String(txt || '').replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' ').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300) };
+    if (!r.ok) throw new Error('OBC a refusé la suppression (HTTP ' + r.status + ')' + repSuppr());
   }
+  // Ce qu'OBC a répondu à la dernière suppression (avant, Noah ne lisait que le code HTTP : un refus d'OBC en 200 passait inaperçu).
+  let reponseSuppr = null;
+  const repSuppr = () => reponseSuppr ? ' — OBC a répondu (HTTP ' + reponseSuppr.http + (/Login|Account/i.test(reponseSuppr.url) ? ', renvoyé vers la connexion : session expirée ?' : '') + ') : « ' + (reponseSuppr.texte || '(réponse vide)') + ' »' : '';
+  // Après une suppression, OBC peut mettre quelques secondes à retirer la ligne de sa liste : on revérifie 3 fois avant de conclure qu'elle est restée.
+  const encore = async (fn, e) => { for (let i = 0; i < 3; i++) { if (!(await fn(e))) return false; await dormir(2000); } return !!(await fn(e)); };
   const NOMS_REPRISE = { 7: 'la saisie depuis le début', 8: 'les données livraison', 9: 'la pesée', 10: 'le bordereau' };
   // k = 8 (données livraison), 9 (pesée) ou 10 (bordereau) : supprime dans OBC ce qui est après ce point (bordereau, puis pesée, puis livraison), seulement après confirmation, puis Noah refait avec ORIGEN.
   async function refaireDepuis(k) {
@@ -1586,10 +1593,10 @@
       if (k === 9 && pes && nv(5) > 0 && nv(8) > 0 && nv(10) > 0 && isFinite(attP) && Math.abs(nv(10) - attP) < 0.5 && !confirm('La pesée ' + e.lot.pesee.code + ' a les bons poids dans OBC (net payé ' + pes.c[10] + ').\n\nLa supprimer quand même pour la refaire (par exemple parce qu\'elle a été enregistrée sans fournisseur ni certification) ?')) return;
       const lignes = []; if (bor) lignes.push('le bordereau ' + (e.lot.bordereau && e.lot.bordereau.numero || '')); if (pes) lignes.push('la pesée ' + e.lot.pesee.code + ' (brut ' + pes.c[5] + ', net payé ' + pes.c[10] + ')'); if (liv) lignes.push('les données livraison ' + e.lot.connaissement.numero); if (brs) lignes.push('le connaissement brousse ' + e.lot.connaissement.numero);
       if (lignes.length && !confirm('SUPPRIMER dans OBC, dans cet ordre (camion ' + e.lot.connaissement.numero + ' uniquement) :\n' + lignes.map((x, i) => (i + 1) + ') ' + x).join('\n') + '\n\nLa suppression est définitive. Rien d\'autre ne sera touché. Noah refera ensuite ' + NOMS_REPRISE[k] + (k < 10 ? ' et la suite' : '') + ' avec les valeurs d\'ORIGEN. Continuer ?')) return;
-      if (bor) { await supprimerLigne('AgroAchatBordereauReception', bor); journal(e, 'Bordereau supprimé dans OBC (reprise à partir de ' + NOMS_REPRISE[k] + ')'); if (await existeBordereau(e)) throw new Error('Le bordereau est toujours dans OBC après suppression : arrêt, rien d\'autre n\'est touché'); }
-      if (pes) { await supprimerLigne('AgroAchatPeseeBrousse', pes); journal(e, 'Pesée supprimée dans OBC (reprise à partir de ' + NOMS_REPRISE[k] + ')'); if (await existePesee(e)) throw new Error('La pesée est toujours dans OBC après suppression : arrêt'); }
-      if (liv) { await supprimerLigne('AgroAchatConnaissementUsine', liv); journal(e, 'Données livraison supprimées dans OBC (reprise à partir de ' + NOMS_REPRISE[k] + ')'); if (await existeUsine(e)) throw new Error('Les données livraison sont toujours dans OBC après suppression : arrêt'); }
-      if (brs) { await supprimerLigne('AgroAchatConnaissementBrousse', brs); journal(e, 'Connaissement brousse supprimé dans OBC (reprise depuis le début)'); if (await existeBrousse(e)) throw new Error('Le connaissement brousse est toujours dans OBC après suppression : arrêt'); }
+      if (bor) { await supprimerLigne('AgroAchatBordereauReception', bor); journal(e, 'Bordereau supprimé dans OBC (reprise à partir de ' + NOMS_REPRISE[k] + ')'); if (await encore(existeBordereau, e)) throw new Error('Le bordereau est toujours dans OBC après suppression : arrêt' + repSuppr() + ', rien d\'autre n\'est touché'); }
+      if (pes) { await supprimerLigne('AgroAchatPeseeBrousse', pes); journal(e, 'Pesée supprimée dans OBC (reprise à partir de ' + NOMS_REPRISE[k] + ')'); if (await encore(existePesee, e)) throw new Error('La pesée est toujours dans OBC après suppression : arrêt' + repSuppr() + ''); }
+      if (liv) { await supprimerLigne('AgroAchatConnaissementUsine', liv); journal(e, 'Données livraison supprimées dans OBC (reprise à partir de ' + NOMS_REPRISE[k] + ')'); if (await encore(existeUsine, e)) throw new Error('Les données livraison sont toujours dans OBC après suppression : arrêt' + repSuppr() + ''); }
+      if (brs) { await supprimerLigne('AgroAchatConnaissementBrousse', brs); journal(e, 'Connaissement brousse supprimé dans OBC (reprise depuis le début)'); if (await encore(existeBrousse, e)) throw new Error('Le connaissement brousse est toujours dans OBC après suppression : arrêt' + repSuppr() + ''); }
       if (reprisDepuisFile) { try { await api('reprendre', { achat_id: e.lot.achat_id }); } catch (er) { /* la file sera resynchronisée à la fin du lot */ } ecrireEtat(e); }
       const e2 = lireEtat(); e2.etape = k === 7 ? 1 : k; if (k === 7) e2.ids = {}; e2.statut = 'a_faire'; e2.erreur = null; e2.pause = false; e2.note = 'Reprise à partir de ' + NOMS_REPRISE[k] + ' après suppression dans OBC.'; if (e2.fait) { for (let j = (k === 7 ? 1 : k); j <= 10; j++) delete e2.fait[j]; } delete e2.t_save; delete e2.cliques; delete e2.verifErr; delete e2.sous; delete e2.origineEssayee; delete e2.usineEssayee; ecrireEtat(e2); afficherEtat(); boucle();
     } catch (err) { const e3 = lireEtat() || e; e3.erreur = 'Reprise : ' + (err && err.message || err); ecrireEtat(e3); afficherEtat(); }
