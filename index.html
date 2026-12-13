@@ -6044,7 +6044,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-11-901';
+const APP_VERSION = '2026-12-13-902';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -17744,6 +17744,7 @@ function lotsModalsHtml(){
   if (m.type==='controleTracage') return renderControleTracageModal(m);
   if (m.type==='tracageLot') return renderTracageLotModal(m);
   if (m.type==='bordereauParticulier') return renderBordereauParticulierModal(m);
+  if (m.type==='declEtat') return renderDeclEtatModal(m);
   if (m.type==='liasseCompil') return renderLiasseCompilModal(m);
   if (m.type==='archFiches') return renderArchFichesModal(m);
   if (m.type==='liasseTri') return renderLiasseTriModal(m);
@@ -41146,6 +41147,203 @@ function declRapportHtml(){
   }
   return h + '</div>';
 }
+// ===== État des déclarations par coopérative (Excel) : début =====
+// Demande de Nabi (13/12/2026) : dans l'onglet Déclaration, un état simple à transmettre aux coopératives, sur le modèle « Récap RA ECORIGINE » :
+// coopératives rangées par traitant, avec leurs connaissements (n° CNT, date, poids), SANS colonne « projet » (c'est Sucden qui gère les projets).
+// Le volume « à déclarer » diminue au fur et à mesure que la coopérative déclare : à déclarer = poids net payé des camions pas encore déclarés.
+// « Déclaré » = vu sur RACP (« A confirmer » ou « Confirmé ») ou déclaré dans ORIGEN ; « Validé » = « Confirmé » sur RACP (même règle que le suivi par coopérative).
+function declEtatCamions(){
+  const parConn = {}; (state.declLignes||[]).forEach(l=>{
+    if (!DECL_RE_CONN.test(l.connaissement||'')) return;
+    const p = parConn[l.connaissement];
+    if (l.statut_racp==='Confirmé') parConn[l.connaissement] = 'valide';
+    else if (l.statut_racp==='A confirmer' && p!=='valide') parConn[l.connaissement] = 'attente';
+  });
+  const out = [];
+  (state.achats||[]).forEach(a=>{
+    if (!a.connaissement || !(Number(a.poids_net_produit)>0) || a.refoulee || String(a.date||'')<'2026-09-01' || plateformesDeclaration(a).indexOf('ra')<0 || !declarable(a)) return;
+    const c = coopById(a.cooperative_id), ex = livrExecutantDe(a);
+    let tr = ex ? liasseTraitantLib(ex.traitant) : ''; if (!tr || tr==='—') tr = 'Traitant non précisé';
+    out.push({ coopId:a.cooperative_id||'?', coop:c ? c.nom : '?', traitant:tr, conn:a.connaissement, date:String(a.date||'').slice(0,10), kg:Number(a.poids_net_produit)||0,
+      etat: parConn[a.connaissement] || (dateDeclaration(a,'ra') ? 'attente' : 'non') });
+  });
+  return out;
+}
+// Traitants > coopératives > camions (rangés par date puis par numéro). ids = ensemble d'identifiants de coopératives à garder (null = toutes).
+function declEtatGroupes(ids){
+  const T = {};
+  declEtatCamions().filter(x=>!ids || ids.has(x.coopId)).forEach(x=>{
+    const t = (T[x.traitant] = T[x.traitant] || { nom:x.traitant, coops:{} });
+    const g = (t.coops[x.coopId] = t.coops[x.coopId] || { id:x.coopId, nom:x.coop, camions:[] });
+    g.camions.push(x);
+  });
+  const cmp = (a,b)=>String(a.nom).localeCompare(String(b.nom),'fr');
+  return Object.values(T).sort(cmp).map(t=>({ nom:t.nom, coops:Object.values(t.coops).sort(cmp).map(g=>{
+    g.camions.sort((x,y)=>String(x.date).localeCompare(String(y.date)) || String(x.conn).localeCompare(String(y.conn),'fr',{numeric:true}));
+    g.pese = g.camions.reduce((s,c)=>s+c.kg,0);
+    g.declare = g.camions.filter(c=>c.etat!=='non').reduce((s,c)=>s+c.kg,0);
+    g.valide = g.camions.filter(c=>c.etat==='valide').reduce((s,c)=>s+c.kg,0);
+    g.nNon = g.camions.filter(c=>c.etat==='non').length;
+    g.reste = g.pese - g.declare;
+    return g;
+  }) }));
+}
+const DECL_ETAT_LIB = { non:'À déclarer', attente:'Déclaré, à valider', valide:'Validé sur RACP' };
+function declEtatClasseur(ExcelJS, G, opt){
+  const incl = !!(opt && opt.inclureDeclares);
+  const wb = new ExcelJS.Workbook(); wb.creator = 'ORIGEN · ECORIGINE'; wb.created = new Date();
+  const maint = new Date(), jour = dateFr(aujourdhuiIso()), heure = maint.toTimeString().slice(0,5);
+  const sousTitre = 'Rainforest Alliance · camions pesés depuis le 1er septembre 2026, poids net payé · état au '+jour+' à '+heure+' · « Déclaré » = vu sur RACP (à valider ou validé) ; le reste à déclarer diminue au fur et à mesure des déclarations';
+  const fmtKg = '#,##0';
+  // ---- Feuille 1 : récapitulatif par traitant puis par coopérative ----
+  const rc = wb.addWorksheet('Récapitulatif', { views:[{ state:'frozen', ySplit:3 }], pageSetup:{ orientation:'landscape', fitToPage:true, fitToWidth:1, fitToHeight:0 } });
+  qcBandeauTitre(rc, 9, 'ECORIGINE — État des déclarations RA par coopérative', sousTitre);
+  ['Traitant','Coopérative','Camions pesés','Poids pesé (kg)','Déclaré (kg)','dont validé sur RACP (kg)','Reste à déclarer (kg)','Camions à déclarer','% déclaré'].forEach((h,i)=>{
+    const c = rc.getCell(3,i+1); qcStyleCellule(c, { fill:QC_XL.accent, couleur:QC_XL.blanc, gras:true, h:'center', retour:true }); c.value = h; });
+  rc.getRow(3).height = 32; rc.columns = [{ width:20 },{ width:36 },{ width:12 },{ width:16 },{ width:16 },{ width:18 },{ width:18 },{ width:14 },{ width:11 }];
+  let r = 4; const sousTotaux = [];
+  G.forEach(t=>{
+    const debut = r;
+    t.coops.forEach((g,i)=>{
+      const f = i%2 ? QC_XL.zebre : QC_XL.blanc;
+      [t.nom, g.nom, g.camions.length, g.pese, g.declare, g.valide, null, g.nNon, null].forEach((v,ci)=>{ const c = rc.getCell(r,ci+1); qcStyleCellule(c, { fill:f, h: ci<2?'left':'right' }); if (v!==null) c.value = v; });
+      rc.getCell(r,7).value = { formula:'D'+r+'-E'+r, result:g.reste }; rc.getCell(r,9).value = { formula:'IF(D'+r+'=0,0,E'+r+'/D'+r+')', result:g.pese ? g.declare/g.pese : 0 };
+      [3,4,5,6,7,8].forEach(ci=>rc.getCell(r,ci).numFmt = fmtKg); rc.getCell(r,9).numFmt = '0%';
+      const cr = rc.getCell(r,7); cr.font = Object.assign({}, cr.font, { bold:true, color:{ argb: g.reste>0 ? QC_XL.danger : QC_XL.accent } });
+      r++;
+    });
+    const fin = r-1; const tot = t.coops.reduce((s,g)=>({ n:s.n+g.camions.length, pese:s.pese+g.pese, decl:s.decl+g.declare, val:s.val+g.valide, nn:s.nn+g.nNon }), { n:0, pese:0, decl:0, val:0, nn:0 });
+    ['Total '+t.nom,'',null,null,null,null,null,null,null].forEach((v,ci)=>{ const c = rc.getCell(r,ci+1); qcStyleCellule(c, { fill:QC_XL.accentSoft, gras:true, h: ci<2?'left':'right' }); if (v!==null) c.value = v; });
+    [['C','n'],['D','pese'],['E','decl'],['F','val'],['H','nn']].forEach(([col,k])=>{ const c = rc.getCell(col+r); c.value = { formula:'SUM('+col+debut+':'+col+fin+')', result:tot[k] }; c.numFmt = fmtKg; });
+    rc.getCell('G'+r).value = { formula:'D'+r+'-E'+r, result:tot.pese-tot.decl }; rc.getCell('G'+r).numFmt = fmtKg;
+    rc.getCell('I'+r).value = { formula:'IF(D'+r+'=0,0,E'+r+'/D'+r+')', result:tot.pese ? tot.decl/tot.pese : 0 }; rc.getCell('I'+r).numFmt = '0%';
+    sousTotaux.push({ r, tot }); r++;
+  });
+  if (sousTotaux.length){
+    const T = sousTotaux.reduce((s,x)=>({ n:s.n+x.tot.n, pese:s.pese+x.tot.pese, decl:s.decl+x.tot.decl, val:s.val+x.tot.val, nn:s.nn+x.tot.nn }), { n:0, pese:0, decl:0, val:0, nn:0 });
+    ['TOTAL GÉNÉRAL','',null,null,null,null,null,null,null].forEach((v,ci)=>{ const c = rc.getCell(r,ci+1); qcStyleCellule(c, { fill:QC_XL.teal, couleur:QC_XL.blanc, gras:true, h: ci<2?'left':'right' }); if (v!==null) c.value = v; });
+    [['C','n'],['D','pese'],['E','decl'],['F','val'],['H','nn']].forEach(([col,k])=>{ const c = rc.getCell(col+r); c.value = { formula:sousTotaux.map(x=>col+x.r).join('+'), result:T[k] }; c.numFmt = fmtKg; });
+    rc.getCell('G'+r).value = { formula:'D'+r+'-E'+r, result:T.pese-T.decl }; rc.getCell('G'+r).numFmt = fmtKg;
+    rc.getCell('I'+r).value = { formula:'IF(D'+r+'=0,0,E'+r+'/D'+r+')', result:T.pese ? T.decl/T.pese : 0 }; rc.getCell('I'+r).numFmt = '0%';
+  }
+  // ---- Feuille 2 : détail des camions, par traitant puis par coopérative (modèle « Récap RA ECORIGINE », sans colonne projet) ----
+  const nc = incl ? 5 : 4;
+  const dt = wb.addWorksheet(incl ? 'Détail des camions' : 'Détail à déclarer', { views:[{ state:'frozen', ySplit:3 }], pageSetup:{ orientation:'portrait', fitToPage:true, fitToWidth:1, fitToHeight:0 } });
+  qcBandeauTitre(dt, nc, incl ? 'ECORIGINE — Camions pesés, déclarés ou à déclarer (RA)' : 'ECORIGINE — Camions RA à déclarer', sousTitre);
+  (incl ? ['N° CNT','Date','Fournisseur','Poids net (kg)','Statut'] : ['N° CNT','Date','Fournisseur','Poids à déclarer (kg)']).forEach((h,i)=>{
+    const c = dt.getCell(3,i+1); qcStyleCellule(c, { fill:QC_XL.accent, couleur:QC_XL.blanc, gras:true, h:'center' }); c.value = h; });
+  dt.getRow(3).height = 24; dt.columns = incl ? [{ width:24 },{ width:13 },{ width:34 },{ width:18 },{ width:22 }] : [{ width:24 },{ width:13 },{ width:38 },{ width:22 }];
+  const COUL = { non:QC_XL.dangerSoft, attente:QC_XL.orSoft, valide:QC_XL.accentSoft };
+  r = 4;
+  G.forEach(t=>{
+    dt.mergeCells(r,1,r,nc); const th = dt.getCell(r,1); th.value = t.nom; qcStyleCellule(th, { fill:QC_XL.teal, couleur:QC_XL.blanc, gras:true, taille:12, bordure:false }); dt.getRow(r).height = 22; r++;
+    t.coops.forEach(g=>{
+      dt.mergeCells(r,1,r,nc); const ch = dt.getCell(r,1); ch.value = g.nom; qcStyleCellule(ch, { fill:QC_XL.accentSoft, gras:true, bordure:false }); r++;
+      const L = incl ? g.camions : g.camions.filter(c=>c.etat==='non');
+      if (!L.length){
+        dt.mergeCells(r,1,r,nc); const n = dt.getCell(r,1); n.value = 'Rien à déclarer : tous les camions pesés sont déclarés ou validés.'; qcStyleCellule(n, { italique:true, couleur:QC_XL.grisTxt, bordure:false }); r++;
+      } else {
+        const debut = r;
+        L.forEach((c,i)=>{
+          const f = i%2 ? QC_XL.zebre : QC_XL.blanc;
+          for (let ci=1; ci<=nc; ci++) qcStyleCellule(dt.getCell(r,ci), { fill:f, h: ci===2?'center':ci===4?'right':'left' });
+          dt.getCell(r,1).value = c.conn; dt.getCell(r,2).value = new Date(c.date+'T00:00:00Z'); dt.getCell(r,2).numFmt = 'dd/mm/yyyy';
+          dt.getCell(r,3).value = g.nom; dt.getCell(r,4).value = c.kg; dt.getCell(r,4).numFmt = fmtKg;
+          if (incl){ const s = dt.getCell(r,5); s.value = DECL_ETAT_LIB[c.etat]; qcStyleCellule(s, { fill:COUL[c.etat], h:'center' }); }
+          r++;
+        });
+        const fin = r-1, reste = L.filter(c=>c.etat==='non').reduce((s,c)=>s+c.kg,0);
+        for (let ci=1; ci<=nc; ci++) qcStyleCellule(dt.getCell(r,ci), { fill:QC_XL.orSoft, gras:true, h: ci===4?'right':'left' });
+        dt.getCell(r,1).value = incl ? 'Reste à déclarer — '+g.nom : 'Total à déclarer — '+g.nom;
+        dt.getCell(r,4).value = incl ? { formula:'SUMIF(E'+debut+':E'+fin+',"'+DECL_ETAT_LIB.non+'",D'+debut+':D'+fin+')', result:reste } : { formula:'SUM(D'+debut+':D'+fin+')', result:reste };
+        dt.getCell(r,4).numFmt = fmtKg; r++;
+      }
+      r++;
+    });
+  });
+  return wb;
+}
+function declEtatNomFichier(base){ return String(base||'').normalize('NFD').replace(/[̀-ͯ]/g,'').replace(/[^A-Za-z0-9]+/g,'_').replace(/^_+|_+$/g,'').slice(0,60) || 'coop'; }
+async function declEtatLancer(){
+  const pl = state.modal && state.modal.type==='declEtat' ? state.modal.payload : null; if (!pl) return;
+  if (!pl.sel.size){ showToast('Coche au moins une coopérative.'); return; }
+  if (!state.declCharge){ declChargerSiBesoin(); showToast('Les déclarations RACP se chargent : réessaie dans quelques secondes.'); return; }
+  let ExcelJS; try{ ExcelJS = await qcChargerExcelJS(); }catch(e){ showToast('Impossible de préparer le classeur : '+e.message, 'error'); return; }
+  const date = new Date().toISOString().slice(0,10), opt = { inclureDeclares:!!pl.incl };
+  try{
+    if (pl.mode==='chacune' && pl.sel.size>1){
+      if (typeof JSZip === 'undefined'){ showToast('La bibliothèque de compression n\'a pas pu se charger (connexion internet requise).', 'error'); return; }
+      const zip = new JSZip(); let n = 0;
+      for (const id of pl.sel){
+        const G = declEtatGroupes(new Set([id])); if (!G.length) continue;
+        const nom = G[0].coops[0].nom, wb = declEtatClasseur(ExcelJS, G, opt);
+        zip.file('Etat_declarations_RA_'+declEtatNomFichier(nom)+'_'+date+'.xlsx', await wb.xlsx.writeBuffer()); n++;
+      }
+      if (!n){ showToast('Aucun camion RA pesé pour ces coopératives.'); return; }
+      telechargerBlob(await zip.generateAsync({ type:'blob' }), 'Etats_declarations_RA_'+date+'.zip');
+      showToast(n+' état'+(n>1?'s':'')+' prêt'+(n>1?'s':'')+' : un fichier Excel par coopérative (ZIP).', 'success');
+    } else {
+      const G = declEtatGroupes(pl.sel); if (!G.length){ showToast('Aucun camion RA pesé pour ces coopératives.'); return; }
+      const wb = declEtatClasseur(ExcelJS, G, opt);
+      const nom = pl.sel.size===1 ? 'Etat_declarations_RA_'+declEtatNomFichier(G[0].coops[0].nom)+'_'+date+'.xlsx' : 'Etat_declarations_RA_'+date+'.xlsx';
+      await qcTelechargerClasseur(wb, nom);
+      showToast('État Excel prêt : '+pl.sel.size+' coopérative'+(pl.sel.size>1?'s':'')+'.', 'success');
+    }
+    closeModal();
+  }catch(e){ showToast('Export impossible : '+((e&&e.message)||e), 'error'); }
+}
+// Fenêtre de choix des coopératives (même présentation que « Imprimer un bordereau »)
+let declEtatAffiches = [];
+function declEtatOuvrir(){
+  declChargerSiBesoin();
+  const sel = new Set(); declEtatGroupes(null).forEach(t=>t.coops.forEach(g=>{ if (g.reste>0) sel.add(g.id); }));
+  state.modal = { type:'declEtat', payload:{ q:'', sel, incl:false, mode:'un' } }; render();
+  setTimeout(()=>{ const i = document.getElementById('de-q'); if (i) i.focus(); }, 50);
+}
+function declEtatListeHtml(){
+  const pl = state.modal && state.modal.type==='declEtat' ? state.modal.payload : null; if (!pl) return '';
+  const q = bdNorm(pl.q).trim(); declEtatAffiches = [];
+  let h = '', n = 0;
+  declEtatGroupes(null).forEach(t=>{
+    const L = t.coops.filter(g=>!q || bdNorm(g.nom).includes(q) || bdNorm(t.nom).includes(q)); if (!L.length) return;
+    const ti = declEtatAffiches.length; declEtatAffiches.push(L.map(g=>g.id)); n++;
+    const tous = L.every(g=>pl.sel.has(g.id));
+    h += '<div class="bd-coop"><span>'+esc(t.nom)+'</span><span style="display:flex;gap:10px;align-items:center"><small>'+L.length+' coopérative'+(L.length>1?'s':'')+'</small>'
+      + '<button type="button" onclick="declEtatBasculeTrait('+ti+')" style="font:inherit;font-size:12px;padding:3px 9px;border:0;border-radius:6px;background:#d9a441;color:#1f1f1f;font-weight:700;cursor:pointer">'+(tous?'Décocher le traitant':'Cocher le traitant')+'</button></span></div>';
+    L.forEach(g=>{
+      const on = pl.sel.has(g.id);
+      h += '<div onclick="declEtatBascule(\''+escJs(g.id)+'\')" style="display:flex;gap:10px;align-items:center;padding:7px 10px;cursor:pointer;border-bottom:1px solid #eee;font-size:13px;'+(on?'background:#fff3d6;':'')+'">'
+        + '<input type="checkbox" '+(on?'checked':'')+' style="pointer-events:none;width:16px;height:16px"><b style="flex:1">'+esc(g.nom)+'</b>'
+        + '<span class="hint" style="margin:0;text-align:right">'+(g.reste>0 ? g.nNon+' camion'+(g.nNon>1?'s':'')+' à déclarer · <b>'+fmtNum(Math.round(g.reste))+' kg</b>' : '✅ tout déclaré')+'</span></div>';
+    });
+  });
+  return h || '<div class="hint" style="padding:14px;text-align:center">'+(q ? 'Aucune coopérative pour « '+esc(pl.q)+' ».' : 'Aucun camion RA pesé depuis le 1er septembre.')+'</div>';
+}
+function declEtatMaj(){
+  const el = document.getElementById('de-liste'); if (el){ const t = el.scrollTop; el.innerHTML = declEtatListeHtml(); el.scrollTop = t; }
+  const pl = state.modal && state.modal.type==='declEtat' ? state.modal.payload : null; if (!pl) return;
+  const n = pl.sel.size, c = document.getElementById('de-compte'); if (c) c.textContent = n ? n+' coopérative'+(n>1?'s':'')+' cochée'+(n>1?'s':'') : 'Aucune coopérative cochée';
+  const b = document.getElementById('de-ok'); if (b) b.disabled = !n;
+  const m = document.getElementById('de-mode'); if (m) m.style.display = n>1 ? 'flex' : 'none';
+}
+function declEtatRecherche(v){ const pl = state.modal && state.modal.payload; if (!pl) return; pl.q = v; declEtatMaj(); }
+function declEtatBascule(id){ const pl = state.modal && state.modal.payload; if (!pl) return; if (pl.sel.has(id)) pl.sel.delete(id); else pl.sel.add(id); declEtatMaj(); }
+function declEtatBasculeTrait(i){ const pl = state.modal && state.modal.payload, ids = declEtatAffiches[i] || []; if (!pl) return; if (ids.every(id=>pl.sel.has(id))) ids.forEach(id=>pl.sel.delete(id)); else ids.forEach(id=>pl.sel.add(id)); declEtatMaj(); }
+function declEtatTout(oui){ const pl = state.modal && state.modal.payload; if (!pl) return; if (!oui) pl.sel.clear(); else declEtatAffiches.forEach(ids=>ids.forEach(id=>pl.sel.add(id))); declEtatMaj(); }
+function renderDeclEtatModal(m){
+  const pl = m.payload, n = pl.sel.size;
+  return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal"><h3>📊 État des déclarations RA</h3><div id="modal-fields">'
+    + '<div class="hint" style="margin-bottom:8px">Un tableau simple à transmettre aux coopératives : leurs connaissements (n° CNT, date, poids net payé) rangés par traitant, et le <b>reste à déclarer</b>, qui diminue à mesure qu\'elles déclarent sur RACP.</div>'
+    + '<input id="de-q" class="bd-q" type="search" placeholder="Rechercher une coopérative ou un traitant…" value="'+esc(pl.q)+'" oninput="declEtatRecherche(this.value)" autocomplete="off">'
+    + '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0"><span id="de-compte" style="font-weight:700;flex:1;min-width:150px">'+(n ? n+' coopérative'+(n>1?'s':'')+' cochée'+(n>1?'s':'') : 'Aucune coopérative cochée')+'</span>'
+    + '<button type="button" class="btn btn-compact" onclick="declEtatTout(true)">Tout cocher (liste affichée)</button><button type="button" class="btn btn-compact" onclick="declEtatTout(false)">Tout décocher</button></div>'
+    + '<div id="de-liste" style="max-height:44vh;overflow:auto;border:1px solid #d7ded9;border-radius:8px">'+declEtatListeHtml()+'</div>'
+    + '<label style="display:flex;gap:8px;align-items:center;margin:10px 0 0;font-size:13px;cursor:pointer"><input type="checkbox" '+(pl.incl?'checked':'')+' onchange="state.modal.payload.incl=this.checked"> Montrer aussi les camions déjà déclarés ou validés (avec leur statut)</label>'
+    + '<label id="de-mode" style="display:'+(n>1?'flex':'none')+';gap:8px;align-items:center;margin:6px 0 0;font-size:13px;cursor:pointer"><input type="checkbox" '+(pl.mode==='chacune'?'checked':'')+' onchange="state.modal.payload.mode=this.checked?\'chacune\':\'un\'"> <b>Un fichier Excel par coopérative</b> (ZIP) au lieu d\'un seul classeur</label>'
+    + '<div class="hint" style="margin-top:8px">Le classeur contient deux feuilles : <b>Récapitulatif</b> (par traitant puis par coopérative : pesé, déclaré, validé, reste à déclarer) et <b>Détail</b> (les camions). Pas de colonne « projet » : les projets sont gérés par Sucden. Camions RA pesés depuis le 1er septembre, en poids net payé.</div>'
+    + '</div><div class="actions"><button class="btn" onclick="closeModal()">Annuler</button><button id="de-ok" class="btn btn-primary" onclick="declEtatLancer()" '+(n?'':'disabled')+'>⬇ Télécharger (Excel)</button></div></div></div>';
+}
+// ===== État des déclarations par coopérative (Excel) : fin =====
 function declChargerSiBesoin(){ if (!state.declCharge && !state.declChargeEnCours){ state.declChargeEnCours = true; declCharger(true).then(()=>{ state.declChargeEnCours = false; }); } }
 function renderDeclarationTab(){
   declChargerSiBesoin();
@@ -41159,7 +41357,7 @@ function renderDeclarationTab(){
   const nCoche = Object.keys(state.declCoches||{}).length;
   let h = '<div class="ls">';
   h += '<div class="ls-head"><div><h3>Déclaration de certification <small style="font-weight:600;color:var(--ink-faint)">· Rainforest Alliance</small></h3><p>Elijah fait des tours sur MultiTrace (RACP), lit les déclarations des coopératives « A confirmer » et les compare au guide de déclaration et à ORIGEN. Ici tu vois celles qui peuvent être validées : tu coches, tu demandes la validation, et Elijah les confirme sur RACP après un dernier contrôle de chaque ligne.</p></div>'
-    + '<div class="ls-actions"><div class="ls-grp"><input type="file" id="declRapportFile" accept=".csv,text/csv" style="display:none" onchange="declRapportCharger(this)"><button class="btn btn-primary" onclick="document.getElementById(\'declRapportFile\').click()" title="Ouvre un rapport d\'anomalies téléchargé par Elijah (fichier .csv) : ORIGEN l\'analyse et dit qui doit corriger quoi">📥 Analyser un rapport (CSV)</button><button class="btn" onclick="obcCodeLiaison()" title="Copie le code à coller une seule fois dans le panneau d\'Elijah (sur MultiTrace)">🔑 Code de liaison</button><button class="btn" onclick="declCharger()">↻ Actualiser</button></div></div></div>';
+    + '<div class="ls-actions"><div class="ls-grp"><input type="file" id="declRapportFile" accept=".csv,text/csv" style="display:none" onchange="declRapportCharger(this)"><button class="btn btn-primary" onclick="document.getElementById(\'declRapportFile\').click()" title="Ouvre un rapport d\'anomalies téléchargé par Elijah (fichier .csv) : ORIGEN l\'analyse et dit qui doit corriger quoi">📥 Analyser un rapport (CSV)</button><button class="btn btn-primary" onclick="declEtatOuvrir()" title="État simple à transmettre aux coopératives : leurs connaissements par traitant et le reste à déclarer (Excel)">📊 État des déclarations (Excel)</button><button class="btn" onclick="obcCodeLiaison()" title="Copie le code à coller une seule fois dans le panneau d\'Elijah (sur MultiTrace)">🔑 Code de liaison</button><button class="btn" onclick="declCharger()">↻ Actualiser</button></div></div></div>';
   h += '<div class="ls-vide '+(vivant?'':'warn')+'" style="margin-bottom:12px;text-align:left">'+(vivant ? '🟢 <b>Elijah est actif</b> — dernier passage '+declDepuis(rb.vu_le)+(rb.nb_lignes!=null?' · '+fmtNum(rb.nb_lignes)+' ligne(s) lue(s)':'')+(rb.version?' · v'+esc(rb.version):'') : '🔴 <b>Elijah n\'est pas ouvert.</b> '+(rb?'Dernier passage '+declDepuis(rb.vu_le)+'. ':'Il n\'est encore jamais passé. ')+'Ouvre MultiTrace › Transaction dans Chrome (avec le script Elijah installé) et laisse l\'onglet ouvert : il reprend ses tours tout seul.')
     + (rb && rb.essai!==false ? '<br>🧪 <b>Essai à blanc</b> : Elijah vérifie chaque ligne demandée mais ne clique pas « Confirmer ». Il se désactive dans son panneau.' : (rb ? '<br>⚠ <b>Mode réel</b> : Elijah clique « Confirmer » sur RACP pour les lignes que tu demandes.' : ''))
     + (rb && rb.message ? '<br><span class="hint">'+esc(rb.message)+'</span>' : '')+'</div>';
