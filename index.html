@@ -6076,7 +6076,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-14-912';
+const APP_VERSION = '2026-12-14-913';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -40127,6 +40127,48 @@ function bicMention(a){
   const e = bicEtat(a), ok = e.cle==='fait';
   return '<div style="font-size:10px;font-weight:700;color:'+(ok?'#2e7d32':'#8a6d00')+'" title="Le BIC retenu ('+fmtNum(Number(a.bic_restitue_montant)||0)+' FCFA) a été restitué à la coopérative">💸 BIC restitué'+(ok?'':' — '+esc(e.txt))+'</div>';
 }
+// Export Excel des BIC ajoutés dans la plateforme : une ligne par coopérative qui a un document BIC (ou dont le BIC est déjà restitué sur un camion).
+async function bicExporter(){
+  const btn = document.getElementById('bic-exp'), txt = btn ? btn.textContent : '';
+  if (btn){ btn.disabled = true; btn.textContent = 'Préparation…'; }
+  try{
+    const ExcelJS = await qcChargerExcelJS();
+    const docs = (state.docCheck||[]).filter(d=>d.doc==='BIC (si disponible)' && d.disponible);
+    const ids = new Set(docs.map(d=>d.cooperative_id)); (state.achats||[]).forEach(a=>{ if (a.bic_restitue && a.cooperative_id) ids.add(a.cooperative_id); });
+    const tous = bicAchats();
+    const lignes = Array.from(ids).map(id=>{
+      const c = coopById(id), d = docs.filter(x=>x.cooperative_id===id).sort((x,y)=>String(y.soumis_le||'').localeCompare(String(x.soumis_le||'')))[0] || null;
+      const ls = tous.filter(a=>a.cooperative_id===id), rest = ls.filter(a=>a.bic_restitue), ret = ls.filter(a=>!a.bic_restitue);
+      const aRest = ret.filter(a=>{ const b = bicStatut(a); return b.dejaRetenu; });
+      const retenu = ret.reduce((t,a)=>t+bicRetenue(a),0), restitue = rest.reduce((t,a)=>t+bicRetenue(a),0);
+      return { nom: c ? c.nom : (ls[0] ? bdCoopNom(ls[0]) : String(id)), trait: ls[0] ? bdTraitant(ls[0]) : '', date: d && d.soumis_le ? String(d.soumis_le).slice(0,10) : '', fichier: d ? (d.fichier_nom||'') : '',
+        nbSaisis: ls.length, nbRest: rest.length, restitue, nbARest: aRest.length, retenu,
+        statut: d ? (aRest.length ? 'Document BIC fourni — '+aRest.length+' camion(s) déjà retenu(s) à restituer' : 'Document BIC fourni — retenue non appliquée') : 'BIC restitué sur un camion (pas de document BIC enregistré)' };
+    }).sort((x,y)=>String(x.nom).localeCompare(String(y.nom),'fr',{sensitivity:'base'}));
+    if (!lignes.length){ showToast('Aucun document BIC n\'a encore été ajouté dans la plateforme.'); return; }
+    const ENTETE = 'FFC55A11', NOIR = { argb:'FF000000' }, bord = { style:'thin', color:NOIR }, cadre = { top:bord, bottom:bord, left:bord, right:bord }, NB = '#,##0';
+    const wb = new ExcelJS.Workbook(); wb.creator = 'ORIGEN · ECORIGINE'; wb.created = new Date();
+    const ws = wb.addWorksheet('BIC ajoutés', { views:[{ state:'frozen', ySplit:3 }] });
+    const cols = [['COOPÉRATIVE',34],['TRAITANT',22],['BIC AJOUTÉ LE',14],['FICHIER',40],['CAMIONS SAISIS DANS OBC',16],['CAMIONS RESTITUÉS',14],['BIC RESTITUÉ (FCFA)',16],['CAMIONS À RESTITUER',14],['BIC ENCORE RETENU (FCFA)',18],['SITUATION',58]];
+    ws.columns = cols.map(x=>({ width:x[1] }));
+    ws.getCell('A1').value = 'BIC AJOUTÉS DANS ORIGEN'; ws.getCell('A1').font = { name:'Arial', size:12, bold:true, color:{ argb:ENTETE } };
+    ws.getCell('A2').value = 'Établi le '+new Date().toLocaleDateString('fr-FR')+' · '+lignes.length+' coopérative'+(lignes.length>1?'s':'')+' · retenue BIC non appliquée dès que le document est dans ORIGEN (règle du 30/11/2026)'; ws.getCell('A2').font = { name:'Arial', italic:true, color:{ argb:'FF595959' } };
+    const h = ws.getRow(3); h.height = 40;
+    cols.forEach((x,i)=>{ const q = h.getCell(i+1); q.value = x[0]; q.font = { name:'Arial', bold:true, color:{ argb:'FFFFFFFF' } }; q.fill = { type:'pattern', pattern:'solid', fgColor:{ argb:ENTETE } }; q.alignment = { horizontal:'center', vertical:'middle', wrapText:true }; q.border = cadre; });
+    lignes.forEach((l,i)=>{
+      const r = ws.getRow(4+i);
+      [l.nom, l.trait, l.date ? dateFr(l.date) : '', l.fichier, l.nbSaisis, l.nbRest, l.restitue, l.nbARest, l.retenu, l.statut].forEach((v,k)=>{ const q = r.getCell(k+1); q.value = v; q.font = { name:'Arial' }; q.border = cadre; if (k>=4 && k<=8) q.alignment = { horizontal:'right' }; if (k===6 || k===8) q.numFmt = NB; if (k===2) q.alignment = { horizontal:'center' }; });
+    });
+    const t = ws.getRow(4+lignes.length), a = 4, b = 3+lignes.length;
+    t.getCell(1).value = 'TOTAL';
+    [5,6,7,8,9].forEach(k=>{ const L = String.fromCharCode(64+k); t.getCell(k).value = { formula:'SUM('+L+a+':'+L+b+')' }; t.getCell(k).numFmt = (k===7||k===9) ? NB : '0'; });
+    for (let k=1;k<=10;k++){ const q = t.getCell(k); q.font = { name:'Arial', bold:true }; q.border = cadre; if (k>=5&&k<=9) q.alignment = { horizontal:'right' }; }
+    const buf = await wb.xlsx.writeBuffer();
+    telechargerBlob(new Blob([buf], { type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), 'BIC ajoutés ORIGEN '+new Date().toISOString().slice(0,10)+'.xlsx');
+    showToast(lignes.length+' coopérative'+(lignes.length>1?'s':'')+' exportée'+(lignes.length>1?'s':'')+' dans l\'Excel.', 'success');
+  }catch(e){ showToast('Échec de l\'export des BIC : '+(e&&e.message?e.message:e)); }
+  if (btn){ btn.textContent = txt; btn.disabled = false; }
+}
 function bicOuvrir(){ state.modal = { type:'bicCorrection', payload:{ q:'', sel:[], toutes:true } }; render(); if (!state.obcFileLance){ state.obcFileLance = true; } obcFileCharger().then(()=>{ if (state.modal && state.modal.type==='bicCorrection') bicMajListe(); }); }
 let bicAffiches = [];
 function bicListeHtml(){
@@ -40274,7 +40316,7 @@ function renderBicModal(m){
     + '<button type="button" class="btn btn-compact" onclick="bicToutCocher()" title="Coche les camions de toutes les coopératives qui ont un document BIC dans ORIGEN et dont le BIC n\'est pas déjà restitué">Tout cocher (coopératives avec BIC)</button><button type="button" class="btn btn-compact" onclick="bicToutDecocher()">Tout décocher</button></div>'
     + '<div id="bic-liste" style="max-height:46vh;overflow:auto;border:1px solid #d7ded9;border-radius:8px">'+bicListeHtml()+'</div>'
     + '<div class="hint" style="margin-top:8px">Seuls les camions déjà saisis dans OBC sont proposés. Après « Restituer le BIC », ouvre OBC dans Chrome et clique « Lancer la file » (Noah). Quand la ligne affiche « ✓ Corrigé dans OBC », coche-la et télécharge le nouveau bordereau.</div>'
-    + '</div><div class="actions"><button class="btn" onclick="closeModal()">Fermer</button><button id="bic-dl" class="btn" onclick="bicTelecharger()" disabled>⬇ Nouveau bordereau</button><button id="bic-ok" class="btn btn-primary" onclick="bicAppliquer()" disabled>💸 Restituer le BIC</button></div></div></div>';
+    + '</div><div class="actions"><button class="btn" onclick="closeModal()">Fermer</button><button id="bic-exp" class="btn" onclick="bicExporter()" title="Excel : les coopératives dont le BIC est ajouté dans ORIGEN, avec la date, le fichier et les camions concernés">⬇ Exporter les BIC (Excel)</button><button id="bic-dl" class="btn" onclick="bicTelecharger()" disabled>⬇ Nouveau bordereau</button><button id="bic-ok" class="btn btn-primary" onclick="bicAppliquer()" disabled>💸 Restituer le BIC</button></div></div></div>';
 }
 async function bicAppliquer(){
   const s = bicSelParEtat(), liste = s.aCorriger;
