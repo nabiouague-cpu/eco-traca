@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Robot SAIGIC — validation des pesées (ORIGEN)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.3.0
+// @version      0.3.1
 // @description  Lit la liste « Validation des pesées par exportateur » du SAIGIC, l'envoie à ORIGEN, et n'approuve / ne conteste QUE les pesées que Nabi a cochées dans ORIGEN (Déclaration › Pesées SAIGIC). Essai à blanc par défaut.
 // @author       ECORIGINE — ORIGEN
 // @match        https://www.conseilcafecacao.ci:8088/Pesee/ValidationExportateur*
@@ -22,7 +22,7 @@
 //  - en mode réel il refuse dès qu'un élément de la fenêtre est ambigu, et vérifie sur la liste relue que le statut a bien changé.
 (function () {
   'use strict';
-  const VERSION = '0.3.0';
+  const VERSION = '0.3.1';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/saigic-validation';
   const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
   const dodo = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -180,17 +180,34 @@
   }
 
   // ---------- Panneau ----------
+  // Panneau déplaçable : on le glisse par sa barre verte (en haut, en bas, à gauche, à droite) ; sa place est retenue ; double-clic sur la barre = retour en bas à droite
+  function placer(p, x, y) {
+    const W = window.innerWidth || 1200, H = window.innerHeight || 800;
+    x = Math.max(0, Math.min(x, W - 80)); y = Math.max(0, Math.min(y, H - 40));
+    p.style.left = x + 'px'; p.style.top = y + 'px'; p.style.right = 'auto'; p.style.bottom = 'auto'; return { x, y };
+  }
+  function rendreDeplacable(p) {
+    const tete = p.firstElementChild; tete.style.cursor = 'move'; tete.style.userSelect = 'none'; tete.title = 'Glisse pour déplacer · double-clic = remettre en bas à droite';
+    try { const pos = JSON.parse(GM_getValue('pos', 'null')); if (pos && typeof pos.x === 'number') placer(p, pos.x, pos.y); } catch (e) { /* ignoré */ }
+    tete.addEventListener('mousedown', (ev) => {
+      const r = p.getBoundingClientRect(); const dx = ev.clientX - r.left, dy = ev.clientY - r.top; let pos = null;
+      const bouge = (m) => { pos = placer(p, m.clientX - dx, m.clientY - dy); };
+      const fin = () => { document.removeEventListener('mousemove', bouge); document.removeEventListener('mouseup', fin); if (pos) { try { GM_setValue('pos', JSON.stringify(pos)); } catch (e) { /* ignoré */ } } };
+      document.addEventListener('mousemove', bouge); document.addEventListener('mouseup', fin); ev.preventDefault();
+    });
+    tete.addEventListener('dblclick', () => { p.style.left = ''; p.style.top = ''; p.style.right = '12px'; p.style.bottom = '12px'; try { GM_setValue('pos', 'null'); } catch (e) { /* ignoré */ } });
+  }
   function panneau() {
     if (document.getElementById('origen-saigic')) return;
     const p = document.createElement('div'); p.id = 'origen-saigic';
     p.style.cssText = 'position:fixed;right:12px;bottom:12px;z-index:99999;width:300px;background:#fff;border:2px solid #0E3B36;border-radius:10px;font:12px Arial;box-shadow:0 4px 18px rgba(0,0,0,.3)';
-    p.innerHTML = '<div style="background:#0E3B36;color:#fff;padding:7px 10px;font-weight:bold">Robot SAIGIC · pesées <small>v' + VERSION + '</small></div><div style="padding:9px">'
+    p.innerHTML = '<div style="background:#0E3B36;color:#fff;padding:7px 10px;font-weight:bold">Robot SAIGIC · pesées <small>v' + VERSION + '</small> <small style="font-weight:normal;opacity:.7">(glisse pour déplacer)</small></div><div style="padding:9px">'
       + '<input id="sg-token" placeholder="Code de liaison (ORIGEN › Déclaration › Saisie OBC › 🔑)" style="display:none;width:100%;box-sizing:border-box;border:1px solid #bbb;border-radius:5px;padding:5px;margin-bottom:6px">'
       + '<button id="sg-go" style="width:100%;background:#1F6E5C;color:#fff;border:0;border-radius:6px;padding:7px;cursor:pointer;font-weight:bold;margin-bottom:6px">Lire et exécuter maintenant</button>'
       + '<label style="display:block;margin-bottom:3px"><input type="checkbox" id="sg-tours"> 🔄 Tours automatiques toutes les 5 min</label>'
       + '<label style="display:block;margin-bottom:5px"><input type="checkbox" id="sg-essai"> 🧪 Essai à blanc (ne confirme rien)</label>'
       + '<div style="font-size:11px;color:#5B6B68;margin-bottom:4px">Sur le SAIGIC : Produit CACAO, Status « A Valider », Afficher 100, puis Rechercher.</div><div id="sg-etat" style="color:#5B6B68;font-size:11px">En attente.</div></div>';
-    document.body.appendChild(p);
+    document.body.appendChild(p); rendreDeplacable(p);
     const cT = p.querySelector('#sg-tours'), cE = p.querySelector('#sg-essai'), tok = p.querySelector('#sg-token');
     cT.checked = GM_getValue('tours', 'non') === 'oui'; cE.checked = essaiActif();
     cT.onchange = () => GM_setValue('tours', cT.checked ? 'oui' : 'non');
