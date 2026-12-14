@@ -192,7 +192,7 @@
     cT.checked = GM_getValue('tours', 'non') === 'oui'; cE.checked = essaiActif();
     cT.onchange = () => GM_setValue('tours', cT.checked ? 'oui' : 'non');
     cE.onchange = () => {
-      if (!cE.checked && !confirm('Passer en MODE RÉEL ?\n\nLe robot approuvera ou contestera vraiment, sur le SAIGIC, les pesées que tu coches dans ORIGEN (une par tour).')) { cE.checked = true; return; }
+      if (!cE.checked && !confirm('Passer en MODE RÉEL ?\n\nLe robot approuvera ou contestera vraiment, sur le SAIGIC, les pesées que tu coches dans ORIGEN.')) { cE.checked = true; return; }
       GM_setValue('essai', cE.checked ? 'oui' : 'non');
     };
     if (!GM_getValue('token', '')) tok.style.display = '';
