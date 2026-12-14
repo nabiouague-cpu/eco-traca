@@ -1,0 +1,209 @@
+// ==UserScript==
+// @name         Robot SAIGIC — validation des pesées (ORIGEN)
+// @namespace    https://nabiouague-cpu.github.io/eco-traca/
+// @version      0.1.0
+// @description  Lit la liste « Validation des pesées par exportateur » du SAIGIC, l'envoie à ORIGEN, et n'approuve / ne conteste QUE les pesées que Nabi a cochées dans ORIGEN (Déclaration › Pesées SAIGIC). Essai à blanc par défaut.
+// @author       ECORIGINE — ORIGEN
+// @match        https://www.conseilcafecacao.ci:8088/Pesee/ValidationExportateur*
+// @updateURL    https://nabiouague-cpu.github.io/eco-traca/automate/origen-saigic-validation.user.js
+// @downloadURL  https://nabiouague-cpu.github.io/eco-traca/automate/origen-saigic-validation.user.js
+// @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        unsafeWindow
+// @connect      sfjvtwzrnzjvyhfqxswm.supabase.co
+// @run-at       document-idle
+// ==/UserScript==
+
+// Règles de sécurité (voir le document projet « handoff-origen-saigic-validation-pesees ») :
+//  - le robot ne saisit ni ne stocke jamais de mot de passe : Nabi est déjà connecté au SAIGIC dans son Chrome ;
+//  - il n'agit que sur les pesées demandées dans ORIGEN, UNE par tour, et seulement si la pesée n'a toujours aucun statut et si son poids est celui que Nabi a vu ;
+//  - en essai à blanc (par défaut) il ouvre la fenêtre Approuver / Contester, la relève, puis la ferme SANS rien confirmer ;
+//  - en mode réel il refuse dès qu'un élément de la fenêtre est ambigu, et vérifie sur la liste relue que le statut a bien changé.
+(function () {
+  'use strict';
+  const VERSION = '0.1.0';
+  const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/saigic-validation';
+  const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+  const dodo = (ms) => new Promise((r) => setTimeout(r, ms));
+  const nb = (v) => { const x = parseFloat(String(v == null ? '' : v).replace(/[\s ]/g, '').replace(',', '.')); return isNaN(x) ? 0 : x; };
+  const txt = (e) => String((e && (e.innerText || e.textContent)) || '').replace(/\s+/g, ' ').trim();
+  const visible = (e) => !!(e && (e.offsetWidth || e.offsetHeight || e.getClientRects().length)) && getComputedStyle(e).visibility !== 'hidden';
+  const essaiActif = () => GM_getValue('essai', 'oui') !== 'non';
+  let occupe = false, listeUrl = '', dernierStatuts = {};
+
+  function appeler(action, data) {
+    return new Promise((resolve, reject) => {
+      const token = GM_getValue('token', '');
+      if (!token) { reject(new Error('Colle d’abord le code de liaison (ORIGEN › Déclaration › Saisie OBC › 🔑).')); return; }
+      GM_xmlhttpRequest({
+        method: 'POST', url: API, headers: { 'Content-Type': 'application/json' }, data: JSON.stringify(Object.assign({ token, action, version: VERSION, essai: essaiActif() }, data || {})),
+        onload: (r) => { try { const j = JSON.parse(r.responseText); if (r.status >= 400 || j.erreur) reject(new Error(j.erreur || ('Erreur ' + r.status))); else resolve(j); } catch (e) { reject(new Error('Réponse illisible d’ORIGEN')); } },
+        onerror: () => reject(new Error('ORIGEN injoignable (réseau)')), ontimeout: () => reject(new Error('ORIGEN ne répond pas')), timeout: 45000,
+      });
+    });
+  }
+
+  // ---------- Lecture de la liste : on rejoue la requête que la page vient de faire (mêmes filtres que Nabi) ----------
+  function accrocher() {
+    const $ = W.jQuery || W.$; if (!$ || !$(document).ajaxComplete) return false;
+    $(document).ajaxComplete((e, xhr, s) => { try { if (/AjaxHandlerIndex/i.test(s && s.url || '') && (s.type || 'GET').toUpperCase() === 'GET') { listeUrl = s.url; GM_setValue('listeUrl', s.url); } } catch (x) { /* ignoré */ } });
+    return true;
+  }
+  function produitCacao() {
+    return [...document.querySelectorAll('select')].some((s) => /^CACAO/i.test(txt(s.options[s.selectedIndex] || {})));
+  }
+  const statutDe = (v) => (v === 'Oui' || v === true ? 'Approuvé' : v === 'Non' ? 'Contesté' : '');
+  async function lireListe() {
+    const url = listeUrl || GM_getValue('listeUrl', '');
+    if (!url) throw new Error('Aucune recherche faite : choisis Produit = CACAO, Période depuis le 01/09/2026, puis clique « Rechercher ».');
+    if (!produitCacao()) throw new Error('Le filtre Produit n’est pas CACAO : choisis CACAO puis « Rechercher ».');
+    const lignes = []; let start = 0, total = 0;
+    for (let i = 0; i < 40; i++) {
+      const u = new URL(url, location.origin); u.searchParams.set('iDisplayStart', String(start)); u.searchParams.set('iDisplayLength', '100'); u.searchParams.set('sEcho', String(900 + i));
+      const r = await fetch(u.toString(), { credentials: 'same-origin', headers: { 'X-Requested-With': 'XMLHttpRequest' } });
+      if (!r.ok) throw new Error('Liste du SAIGIC : HTTP ' + r.status);
+      let js; try { js = await r.json(); } catch (e) { throw new Error('Liste du SAIGIC illisible (session expirée ? reconnecte-toi).'); }
+      const rows = js.aaData || js.data || []; lignes.push(...rows);
+      total = parseInt(js.iTotalDisplayRecords || js.recordsFiltered || lignes.length, 10) || lignes.length;
+      start += 100; if (!rows.length || start >= total) break;
+    }
+    return lignes.filter((x) => x && x.CodePesee).map((x) => ({ code: String(x.CodePesee).trim(), fournisseur: x.NomFournisseur || '', date: x.DatePesee || '', sacs: nb(x.NbSacsAcceptes), poids: nb(x.PoidsNetAccepte), statut: statutDe(x.ValidationExp), declare: x.Declaration_Id ? 'oui' : '' }));
+  }
+
+  // ---------- Fenêtre Approuver / Contester ----------
+  const commandes = () => [...document.querySelectorAll('button, input[type=button], input[type=submit], a.btn, label')].filter(visible);
+  function boutonValider() {
+    return [...document.querySelectorAll('button, input[type=button], input[type=submit], a.btn')].filter((b) => visible(b) && /^valider$/i.test(txt(b) || b.value || '') && !b.closest('.modal, [role=dialog], .ui-dialog'))[0] || null;
+  }
+  function fenetre() {
+    const c = [...document.querySelectorAll('.modal, [role=dialog], .ui-dialog, .bootbox, .swal2-popup, #dialogTarget')].filter(visible);
+    return c.filter((d) => /approuv/i.test(txt(d)) && /contest/i.test(txt(d)))[0] || null;
+  }
+  function releve(d) {
+    const el = (x) => ({ t: x.tagName.toLowerCase(), type: x.type || '', id: x.id || '', name: x.name || '', v: String(x.value || '').slice(0, 30), txt: txt(x).slice(0, 40), dis: !!x.disabled });
+    return 'TEXTE: ' + txt(d).slice(0, 700) + ' | CONTROLES: ' + JSON.stringify([...d.querySelectorAll('input,select,textarea,button,a.btn,label')].filter(visible).slice(0, 25).map(el));
+  }
+  async function attendre(f, ms) { const t0 = Date.now(); while (Date.now() - t0 < ms) { const r = f(); if (r) return r; await dodo(250); } return null; }
+  function fermer(d) {
+    const b = [...d.querySelectorAll('button, a, input[type=button]')].filter(visible).find((x) => /^(annuler|fermer|close|x|×)$/i.test((txt(x) || x.value || x.getAttribute('aria-label') || '').trim()));
+    if (b) b.click(); else document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', keyCode: 27, bubbles: true }));
+  }
+  function ligneDe(code) {
+    return [...document.querySelectorAll('table tbody tr')].filter(visible).find((tr) => new RegExp('(^|\\s)' + code.replace(/[-]/g, '\\-') + '(\\s|$)').test(txt(tr))) || null;
+  }
+
+  // Exécute UN ordre : { code_pesee, ordre_choix, ordre_commentaire, ordre_poids_kg }
+  async function executer(o, courant) {
+    const essai = essaiActif(), code = o.code_pesee;
+    if (courant.statut) return { etat: 'echec', message: 'La pesée a déjà un statut (« ' + courant.statut + ' ») : rien fait.' };
+    if (Math.abs(courant.poids - nb(o.ordre_poids_kg)) > 0.5) return { etat: 'echec', message: 'Le poids a changé (ORIGEN ' + o.ordre_poids_kg + ' kg, SAIGIC ' + courant.poids + ' kg) : rien fait.' };
+    if (o.ordre_choix === 'contester' && !String(o.ordre_commentaire || '').trim()) return { etat: 'echec', message: 'Contestation sans commentaire : rien fait.' };
+    const tr = ligneDe(code);
+    if (!tr) return { etat: 'echec', message: 'La pesée ' + code + ' n’est pas affichée dans le tableau (affiche 100 lignes, trie par Status, relance « Rechercher »).' };
+    const cb = tr.querySelector('input[type=checkbox]'); if (!cb) return { etat: 'echec', message: 'Case à cocher introuvable sur la ligne.' };
+    // une seule ligne cochée
+    document.querySelectorAll('table tbody input[type=checkbox]:checked').forEach((x) => { if (x !== cb) x.click(); });
+    if (!cb.checked) cb.click();
+    await dodo(500);
+    const bv = boutonValider();
+    if (!bv || bv.disabled || bv.classList.contains('disabled')) { if (cb.checked) cb.click(); return { etat: 'echec', message: 'Le bouton « Valider » est resté inactif après avoir coché la ligne : rien fait.' }; }
+    bv.click();
+    const d = await attendre(fenetre, 8000);
+    if (!d) { if (cb.checked) cb.click(); return { etat: 'echec', message: 'La fenêtre Approuver / Contester ne s’est pas ouverte : rien fait.' }; }
+    const rel = releve(d);
+    try { await appeler('releve', { texte: code + ' · ' + rel }); } catch (e) { /* ignoré */ }
+    if (essai) {
+      fermer(d); await dodo(500); if (cb.checked) cb.click();
+      GM_setValue('releve_ok', 'oui');
+      return { etat: 'essai', message: 'Essai à blanc : fenêtre ouverte et relevée, rien confirmé. ' + (o.ordre_choix === 'contester' ? 'Contestation' : 'Approbation') + ' prête.' };
+    }
+    if (GM_getValue('releve_ok', 'non') !== 'oui') { fermer(d); if (cb.checked) cb.click(); return { etat: 'echec', message: 'Mode réel refusé : fais d’abord un essai à blanc réussi (relevé de la fenêtre).' }; }
+    // choix : un seul élément visible qui correspond exactement
+    const motif = o.ordre_choix === 'contester' ? /contest/i : /approuv/i;
+    const cand = [...d.querySelectorAll('input[type=radio], input[type=checkbox], button, a.btn, label, option')].filter((x) => (x.tagName === 'OPTION' || visible(x)) && motif.test(txt(x) || x.value || ''));
+    const bout = cand.filter((x) => x.tagName !== 'LABEL' || !x.control);
+    const choix = bout.length === 1 ? bout[0] : (cand.length === 1 ? cand[0] : null);
+    if (!choix) { fermer(d); if (cb.checked) cb.click(); return { etat: 'echec', message: 'Fenêtre ambiguë (' + cand.length + ' éléments « ' + o.ordre_choix + ' ») : rien fait.' }; }
+    if (choix.tagName === 'OPTION') { choix.selected = true; choix.parentElement.dispatchEvent(new Event('change', { bubbles: true })); } else choix.click();
+    await dodo(300);
+    const ta = d.querySelector('textarea, input[type=text]');
+    if (o.ordre_choix === 'contester') {
+      if (!ta || !visible(ta)) { fermer(d); if (cb.checked) cb.click(); return { etat: 'echec', message: 'Zone de commentaire introuvable : contestation non envoyée.' }; }
+      ta.value = String(o.ordre_commentaire); ta.dispatchEvent(new Event('input', { bubbles: true })); ta.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    const conf = [...d.querySelectorAll('button, input[type=button], input[type=submit], a.btn')].filter((x) => visible(x) && /^(valider|confirmer|enregistrer|ok|oui)$/i.test((txt(x) || x.value || '').trim()));
+    if (conf.length !== 1) { fermer(d); if (cb.checked) cb.click(); return { etat: 'echec', message: 'Bouton de confirmation ambigu (' + conf.length + ') : rien envoyé.' }; }
+    conf[0].click();
+    return { etat: 'envoye', message: 'Confirmation cliquée : vérification sur la liste relue…' };
+  }
+
+  // ---------- Un tour ----------
+  async function tour(manuel) {
+    if (occupe) return; occupe = true; const etat = document.getElementById('sg-etat');
+    const dit = (m) => { if (etat) etat.textContent = m; };
+    try {
+      dit('Lecture de la liste…');
+      let liste = await lireListe();
+      const stat = {}; liste.forEach((l) => { stat[l.code] = l; });
+      await appeler('scan', { lignes: liste, message: liste.filter((l) => !l.statut).length + ' pesée(s) sans statut sur ' + liste.length + ' lues' });
+      const { ordres } = await appeler('ordres');
+      let note = '';
+      if (ordres && ordres.length) {
+        const o = ordres[0];   // UNE seule pesée par tour
+        const cur = stat[o.code_pesee];
+        if (!cur) note = ' · ordre ' + o.code_pesee + ' : pesée absente de la liste lue';
+        else {
+          await appeler('resultat', { id: o.code_pesee, etat: 'en_cours', message: 'Le robot traite cette pesée…' });
+          let r; try { r = await executer(o, cur); } catch (e) { r = { etat: 'echec', message: 'Erreur : ' + (e && e.message || e) }; }
+          if (r.etat === 'envoye') {
+            await dodo(2500);
+            const apres = await lireListe(); const n = apres.find((l) => l.code === o.code_pesee);
+            const attendu = o.ordre_choix === 'contester' ? 'Contesté' : 'Approuvé';
+            r = n && n.statut === attendu ? { etat: 'fait', message: attendu + ' sur le SAIGIC (vérifié sur la liste relue).' } : { etat: 'echec', message: 'Confirmation cliquée mais le statut lu est « ' + (n ? n.statut || 'vide' : 'absent') + ' » : à vérifier sur le SAIGIC.' };
+            await appeler('scan', { lignes: apres, message: 'Relecture après ' + o.code_pesee });
+          }
+          await appeler('resultat', { id: o.code_pesee, etat: r.etat, message: r.message });
+          note = ' · ' + o.code_pesee + ' : ' + r.message;
+        }
+      }
+      dit('Dernier tour : ' + new Date().toLocaleTimeString('fr-FR') + ' · ' + liste.filter((l) => !l.statut).length + ' sans statut' + note);
+    } catch (e) {
+      dit('⚠ ' + (e && e.message || e));
+      try { await appeler('signe', { message: '⚠ ' + String(e && e.message || e).slice(0, 200) }); } catch (x) { /* ignoré */ }
+    } finally { occupe = false; }
+  }
+
+  // ---------- Panneau ----------
+  function panneau() {
+    if (document.getElementById('origen-saigic')) return;
+    const p = document.createElement('div'); p.id = 'origen-saigic';
+    p.style.cssText = 'position:fixed;right:12px;bottom:12px;z-index:99999;width:300px;background:#fff;border:2px solid #0E3B36;border-radius:10px;font:12px Arial;box-shadow:0 4px 18px rgba(0,0,0,.3)';
+    p.innerHTML = '<div style="background:#0E3B36;color:#fff;padding:7px 10px;font-weight:bold">Robot SAIGIC · pesées <small>v' + VERSION + '</small></div><div style="padding:9px">'
+      + '<input id="sg-token" placeholder="Code de liaison (ORIGEN › Déclaration › Saisie OBC › 🔑)" style="display:none;width:100%;box-sizing:border-box;border:1px solid #bbb;border-radius:5px;padding:5px;margin-bottom:6px">'
+      + '<button id="sg-go" style="width:100%;background:#1F6E5C;color:#fff;border:0;border-radius:6px;padding:7px;cursor:pointer;font-weight:bold;margin-bottom:6px">Lire et exécuter maintenant</button>'
+      + '<label style="display:block;margin-bottom:3px"><input type="checkbox" id="sg-tours"> 🔄 Tours automatiques toutes les 5 min</label>'
+      + '<label style="display:block;margin-bottom:5px"><input type="checkbox" id="sg-essai"> 🧪 Essai à blanc (ne confirme rien)</label>'
+      + '<div id="sg-etat" style="color:#5B6B68;font-size:11px">En attente.</div></div>';
+    document.body.appendChild(p);
+    const cT = p.querySelector('#sg-tours'), cE = p.querySelector('#sg-essai'), tok = p.querySelector('#sg-token');
+    cT.checked = GM_getValue('tours', 'non') === 'oui'; cE.checked = essaiActif();
+    cT.onchange = () => GM_setValue('tours', cT.checked ? 'oui' : 'non');
+    cE.onchange = () => {
+      if (!cE.checked && !confirm('Passer en MODE RÉEL ?\n\nLe robot approuvera ou contestera vraiment, sur le SAIGIC, les pesées que tu coches dans ORIGEN (une par tour).')) { cE.checked = true; return; }
+      GM_setValue('essai', cE.checked ? 'oui' : 'non');
+    };
+    if (!GM_getValue('token', '')) tok.style.display = '';
+    tok.onchange = () => { GM_setValue('token', tok.value.trim()); tok.style.display = 'none'; };
+    p.querySelector('#sg-go').onclick = () => tour(true);
+  }
+
+  function demarrer() {
+    panneau();
+    let essais = 0; const t = setInterval(() => { if (accrocher() || ++essais > 40) clearInterval(t); }, 500);
+    setInterval(() => { if (GM_getValue('tours', 'non') === 'oui' && GM_getValue('token', '') && !occupe && document.visibilityState === 'visible') tour(false); }, 5 * 60 * 1000);
+    setInterval(() => { if (GM_getValue('token', '') && !occupe) appeler('signe', { message: 'Page ouverte' }).catch(() => {}); }, 60 * 1000);
+  }
+  if (typeof module !== 'undefined') module.exports = { nb, statutDe };
+  else demarrer();
+})();

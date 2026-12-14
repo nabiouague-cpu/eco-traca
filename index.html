@@ -6077,7 +6077,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-14-933';
+const APP_VERSION = '2026-12-14-934';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -17797,6 +17797,7 @@ function lotsModalsHtml(){
   if (m.type==='tracageLot') return renderTracageLotModal(m);
   if (m.type==='bordereauParticulier') return renderBordereauParticulierModal(m);
   if (m.type==='declEtat') return renderDeclEtatModal(m);
+  if (m.type==='saigicPes') return renderSaigicPesModal(m);
   if (m.type==='declAlias') return renderDeclAliasModal(m);
   if (m.type==='declAno') return renderDeclAnoModal(m);
   if (m.type==='liasseCompil') return renderLiasseCompilModal(m);
@@ -42027,6 +42028,129 @@ async function declAnoLancer(){
   }catch(e){ showToast('Rapport impossible : '+((e&&e.message)||e), 'error'); }
 }
 // ===== Rapport d'anomalies de déclaration par coopérative (Excel) : fin =====
+
+// ===== Pesées SAIGIC : validation (Approuver / Contester) depuis ORIGEN : début =====
+// Le robot SAIGIC (Tampermonkey, ouvert sur « Validation des pesées par exportateur » dans le Chrome de Nabi) lit la liste, l'envoie ici (table saigic_pesee_scan),
+// et n'exécute sur le SAIGIC que les pesées que Nabi a cochées ici. Il refuse si la pesée a déjà un statut ou si son poids a changé depuis la demande.
+// Rien n'est jamais validé ni contesté automatiquement : la décision est celle de Nabi, pesée par pesée.
+async function saigicPesCharger(silencieux){
+  try{
+    const [a,b] = await Promise.all([ supabaseClient.from('saigic_pesee_scan').select('*').order('date_p2',{ascending:false}).limit(1500), supabaseClient.from('saigic_robot').select('*').eq('id',1).maybeSingle() ]);
+    if (a.error) throw a.error;
+    state.saigicPes = a.data||[]; state.saigicPesRobot = (b && b.data) || null; state.saigicPesErreur = null;
+  }catch(e){ console.warn('saigic_pesee_scan', e); state.saigicPesErreur = (e && e.message) || String(e); state.saigicPes = state.saigicPes || []; }
+  state.saigicPesCharge = true;
+  if (!silencieux || (state.modal && state.modal.type==='saigicPes')) render();
+}
+function saigicPesChargerSiBesoin(){ if (!state.saigicPesCharge && !state.saigicPesEnCours){ state.saigicPesEnCours = true; saigicPesCharger(true).then(()=>{ state.saigicPesEnCours = false; }); } }
+function saigicPesSansStatut(){ return (state.saigicPes||[]).filter(r=>!r.statut_saigic); }
+function saigicPesBadge(){ const n = saigicPesSansStatut().length; return n ? ' <span class="badge warn" style="margin-left:4px">'+n+'</span>' : ''; }
+function saigicPesMinutes(t){ return t ? Math.round((Date.now()-new Date(t).getTime())/60000) : null; }
+function saigicPesOuvrir(){
+  saigicPesCharger(true);
+  state.modal = { type:'saigicPes', payload:{ q:'', tout:false, coches:{}, choix:{}, comm:{} } }; render();
+}
+function saigicPesDonnees(){
+  const pl = state.modal && state.modal.type==='saigicPes' ? state.modal.payload : null; if (!pl) return [];
+  const q = declAliasCle(pl.q||'');
+  return (state.saigicPes||[]).filter(r=>pl.tout || !r.statut_saigic || r.ordre_statut)
+    .filter(r=>!q || declAliasCle([r.code_pesee,r.connaissement||saigicPesConn(r.code_pesee),r.fournisseur].join(' ')).indexOf(q)>=0)
+    .sort((a,b)=>String(a.date_p2||'').split('/').reverse().join('').localeCompare(String(b.date_p2||'').split('/').reverse().join('')));
+}
+function saigicPesEtatLib(r){
+  const o = r.ordre_statut;
+  if (o==='demande') return '<span class="badge warn" title="Le robot l\'exécutera à son prochain passage">⏳ '+(r.ordre_choix==='contester'?'Contestation':'Approbation')+' demandée</span>';
+  if (o==='en_cours') return '<span class="badge warn">⏳ en cours</span>';
+  if (o==='essai_ok') return '<span class="badge info" title="'+esc(r.ordre_message||'')+'">🧪 essai à blanc réussi</span>';
+  if (o==='echec') return '<span class="badge danger" title="'+esc(r.ordre_message||'')+'">⚠ '+esc((r.ordre_message||'refusé').slice(0,60))+'</span>';
+  if (r.statut_saigic) return '<span class="badge '+(r.statut_saigic==='Approuvé'?'ok':'danger')+'">'+esc(r.statut_saigic)+'</span>';
+  return '<span class="badge neutral">sans statut</span>';
+}
+function renderSaigicPesModal(m){
+  const pl = m.payload, rb = state.saigicPesRobot, min = rb ? saigicPesMinutes(rb.vu_le) : null, vivant = min!=null && min<=20;
+  const L = saigicPesDonnees(), nSans = saigicPesSansStatut().length;
+  const nCo = Object.keys(pl.coches).filter(k=>pl.coches[k]).length;
+  const lignes = L.map(r=>{
+    const code = r.code_pesee, libre = !r.statut_saigic && !(r.ordre_statut==='demande'||r.ordre_statut==='en_cours');
+    const tk = r.ticket_kg!=null && r.ticket_kg!=='' ? Number(r.ticket_kg) : null, kg = Number(r.poids_net_kg)||0;
+    const ec = tk!=null ? tk-kg : null;
+    const ch = pl.choix[code] || (ec!=null && Math.abs(ec)>0.5 ? 'contester' : (ec!=null ? 'approuver' : ''));
+    const attente = r.ordre_statut==='demande';
+    return '<tr'+(attente?' style="background:#fff8e6"':'')+'>'
+      + '<td>'+(libre?'<input type="checkbox" '+(pl.coches[code]?'checked':'')+' onchange="saigicPesCoche(\''+escJs(code)+'\',this.checked)">':(attente?'<button class="btn btn-compact" onclick="saigicPesAnnuler(\''+escJs(code)+'\')" title="Retire la demande : le robot ne l\'exécutera pas">Annuler</button>':''))+'</td>'
+      + '<td><b>'+esc(code)+'</b><br><span class="hint">'+esc(r.connaissement||saigicPesConn(code))+'</span></td>'
+      + '<td>'+esc(r.date_p2||'')+'</td><td>'+esc(r.fournisseur||'')+'</td>'
+      + '<td style="text-align:right">'+fmtNum(kg)+'</td>'
+      + '<td>'+(libre?'<input type="number" step="1" style="width:92px" value="'+(tk!=null?tk:'')+'" placeholder="kg ticket" onchange="saigicPesTicket(\''+escJs(code)+'\',this.value)">':(tk!=null?fmtNum(tk):''))+'</td>'
+      + '<td style="text-align:right;font-weight:700;color:'+(ec==null?'#999':(Math.abs(ec)>0.5?'#b42318':'#067647'))+'">'+(ec==null?'—':(ec>0?'+':'')+fmtNum(ec))+'</td>'
+      + '<td>'+(libre?'<select onchange="saigicPesChoix(\''+escJs(code)+'\',this.value)"><option value="">—</option><option value="approuver" '+(ch==='approuver'?'selected':'')+'>Approuver</option><option value="contester" '+(ch==='contester'?'selected':'')+'>Contester</option></select>':'')+'</td>'
+      + '<td>'+(libre && ch==='contester' ? '<input type="text" style="width:100%;min-width:200px" value="'+esc(pl.comm[code]!=null?pl.comm[code]:saigicPesCommDefaut(r))+'" onchange="saigicPesComm(\''+escJs(code)+'\',this.value)">' : '')+'</td>'
+      + '<td>'+saigicPesEtatLib(r)+'</td></tr>';
+  }).join('');
+  return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal" style="max-width:1180px;width:96vw"><h3>🔎 Pesées SAIGIC — Approuver ou Contester</h3><div id="modal-fields">'
+    + '<div class="ls-vide '+(vivant?'':'warn')+'" style="margin-bottom:10px;text-align:left">'+(vivant?'🟢 <b>Le robot SAIGIC est actif</b> — dernier passage il y a '+min+' min':(rb?'🟠 <b>Le robot SAIGIC ne répond plus</b> — dernier passage il y a '+(min!=null?min:'?')+' min : ouvre « Validation des pesées » sur le SAIGIC dans Chrome (Tampermonkey).':'⚪ <b>Le robot SAIGIC n\'a encore jamais répondu</b> : installe le script (lien ci-dessous), ouvre « Validation des pesées » sur le SAIGIC, colle le code de liaison.'))
+    + (rb && rb.essai!==false ? '<br>🧪 <b>Essai à blanc</b> : il vérifie chaque ordre mais ne clique pas sur « Approuver » ni « Contester ». Il se bascule en mode réel dans son panneau.' : (rb ? '<br>⚠ <b>Mode réel</b> : il applique vraiment ce que tu coches.' : ''))
+    + (rb && rb.message ? '<br><span class="hint">'+esc(rb.message)+'</span>' : '')+'</div>'
+    + '<div class="hint" style="margin-bottom:8px"><b>'+fmtNum(nSans)+'</b> pesée'+(nSans>1?'s':'')+' sans statut sur le SAIGIC. Saisis le <b>poids du ticket de pesée</b> : s\'il diffère du poids du SAIGIC, « Contester » est proposé avec un commentaire (le ticket fait foi). Coche les pesées à traiter puis clique « Demander l\'exécution ». <a href="https://nabiouague-cpu.github.io/eco-traca/automate/origen-saigic-validation.user.js" target="_blank">Installer / mettre à jour le robot</a></div>'
+    + '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:6px 0"><input type="search" placeholder="Chercher une pesée, un connaissement, une coopérative…" value="'+esc(pl.q||'')+'" oninput="saigicPesRecherche(this.value)" style="flex:1;min-width:220px"><label style="font-size:13px;cursor:pointer"><input type="checkbox" '+(pl.tout?'checked':'')+' onchange="saigicPesTout(this.checked)"> Voir aussi les pesées déjà traitées</label></div>'
+    + '<div style="max-height:52vh;overflow:auto;border:1px solid #d7ded9;border-radius:8px"><table class="tbl-fiches" style="width:100%"><thead><tr><th></th><th>Pesée / connaissement</th><th>Date</th><th>Coopérative</th><th>Poids SAIGIC (kg)</th><th>Poids du ticket (kg)</th><th>Écart</th><th>Choix</th><th>Commentaire de contestation</th><th>État</th></tr></thead><tbody>'
+    + (lignes || '<tr><td colspan="10" class="ls-vide" style="text-align:center">'+(state.saigicPesCharge ? 'Aucune pesée à traiter. Le robot envoie la liste à chaque passage.' : 'Chargement…')+'</td></tr>')+'</tbody></table></div>'
+    + '</div><div class="actions"><button class="btn" onclick="closeModal()">Fermer</button><button class="btn" onclick="saigicPesCharger(false)">↻ Actualiser</button><button class="btn btn-primary" onclick="saigicPesDemander()" '+(nCo?'':'disabled')+'>Demander l\'exécution ('+nCo+')</button></div></div></div>';
+}
+function saigicPesConn(code){ const a = (state.achats||[]).find(x=>!x.producteur_id && x.code_pesee===code); return (a && a.connaissement) || ''; }
+function saigicPesCommDefaut(r){
+  const tk = r.ticket_kg!=null && r.ticket_kg!=='' ? Number(r.ticket_kg) : null, kg = Number(r.poids_net_kg)||0;
+  return 'Poids net du ticket de pesée : '+(tk!=null?fmtNum(tk):'…')+' kg ; poids net enregistré au SAIGIC : '+fmtNum(kg)+' kg'+(tk!=null?' (écart '+(tk-kg>0?'+':'')+fmtNum(tk-kg)+' kg)':'')+'. Merci de corriger selon le ticket.';
+}
+function saigicPesMaj(){ if (state.modal && state.modal.type==='saigicPes') render(); }
+function saigicPesRecherche(v){ const pl = state.modal && state.modal.payload; if (!pl) return; pl.q = v; clearTimeout(state._spT); state._spT = setTimeout(()=>{ render(); const i = document.querySelector('.modal input[type=search]'); if (i){ i.focus(); i.setSelectionRange(v.length,v.length); } }, 250); }
+function saigicPesTout(v){ const pl = state.modal && state.modal.payload; if (!pl) return; pl.tout = !!v; render(); }
+function saigicPesCoche(code,v){ const pl = state.modal && state.modal.payload; if (!pl) return; pl.coches[code] = !!v; render(); }
+function saigicPesChoix(code,v){ const pl = state.modal && state.modal.payload; if (!pl) return; pl.choix[code] = v; render(); }
+function saigicPesComm(code,v){ const pl = state.modal && state.modal.payload; if (!pl) return; pl.comm[code] = v; }
+async function saigicPesTicket(code,v){
+  const r = (state.saigicPes||[]).find(x=>x.code_pesee===code); if (!r) return;
+  const n = String(v).trim()==='' ? null : Number(String(v).replace(/\s/g,'').replace(',','.'));
+  if (n!=null && !isFinite(n)){ showToast('Poids du ticket invalide.', 'error'); return; }
+  r.ticket_kg = n;
+  const pl = state.modal && state.modal.payload; if (pl){ delete pl.choix[code]; delete pl.comm[code]; }
+  const e = (await supabaseClient.from('saigic_pesee_scan').update({ ticket_kg:n }).eq('code_pesee',code)).error;
+  if (e) showToast('Poids du ticket non enregistré : '+e.message, 'error');
+  render();
+}
+async function saigicPesDemander(){
+  const pl = state.modal && state.modal.type==='saigicPes' ? state.modal.payload : null; if (!pl) return;
+  const codes = Object.keys(pl.coches).filter(k=>pl.coches[k]); if (!codes.length) return;
+  const ordres = [], manques = [];
+  for (const code of codes){
+    const r = (state.saigicPes||[]).find(x=>x.code_pesee===code); if (!r || r.statut_saigic || r.ordre_statut==='demande' || r.ordre_statut==='en_cours') continue;
+    const tk = r.ticket_kg!=null && r.ticket_kg!=='' ? Number(r.ticket_kg) : null, kg = Number(r.poids_net_kg)||0, ec = tk!=null ? tk-kg : null;
+    const ch = pl.choix[code] || (ec!=null && Math.abs(ec)>0.5 ? 'contester' : (ec!=null ? 'approuver' : ''));
+    if (!ch){ manques.push(code+' : choisis Approuver ou Contester'); continue; }
+    if (ch==='contester' && (tk==null || Math.abs(ec)<=0.5)){ manques.push(code+' : contestation impossible sans écart (saisis le poids du ticket)'); continue; }
+    if (ch==='approuver' && ec!=null && Math.abs(ec)>0.5){ manques.push(code+' : le poids du ticket diffère de '+fmtNum(ec)+' kg, approuver n\'est pas cohérent'); continue; }
+    ordres.push({ code, ch, comm: ch==='contester' ? String(pl.comm[code]!=null ? pl.comm[code] : saigicPesCommDefaut(r)).trim() : '', kg });
+  }
+  if (manques.length){ showToast(manques.slice(0,3).join(' · ')+(manques.length>3?' …':''), 'error'); return; }
+  if (!ordres.length){ showToast('Rien à demander.'); return; }
+  const nC = ordres.filter(o=>o.ch==='contester').length, nA = ordres.length-nC;
+  if (!confirm('Demander au robot SAIGIC :\n• '+nA+' approbation'+(nA>1?'s':'')+'\n• '+nC+' contestation'+(nC>1?'s':'')+'\n\nLe robot les exécutera à son prochain passage (selon son mode : essai à blanc ou réel). Continuer ?')) return;
+  const now = new Date().toISOString(), par = (state.user && state.user.email) || '';
+  let ok = 0, ko = 0;
+  for (const o of ordres){
+    const r = await supabaseClient.from('saigic_pesee_scan').update({ ordre_statut:'demande', ordre_choix:o.ch, ordre_commentaire:o.comm||null, ordre_poids_kg:o.kg, ordre_le:now, ordre_par:par, ordre_message:null, ordre_fin_le:null }).eq('code_pesee',o.code).eq('statut_saigic','');
+    if (r.error) ko++; else ok++;
+  }
+  pl.coches = {}; await saigicPesCharger(true);
+  showToast(ok+' ordre'+(ok>1?'s':'')+' transmis au robot SAIGIC'+(ko?' ('+ko+' refusé'+(ko>1?'s':'')+')':'')+'.', ko?'error':'success');
+}
+async function saigicPesAnnuler(code){
+  const r = await supabaseClient.from('saigic_pesee_scan').update({ ordre_statut:null, ordre_choix:null, ordre_commentaire:null, ordre_message:null, ordre_le:null }).eq('code_pesee',code).eq('ordre_statut','demande');
+  if (r.error){ showToast('Annulation impossible : '+r.error.message, 'error'); return; }
+  await saigicPesCharger(true); showToast('Demande retirée.', 'success');
+}
+// ===== Pesées SAIGIC : fin =====
+
 // ===== Mémoire des noms de coopérative vus sur RACP : début =====
 // Le nom d'une coopérative sur RACP peut différer de celui d'ORIGEN. Nabi dit « ce nom RACP = telle coopérative » : ORIGEN l'enregistre (table racp_alias_coop) et Elijah l'applique à chaque tour.
 function declAliasCle(s){ return String(s||'').normalize('NFD').replace(/[̀-ͯ]/g,'').toUpperCase().replace(/[^A-Z0-9]+/g,' ').trim(); }
@@ -42071,7 +42195,7 @@ async function declAliasSupprimer(id){
 // ===== Mémoire des noms de coopérative vus sur RACP : fin =====
 function declChargerSiBesoin(){ if (!state.declCharge && !state.declChargeEnCours){ state.declChargeEnCours = true; declCharger(true).then(()=>{ state.declChargeEnCours = false; }); } }
 function renderDeclarationTab(){
-  declChargerSiBesoin();
+  declChargerSiBesoin(); saigicPesChargerSiBesoin();
   if (!state.declTimer){ state.declTimer = setInterval(()=>{ if (state.tab==='saisieobc' && state.obcVue==='declaration' && document.visibilityState==='visible' && !state.modal) declCharger(true); }, 20000); }
   const vue = state.declVue || 'valider';
   const L = state.declLignes||[], rb = state.declRobot;
@@ -42082,7 +42206,7 @@ function renderDeclarationTab(){
   const nCoche = Object.keys(state.declCoches||{}).length;
   let h = '<div class="ls">';
   h += '<div class="ls-head"><div><h3>Déclaration de certification <small style="font-weight:600;color:var(--ink-faint)">· Rainforest Alliance</small></h3><p>Elijah fait des tours sur MultiTrace (RACP), lit les déclarations des coopératives « A confirmer » et les compare au guide de déclaration et à ORIGEN. Ici tu vois celles qui peuvent être validées : tu coches, tu demandes la validation, et Elijah les confirme sur RACP après un dernier contrôle de chaque ligne.</p></div>'
-    + '<div class="ls-actions"><div class="ls-grp"><input type="file" id="declRapportFile" accept=".csv,text/csv" style="display:none" onchange="declRapportCharger(this)"><button class="btn btn-primary" onclick="document.getElementById(\'declRapportFile\').click()" title="Ouvre un rapport d\'anomalies téléchargé par Elijah (fichier .csv) : ORIGEN l\'analyse et dit qui doit corriger quoi">📥 Analyser un rapport (CSV)</button><button class="btn btn-primary" onclick="declEtatOuvrir()" title="État simple à transmettre aux coopératives : leurs connaissements par traitant et le reste à déclarer (Excel)">📊 État des déclarations (Excel)</button><button class="btn btn-primary" onclick="declAnoOuvrir()" title="Un fichier Excel par coopérative : ses déclarations à corriger sur RACP, ce qui manque pour chaque connaissement et ce que demande le guide">⚠ Rapports d\'anomalies (Excel)</button><button class="btn" onclick="declAliasOuvrir()" title="Noms de coopérative vus sur RACP et reliés à une coopérative d\'ORIGEN : Elijah les applique">🔗 Noms reconnus ('+((state.declAlias||[]).length)+')</button><button class="btn" onclick="obcCodeLiaison()" title="Copie le code à coller une seule fois dans le panneau d\'Elijah (sur MultiTrace)">🔑 Code de liaison</button><button class="btn" onclick="declCharger()">↻ Actualiser</button></div></div></div>';
+    + '<div class="ls-actions"><div class="ls-grp"><input type="file" id="declRapportFile" accept=".csv,text/csv" style="display:none" onchange="declRapportCharger(this)"><button class="btn btn-primary" onclick="document.getElementById(\'declRapportFile\').click()" title="Ouvre un rapport d\'anomalies téléchargé par Elijah (fichier .csv) : ORIGEN l\'analyse et dit qui doit corriger quoi">📥 Analyser un rapport (CSV)</button><button class="btn" onclick="saigicPesOuvrir()" title="Pesées lues sur le SAIGIC (Validation des pesées) : saisis le poids du ticket, choisis Approuver ou Contester ; le robot SAIGIC exécute seulement ce que tu coches">🔎 Pesées SAIGIC'+saigicPesBadge()+'</button><button class="btn btn-primary" onclick="declEtatOuvrir()" title="État simple à transmettre aux coopératives : leurs connaissements par traitant et le reste à déclarer (Excel)">📊 État des déclarations (Excel)</button><button class="btn btn-primary" onclick="declAnoOuvrir()" title="Un fichier Excel par coopérative : ses déclarations à corriger sur RACP, ce qui manque pour chaque connaissement et ce que demande le guide">⚠ Rapports d\'anomalies (Excel)</button><button class="btn" onclick="declAliasOuvrir()" title="Noms de coopérative vus sur RACP et reliés à une coopérative d\'ORIGEN : Elijah les applique">🔗 Noms reconnus ('+((state.declAlias||[]).length)+')</button><button class="btn" onclick="obcCodeLiaison()" title="Copie le code à coller une seule fois dans le panneau d\'Elijah (sur MultiTrace)">🔑 Code de liaison</button><button class="btn" onclick="declCharger()">↻ Actualiser</button></div></div></div>';
   h += '<div class="ls-vide '+(vivant?'':'warn')+'" style="margin-bottom:12px;text-align:left">'+(vivant ? '🟢 <b>Elijah est actif</b> — dernier passage '+declDepuis(rb.vu_le)+(rb.nb_lignes!=null?' · '+fmtNum(rb.nb_lignes)+' ligne(s) lue(s)':'')+(rb.version?' · v'+esc(rb.version):'') : '🔴 <b>Elijah n\'est pas ouvert.</b> '+(rb?'Dernier passage '+declDepuis(rb.vu_le)+'. ':'Il n\'est encore jamais passé. ')+'Ouvre MultiTrace › Transaction dans Chrome (avec le script Elijah installé) et laisse l\'onglet ouvert : il reprend ses tours tout seul.')
     + (rb && rb.essai!==false ? '<br>🧪 <b>Essai à blanc</b> : Elijah vérifie chaque ligne demandée mais ne clique pas « Confirmer ». Il se désactive dans son panneau.' : (rb ? '<br>⚠ <b>Mode réel</b> : Elijah clique « Confirmer » sur RACP pour les lignes que tu demandes.' : ''))
     + (rb && rb.message ? '<br><span class="hint">'+esc(rb.message)+'</span>' : '')+'</div>';
