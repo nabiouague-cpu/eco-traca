@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Robot SAIGIC — validation des pesées (ORIGEN)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.3.1
+// @version      0.3.2
 // @description  Lit la liste « Validation des pesées par exportateur » du SAIGIC, l'envoie à ORIGEN, et n'approuve / ne conteste QUE les pesées que Nabi a cochées dans ORIGEN (Déclaration › Pesées SAIGIC). Essai à blanc par défaut.
 // @author       ECORIGINE — ORIGEN
 // @match        https://www.conseilcafecacao.ci:8088/Pesee/ValidationExportateur*
@@ -22,7 +22,7 @@
 //  - en mode réel il refuse dès qu'un élément de la fenêtre est ambigu, et vérifie sur la liste relue que le statut a bien changé.
 (function () {
   'use strict';
-  const VERSION = '0.3.1';
+  const VERSION = '0.3.2';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/saigic-validation';
   const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
   const dodo = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -200,13 +200,13 @@
   function panneau() {
     if (document.getElementById('origen-saigic')) return;
     const p = document.createElement('div'); p.id = 'origen-saigic';
-    p.style.cssText = 'position:fixed;right:12px;bottom:12px;z-index:99999;width:300px;background:#fff;border:2px solid #0E3B36;border-radius:10px;font:12px Arial;box-shadow:0 4px 18px rgba(0,0,0,.3)';
-    p.innerHTML = '<div style="background:#0E3B36;color:#fff;padding:7px 10px;font-weight:bold">Robot SAIGIC · pesées <small>v' + VERSION + '</small> <small style="font-weight:normal;opacity:.7">(glisse pour déplacer)</small></div><div style="padding:9px">'
-      + '<input id="sg-token" placeholder="Code de liaison (ORIGEN › Déclaration › Saisie OBC › 🔑)" style="display:none;width:100%;box-sizing:border-box;border:1px solid #bbb;border-radius:5px;padding:5px;margin-bottom:6px">'
-      + '<button id="sg-go" style="width:100%;background:#1F6E5C;color:#fff;border:0;border-radius:6px;padding:7px;cursor:pointer;font-weight:bold;margin-bottom:6px">Lire et exécuter maintenant</button>'
+    p.style.cssText = 'position:fixed;right:12px;bottom:12px;z-index:99999;width:460px;min-width:320px;max-width:95vw;max-height:90vh;overflow:auto;resize:both;background:#fff;border:2px solid #0E3B36;border-radius:10px;font:14px Arial;box-shadow:0 4px 18px rgba(0,0,0,.3)';
+    p.innerHTML = '<div style="background:#0E3B36;color:#fff;padding:7px 10px;font-weight:bold">Robot SAIGIC · pesées <small>v' + VERSION + '</small> <small style="font-weight:normal;opacity:.7">(glisse pour déplacer · coin bas-droit = agrandir)</small></div><div style="padding:12px">'
+      + '<input id="sg-token" placeholder="Code de liaison (ORIGEN › Déclaration › Saisie OBC › 🔑)" style="display:none;width:100%;box-sizing:border-box;border:1px solid #bbb;border-radius:5px;padding:8px;font-size:13px;margin-bottom:8px">'
+      + '<button id="sg-go" style="width:100%;background:#1F6E5C;color:#fff;border:0;border-radius:6px;padding:10px;font-size:14px;cursor:pointer;font-weight:bold;margin-bottom:8px">Lire et exécuter maintenant</button>'
       + '<label style="display:block;margin-bottom:3px"><input type="checkbox" id="sg-tours"> 🔄 Tours automatiques toutes les 5 min</label>'
       + '<label style="display:block;margin-bottom:5px"><input type="checkbox" id="sg-essai"> 🧪 Essai à blanc (ne confirme rien)</label>'
-      + '<div style="font-size:11px;color:#5B6B68;margin-bottom:4px">Sur le SAIGIC : Produit CACAO, Status « A Valider », Afficher 100, puis Rechercher.</div><div id="sg-etat" style="color:#5B6B68;font-size:11px">En attente.</div></div>';
+      + '<div style="font-size:12px;color:#5B6B68;margin-bottom:6px">Sur le SAIGIC : Produit CACAO, Status « A Valider », Afficher 100, puis Rechercher.</div><div id="sg-etat" style="color:#333;font-size:13px;line-height:1.4;max-height:40vh;overflow:auto;white-space:normal;word-break:break-word">En attente.</div></div>';
     document.body.appendChild(p); rendreDeplacable(p);
     const cT = p.querySelector('#sg-tours'), cE = p.querySelector('#sg-essai'), tok = p.querySelector('#sg-token');
     cT.checked = GM_getValue('tours', 'non') === 'oui'; cE.checked = essaiActif();
