@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Robot SAIGIC — validation des pesées (ORIGEN)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.1.0
+// @version      0.2.0
 // @description  Lit la liste « Validation des pesées par exportateur » du SAIGIC, l'envoie à ORIGEN, et n'approuve / ne conteste QUE les pesées que Nabi a cochées dans ORIGEN (Déclaration › Pesées SAIGIC). Essai à blanc par défaut.
 // @author       ECORIGINE — ORIGEN
 // @match        https://www.conseilcafecacao.ci:8088/Pesee/ValidationExportateur*
@@ -17,12 +17,12 @@
 
 // Règles de sécurité (voir le document projet « handoff-origen-saigic-validation-pesees ») :
 //  - le robot ne saisit ni ne stocke jamais de mot de passe : Nabi est déjà connecté au SAIGIC dans son Chrome ;
-//  - il n'agit que sur les pesées demandées dans ORIGEN, UNE par tour, et seulement si la pesée n'a toujours aucun statut et si son poids est celui que Nabi a vu ;
+//  - il n'agit que sur les pesées demandées dans ORIGEN, l'une après l'autre (arrêt à la première qui échoue), et seulement si la pesée n'a toujours aucun statut et si son poids est celui que Nabi a vu ;
 //  - en essai à blanc (par défaut) il ouvre la fenêtre Approuver / Contester, la relève, puis la ferme SANS rien confirmer ;
 //  - en mode réel il refuse dès qu'un élément de la fenêtre est ambigu, et vérifie sur la liste relue que le statut a bien changé.
 (function () {
   'use strict';
-  const VERSION = '0.1.0';
+  const VERSION = '0.2.0';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/saigic-validation';
   const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
   const dodo = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -148,24 +148,26 @@
       const stat = {}; liste.forEach((l) => { stat[l.code] = l; });
       await appeler('scan', { lignes: liste, message: liste.filter((l) => !l.statut).length + ' pesée(s) sans statut sur ' + liste.length + ' lues' });
       const { ordres } = await appeler('ordres');
-      let note = '';
-      if (ordres && ordres.length) {
-        const o = ordres[0];   // UNE seule pesée par tour
+      let note = '', faits = 0;
+      // Tous les ordres demandés par Nabi, l'un après l'autre ; arrêt à la première pesée qui échoue (les suivantes restent en attente)
+      for (const o of (ordres || [])) {
         const cur = stat[o.code_pesee];
-        if (!cur) note = ' · ordre ' + o.code_pesee + ' : pesée absente de la liste lue';
-        else {
-          await appeler('resultat', { id: o.code_pesee, etat: 'en_cours', message: 'Le robot traite cette pesée…' });
-          let r; try { r = await executer(o, cur); } catch (e) { r = { etat: 'echec', message: 'Erreur : ' + (e && e.message || e) }; }
-          if (r.etat === 'envoye') {
-            await dodo(2500);
-            const apres = await lireListe(); const n = apres.find((l) => l.code === o.code_pesee);
-            const attendu = o.ordre_choix === 'contester' ? 'Contesté' : 'Approuvé';
-            r = n && n.statut === attendu ? { etat: 'fait', message: attendu + ' sur le SAIGIC (vérifié sur la liste relue).' } : { etat: 'echec', message: 'Confirmation cliquée mais le statut lu est « ' + (n ? n.statut || 'vide' : 'absent') + ' » : à vérifier sur le SAIGIC.' };
-            await appeler('scan', { lignes: apres, message: 'Relecture après ' + o.code_pesee });
-          }
-          await appeler('resultat', { id: o.code_pesee, etat: r.etat, message: r.message });
-          note = ' · ' + o.code_pesee + ' : ' + r.message;
+        if (!cur) { note += ' · ' + o.code_pesee + ' : absente de la liste lue'; continue; }
+        await appeler('resultat', { id: o.code_pesee, etat: 'en_cours', message: 'Le robot traite cette pesée…' });
+        dit('Traitement de ' + o.code_pesee + ' (' + (faits + 1) + '/' + ordres.length + ')…');
+        let r; try { r = await executer(o, cur); } catch (e) { r = { etat: 'echec', message: 'Erreur : ' + (e && e.message || e) }; }
+        if (r.etat === 'envoye') {
+          await dodo(2500);
+          const apres = await lireListe(); const n = apres.find((l) => l.code === o.code_pesee);
+          const attendu = o.ordre_choix === 'contester' ? 'Contesté' : 'Approuvé';
+          r = n && n.statut === attendu ? { etat: 'fait', message: attendu + ' sur le SAIGIC (vérifié sur la liste relue).' } : { etat: 'echec', message: 'Confirmation cliquée mais le statut lu est « ' + (n ? n.statut || 'vide' : 'absent') + ' » : à vérifier sur le SAIGIC.' };
+          apres.forEach((l) => { stat[l.code] = l; liste = apres; });
+          await appeler('scan', { lignes: apres, message: 'Relecture après ' + o.code_pesee });
         }
+        await appeler('resultat', { id: o.code_pesee, etat: r.etat, message: r.message });
+        note += ' · ' + o.code_pesee + ' : ' + r.message; faits++;
+        if (r.etat === 'echec') { note += ' · arrêt : les pesées suivantes restent en attente'; break; }
+        await dodo(1500);
       }
       dit('Dernier tour : ' + new Date().toLocaleTimeString('fr-FR') + ' · ' + liste.filter((l) => !l.statut).length + ' sans statut' + note);
     } catch (e) {
