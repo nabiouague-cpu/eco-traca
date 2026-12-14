@@ -6082,7 +6082,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-14-920';
+const APP_VERSION = '2026-12-14-921';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -39646,6 +39646,7 @@ function obcFileCandidats(){
 // Envoi à l'automate : s'il y a des camions déchargés à SUV dans le lot, un formulaire demande d'abord, camion par camion, ECORIGINE ou SUCDEN.
 async function obcFileEnvoyer(){
   await obcFileCharger();
+  if (state.transferts===undefined){ try{ await ocTransfertsCharger(); }catch(e){} }
   const max0 = Math.floor(Number(state.obcFileMax)) || 0, cand0 = obcFileCandidats(), pris0 = max0 ? cand0.slice(0, max0) : cand0;
   const aRattacher = obcTraitantItems(pris0);
   if (aRattacher.length){ openModal('obcTrait', { items: aRattacher, choix:{}, nouveau:{}, suite:{ envoyer:true } }); return; }
@@ -39768,6 +39769,7 @@ async function obcFileEnvoyerSuite(){
 async function obcFileRedemanderSeul(id){
   await obcFileCharger();
   const a = (state.achats||[]).find(x=>x.id===id); if (!a){ showToast('Camion introuvable.'); return; }
+  if (obcIssuDeTracage(a)){ showToast('Ce camion vient d\'un traçage A→B : il n\'est pas saisi dans OBC.'); return; }
   const f = state.obcFile && state.obcFile[id];
   if (f && (f.statut==='attente' || f.statut==='en_cours')){ showToast('Noah a déjà ce camion dans sa file : attends la fin.'); return; }
   const dep = (f && f.controle && f.controle.etape_depart) || null;
@@ -41010,7 +41012,20 @@ function ligneAchatHtml(a, montrerCoop, ouvert, avecNomPlateforme){
 }
 // ====================== ONGLET « SAISIE OBC » ======================
 // Une seule liste : les connaissements pas encore saisis dans OBC (hors camions refoulés), avec ce qu'il faut pour contrôler et lancer la saisie.
+// Camion de la coopérative B créé par un traçage A→B : il figure dans ORIGEN (bordereau généré pour figuration) mais n'entre PAS dans la saisie OBC (demande de Nabi, 14/12).
+let _tracCache = null;
+function obcIssuDeTracage(a){
+  if (!a || a.producteur_id || !a.connaissement) return false;
+  const T = state.transferts; if (T===undefined){ if (!state.transfertsEnCours) ocTransfertsCharger().then(()=>render()); return false; }
+  if (!_tracCache || _tracCache.t!==T || _tracCache.a!==state.achats){
+    const ids = new Set(T.map(f=>f.id)), set = new Set();
+    (state.achats||[]).forEach(x=>{ if (x.producteur_id && x.connaissement && x.fiche_generation_id && ids.has(x.fiche_generation_id)) set.add(x.cooperative_id+'|'+String(x.connaissement).trim()); });
+    _tracCache = { t:T, a:state.achats, set };
+  }
+  return _tracCache.set.has(a.cooperative_id+'|'+String(a.connaissement).trim());
+}
 function saisieObcStatut(a){
+  if (!a.obc_saisi_le && obcIssuDeTracage(a)) return { cle:'trace', label:'Traçage A→B : hors OBC', cls:'neutral', aide:'Volume venu d\'un traçage d\'une autre coopérative : le bordereau est généré pour figuration, mais ce camion n\'est pas saisi dans OBC.' };
   if (a.obc_saisi_le) return { cle:'saisi', label:'Saisi dans OBC', cls:'ok', aide:'Saisi le '+(dateFr(String(a.obc_saisi_le).slice(0,10))||'')+(a.obc_bordereau_numero ? ' · bordereau '+a.obc_bordereau_numero : '') };
   if (!(Number(a.poids_net_produit)>0)) return { cle:'attente', label:'En attente de pesée', cls:'neutral', aide:"Le poids net payé n'est pas encore connu : OBC se saisit après la pesée à l'usine." };
   const par = parametresPaiementPour(a), manque = [];
@@ -41871,7 +41886,7 @@ function renderObcSection(){
   return barre + renderSaisieObcTab();
 }
 function obcKpiHtml(nb, f){
-  const pct = nb.tous>0 ? Math.round(nb.saisi/nb.tous*100) : 0;
+  const pct = (nb.tous-(nb.trace||0))>0 ? Math.round(nb.saisi/(nb.tous-(nb.trace||0))*100) : 0;
   const t = (cls,k,v,sub,cle,extra)=>'<div class="ls-k '+cls+' clic'+(f===cle?' sel':'')+'" onclick="setSaisieObcFiltre(\''+cle+'\')" title="Clique pour filtrer la liste"><div class="k">'+k+'</div><div class="v">'+fmtNum(v)+'</div><div class="s">'+sub+'</div>'+(extra||'')+'</div>';
   return '<div class="ob-kpis">'
     + t('','Connaissements',nb.tous,'tous les camions déchargés','tous')
@@ -41886,9 +41901,9 @@ function renderSaisieObcTab(){
   const aSaisir = (state.achats||[]).filter(a=>!a.producteur_id && a.connaissement && !a.refoulee)
     .sort((x,y)=> String(x.connaissement).localeCompare(String(y.connaissement), 'fr', { numeric:true }));
   const st = new Map(aSaisir.map(a=>[a.id, saisieObcStatut(a)]));
-  const nb = { tous:aSaisir.length, pret:0, prix:0, attente:0, saisi:0 };
+  const nb = { tous:aSaisir.length, pret:0, prix:0, attente:0, saisi:0, trace:0 };
   st.forEach(x=>{ nb[x.cle]++; });
-  const f = ['pret','prix','attente','saisi'].indexOf(state.saisieObcFiltre)>=0 ? state.saisieObcFiltre : 'tous';
+  const f = ['pret','prix','attente','saisi','trace'].indexOf(state.saisieObcFiltre)>=0 ? state.saisieObcFiltre : 'tous';
   const liste = aSaisir.filter(a=> f==='tous' || st.get(a.id).cle===f);
   // Classement : par coopérative (les coopératives rangées selon leur plus ancien connaissement, puis chaque camion par date), par date seule, ou par numéro
   const tri = ['coop','date','num'].indexOf(state.saisieObcTri)>=0 ? state.saisieObcTri : 'date';
@@ -41945,7 +41960,7 @@ function renderSaisieObcTab(){
             })()
           + '</div>'; })()
     + '<div class="achats-barre" style="padding:0 18px 10px"><div class="achats-filtres">'
-    + [['tous','Tous'],['pret','Prêts à saisir'],['prix','Prix à renseigner'],['attente','En attente de pesée'],['saisi','Saisis dans OBC']].map(([k,l])=>'<button type="button" class="chip-coop'+(f===k?' actif':'')+'" onclick="setSaisieObcFiltre(\''+k+'\')">'+esc(l)+' <small>('+nb[k]+')</small></button>').join('')
+    + [['tous','Tous'],['pret','Prêts à saisir'],['prix','Prix à renseigner'],['attente','En attente de pesée'],['saisi','Saisis dans OBC'],['trace','Traçage A→B (hors OBC)']].map(([k,l])=>'<button type="button" class="chip-coop'+(f===k?' actif':'')+'" onclick="setSaisieObcFiltre(\''+k+'\')">'+esc(l)+' <small>('+nb[k]+')</small></button>').join('')
     + '</div><div class="achats-filtres" style="margin-top:6px;align-items:center"><span class="hint" style="margin:0 4px 0 0">Classer :</span>'
     + [['date','Par date de connaissement'],['coop','Par coopérative (date de connaissement)'],['num','Par numéro']].map(([k,l])=>'<button type="button" class="chip-coop'+(tri===k?' actif':'')+'" onclick="state.saisieObcTri=\''+k+'\';render()">'+esc(l)+'</button>').join('')
     + (tri==='date' ? '<span class="hint" style="margin:0 4px 0 12px">Ordre :</span>' + [['recents','Plus récents d\'abord'],['anciens','Plus anciens d\'abord']].map(([k,l])=>'<button type="button" class="chip-coop'+((ordreRecent?'recents':'anciens')===k?' actif':'')+'" onclick="state.saisieObcOrdre=\''+k+'\';render()">'+esc(l)+'</button>').join('') : '')
