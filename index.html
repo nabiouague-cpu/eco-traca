@@ -6082,7 +6082,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-14-926';
+const APP_VERSION = '2026-12-14-927';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -19231,6 +19231,7 @@ async function ocTelechargerConnaissementEtTicket(numero, htmlConn, ticket, fich
   try{ zip.file('Connaissement_'+propre+'.pdf', await ocConnaissementPdfBlob(htmlConn)); }
   catch(e){ pdfOk = false; console.warn('PDF du connaissement impossible, document HTML mis à la place :', e && e.message); zip.file('Connaissement_'+propre+'.html', htmlConn); }
   if (ticket && ticket.blob) zip.file(ticket.nomFichier, ticket.blob);
+  if (ticket && ticket.pdf && ticket.pdf.blob) zip.file(ticket.pdf.nomFichier, ticket.pdf.blob);   // ticket de pesée en PDF, avec le cachet ECORIGINE
   (fiches||[]).concat(extras||[]).forEach(f=>{ if (f && f.blob) zip.file(f.nomFichier, f.blob); });
   const nomZip = 'Connaissement_'+((fiches&&fiches.length)?'ticket_fiche_':'et_ticket_')+propre+'.zip';
   telechargerBlob(await zip.generateAsync({ type:'blob', compression:'DEFLATE' }), nomZip);
@@ -19259,6 +19260,7 @@ async function ocLotAjouter(coopId, numero, htmlConn, ticket, fiches, meta, extr
   if (pdf) await deposer('Connaissement_'+propre+'.pdf', pdf, 'application/pdf');
   else await deposer('Connaissement_'+propre+'.html', new Blob([htmlConn], { type:'text/html' }), 'text/html');
   if (ticket && ticket.blob) await deposer(ticket.nomFichier, ticket.blob);
+  if (ticket && ticket.pdf && ticket.pdf.blob) await deposer(ticket.pdf.nomFichier, ticket.pdf.blob, 'application/pdf');   // ticket de pesée en PDF, avec le cachet ECORIGINE
   for (const f of (fiches||[]).concat(extras||[])){ if (f && f.blob) await deposer(f.nomFichier, f.blob); }
   if (sansListe) return { n:0, pdfOk, avecTicket: !!(ticket && ticket.blob), nbFichiers: fichiers.length };   // dossier rangé dans ORIGEN seulement (pas dans la liste de travail)
   const c = coopById(coopId), lot = ocLotLire().filter(e=>!(e.coopId===coopId && e.numero===numero));
@@ -19363,7 +19365,8 @@ async function ocTracageTicketAuto(tr, A, opts){
     d.nat_certifie = natureCamion==='certifie'; d.nat_tout_venant = false; d.nat_ordinaire = natureCamion!=='certifie'; d.nat_projet = false; d.nat_usine = false;
     const { blob, nomFichier } = await ocConstruireTicketPeseeDocx(a, d);
     const fichier = { blob, nomFichier };
-    if (!(opts && opts.sansTelechargement)) telechargerBlob(blob, nomFichier);
+    const pdfTicket = await ocTicketPdfDepuisDocx(blob, nomFichier); if (pdfTicket) fichier.pdf = pdfTicket;   // même ticket en PDF, avec le cachet ECORIGINE
+    if (!(opts && opts.sansTelechargement)){ telechargerBlob(blob, nomFichier); if (pdfTicket) telechargerBlob(pdfTicket.blob, pdfTicket.nomFichier); }
     if (achatB.id){
       const maj = { poids_net_produit:a.poids_net_produit }; if (a.nombre_sacs_accepte>0) maj.nombre_sacs_accepte = a.nombre_sacs_accepte; if (a.poids_brut_accepte>0) maj.poids_brut_accepte = a.poids_brut_accepte;
       const { error } = await supabaseClient.from('achats').update(maj).eq('id', achatB.id);
@@ -40868,6 +40871,7 @@ async function genererTicketPeseeStandalone(){
     const d = lireFormulaireTicket();
     const { blob, nomFichier } = await ocConstruireTicketPeseeDocx(a, d);
     telechargerBlob(blob, nomFichier);
+    { const pdfT = await ocTicketPdfDepuisDocx(blob, nomFichier); if (pdfT) telechargerBlob(pdfT.blob, pdfT.nomFichier); }   // même ticket en PDF, cachet ECORIGINE compris
     // Lien avec l'achat du connaissement (meme cooperative, meme n°) : le ticket porte la reception a
     // l'usine (poids net paye, sacs et poids acceptes) -- reportee sur l'achat, exactement comme
     // « Reception a l'usine », pour que le montant a payer se calcule sans ressaisie.
@@ -40961,6 +40965,156 @@ async function ocConstruireTicketPeseeDocx(a, d){
   const blob = await zip.generateAsync({ type:'blob', mimeType:'application/vnd.openxmlformats-officedocument.wordprocessingml.document', compression:'DEFLATE' });
   const nomFichier = 'Ticket_de_pesee_'+String(a.connaissement||a.id||'sans_numero').replace(/[^A-Za-z0-9_-]+/g,'_')+'.docx';
   return { blob, nomFichier };
+}
+// ====================== TICKET DE PESEE EN PDF (cachet ECORIGINE inclus) ======================
+// Le modèle Word du ticket n'est fait que de zones de texte positionnées : le navigateur ne sait pas les afficher (docx-preview les décale et
+// les coupe). On relit donc le Word rempli (le même que celui du téléchargement Word, cachet compris) et on redessine chaque zone à sa place exacte
+// sur une page A4, puis on l'écrit dans un PDF, comme pour le connaissement.
+async function ticketDocxEnPdf(docxBlob){
+  await chargerBibliothequesPdf();
+  const W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main', WP = 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing',
+    WPS = 'http://schemas.microsoft.com/office/word/2010/wordprocessingShape', A = 'http://schemas.openxmlformats.org/drawingml/2006/main',
+    PIC = 'http://schemas.openxmlformats.org/drawingml/2006/picture', R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+  const zip = await JSZip.loadAsync(await docxBlob.arrayBuffer());
+  const dom = new DOMParser().parseFromString(await zip.file('word/document.xml').async('string'), 'application/xml');
+  const rels = new DOMParser().parseFromString(await zip.file('word/_rels/document.xml.rels').async('string'), 'application/xml');
+  const cible = {}; Array.from(rels.getElementsByTagName('Relationship')).forEach(r=>{ cible[r.getAttribute('Id')] = r.getAttribute('Target'); });
+  const images = {};
+  for (const id of Object.keys(cible)){
+    if (!/\.png$/i.test(cible[id])) continue;
+    const f = zip.file('word/'+cible[id].replace(/^\//,'').replace(/^word\//,'')); if (f) images[id] = 'data:image/png;base64,'+await f.async('base64');
+  }
+  const kids = (e, n)=>Array.from(e.childNodes).filter(c=>c.nodeType===1 && c.localName===n);
+  const kid = (e, n)=>kids(e, n)[0] || null;
+  const attr = (e, a)=>e ? (e.getAttributeNS(W, a) || e.getAttribute('w:'+a) || e.getAttribute(a)) : null;
+  const vrai = (e)=>{ if (!e) return false; const v = attr(e,'val'); return !(v==='0' || v==='false' || v==='off'); };
+  const sect = dom.getElementsByTagNameNS(W,'pgMar')[0];
+  const mg = { g:(Number(attr(sect,'left'))||1417)/20, h:(Number(attr(sect,'top'))||1417)/20 };
+  const TAB_DEFAUT = 708/20, PT = 595.2756, PH = 841.8898;
+  const cv = document.createElement('canvas').getContext('2d');
+  const FAM = f=>/times/i.test(f||'') || !f ? '"Times New Roman","Liberation Serif",Times,serif' : '"'+f+'","Arial","Liberation Sans",Helvetica,sans-serif';
+  const style = (r)=>({ f:(r.f||'Times New Roman'), s:r.s||12, b:!!r.b, i:!!r.i, u:!!r.u, c:r.c||'' });
+  const police = (st)=>(st.i?'italic ':'')+(st.b?'bold ':'')+st.s+'pt '+FAM(st.f);
+  const larg = (t, st)=>{ cv.font = police(st); return cv.measureText(t).width*0.75; };   // le canevas mesure en pixels : 1 pt = 4/3 px
+  const rpr = (e, base)=>{ const o = Object.assign({}, base||{}); if (!e) return o;
+    const f = kid(e,'rFonts'); if (f && (attr(f,'ascii') || attr(f,'hAnsi'))) o.f = attr(f,'ascii') || attr(f,'hAnsi');
+    const sz = kid(e,'sz'); if (sz) o.s = Number(attr(sz,'val'))/2;
+    if (kid(e,'b')) o.b = vrai(kid(e,'b')); if (kid(e,'i')) o.i = vrai(kid(e,'i'));
+    const u = kid(e,'u'); if (u) o.u = attr(u,'val')!=='none';
+    const c = kid(e,'color'); if (c && /^[0-9A-Fa-f]{6}$/.test(attr(c,'val')||'')) o.c = '#'+attr(c,'val');
+    return o; };
+  const couleur = (sp)=>{ if (!sp) return null; const s = kid2(sp,'srgbClr'); if (s) return '#'+s.getAttribute('val');
+    const p = kid2(sp,'prstClr'); if (p) return p.getAttribute('val')==='black' ? '#000' : p.getAttribute('val')==='white' ? '#fff' : '#000';
+    const c = kid2(sp,'schemeClr'); if (c) return /lt1|bg1/.test(c.getAttribute('val')) ? '#fff' : '#000'; return null; };
+  const kid2 = (e, n)=>Array.from(e.childNodes).find(c=>c.nodeType===1 && c.localName===n) || null;
+  const pt = (n)=>(Math.round(n*100)/100)+'pt';
+  const page = document.createElement('div');
+  page.style.cssText = 'position:relative;width:210mm;height:297mm;background:#fff;overflow:hidden;font-kerning:none;';
+  // ---- une zone de texte : paragraphes empilés, tabulations calculées comme dans Word
+  function dessinerTexte(boite, contenu, l, h, ins){
+    let y = ins.t; const dispo = l - ins.l - ins.r;
+    kids(contenu,'p').forEach(p=>{
+      const ppr = kid(p,'pPr'), sp = ppr ? kid(ppr,'spacing') : null, ind = ppr ? kid(ppr,'ind') : null, jc = ppr ? attr(kid(ppr,'jc'),'val') : '';
+      const avant = sp && attr(sp,'before')!=null ? Number(attr(sp,'before'))/20 : 0, apres = sp && attr(sp,'after')!=null ? Number(attr(sp,'after'))/20 : 8;
+      const ligneAttr = sp ? Number(attr(sp,'line')) : 0, regle = sp ? attr(sp,'lineRule') : 'auto';
+      const facteur = ligneAttr && (!regle || regle==='auto') ? ligneAttr/240 : (sp && !ligneAttr ? 278/240 : 278/240);
+      const gauche = ind ? (Number(attr(ind,'left')||attr(ind,'start'))||0)/20 : 0, pend = ind ? (Number(attr(ind,'hanging'))||0)/20 : 0, premiere = ind ? (Number(attr(ind,'firstLine'))||0)/20 : 0;
+      const marque = rpr(ppr ? kid(ppr,'rPr') : null), base = {};   // la marque de paragraphe ne met en forme que le paragraphe vide, pas ses runs
+      const arrets = []; const tabs = ppr ? kid(ppr,'tabs') : null;
+      if (tabs) kids(tabs,'tab').forEach(t=>{ const v = attr(t,'val'); if (v!=='clear') arrets.push({ pos:Number(attr(t,'pos'))/20, v }); });
+      arrets.sort((a,b)=>a.pos-b.pos);
+      // jetons : texte / tabulation / saut de ligne
+      const jet = [];
+      const parcourir = (e, st)=>{ kids(e,'r').forEach(r=>{ const s2 = rpr(kid(r,'rPr'), st);
+        Array.from(r.childNodes).forEach(c=>{ if (c.nodeType!==1) return;
+          if (c.localName==='t') jet.push({ k:'t', t:c.textContent, st:s2 });
+          else if (c.localName==='tab') jet.push({ k:'tab' });
+          else if (c.localName==='br') jet.push({ k:'br' }); }); }); };
+      parcourir(p, base);
+      kids(p,'hyperlink').forEach(h=>parcourir(h, base));
+      const lignes = [[]]; jet.forEach(j=>{ if (j.k==='br') lignes.push([]); else lignes[lignes.length-1].push(j); });
+      y += avant;
+      lignes.forEach((ln, li)=>{
+        const tailles = ln.filter(j=>j.k==='t' && j.t!=='').map(j=>j.st.s); const fs = tailles.length ? Math.max.apply(null, tailles) : (marque.s || 12);
+        const hl = fs*1.149*facteur, creux = 0;   // l'interligne supplémentaire reste sous le texte (comparé au rendu de Word/LibreOffice)
+        let x = gauche + (li===0 ? premiere - pend : -pend);
+        const posees = [];
+        for (let i=0; i<ln.length; i++){
+          const j = ln[i];
+          if (j.k==='t'){ const w = larg(j.t, j.st); posees.push({ x, t:j.t, st:j.st, w }); x += w; }
+          else if (j.k==='tab'){
+            let arret = arrets.find(a=>a.pos > x+0.01 && a.v!=='clear'), pos;
+            if (arret) pos = arret.pos; else { pos = (Math.floor((x+0.01)/TAB_DEFAUT)+1)*TAB_DEFAUT; arret = { v:'left' }; }
+            let wsuite = 0; for (let k=i+1; k<ln.length && ln[k].k==='t'; k++) wsuite += larg(ln[k].t, ln[k].st);
+            if (arret.v==='right' || arret.v==='end') x = Math.max(x, pos - wsuite); else if (arret.v==='center') x = Math.max(x, pos - wsuite/2); else x = pos;
+          }
+        }
+        let dec = 0; if (jc==='center') dec = (dispo - x)/2; else if (jc==='right' || jc==='end') dec = dispo - x;
+        posees.forEach(q=>{ if (!q.t) return; const s = document.createElement('div'); s.textContent = q.t;
+          s.style.cssText = 'position:absolute;white-space:pre;left:'+pt(ins.l+q.x+dec)+';top:'+pt(y+creux)+';font:'+police(q.st)+';line-height:'+pt(fs*1.149)+';color:'+(q.st.c||'#000')+';'+(q.st.u?'text-decoration:underline;':'');
+          boite.appendChild(s); });
+        y += hl;
+      });
+      y += apres;
+    });
+  }
+  // ---- les dessins (zones de texte, cadres, traits, images) dans l'ordre du document
+  Array.from(dom.getElementsByTagNameNS(WP,'anchor')).forEach(an=>{
+    for (let e = an.parentNode; e; e = e.parentNode) if (e.localName==='Fallback') return;
+    const g = (n)=>an.getElementsByTagNameNS(WP,n)[0];
+    const ph = g('positionH'), pv = g('positionV'), ext = g('extent'); if (!ph || !pv || !ext) return;
+    const l = Number(ext.getAttribute('cx'))/12700, h = Number(ext.getAttribute('cy'))/12700;
+    const po = (e)=>{ const o = kid2(e,'posOffset'); return o ? Number(o.textContent)/12700 : null; }, al = (e)=>{ const a = kid2(e,'align'); return a ? a.textContent : ''; };
+    let offH = po(ph), offV = po(pv);
+    const refH = ph.getAttribute('relativeFrom')==='page' ? [0, PT] : [mg.g, PT-2*mg.g], refV = pv.getAttribute('relativeFrom')==='page' ? [0, PH] : [mg.h, PH-2*mg.h];
+    let x = offH!=null ? refH[0]+offH : (al(ph)==='center' ? refH[0]+(refH[1]-l)/2 : al(ph)==='right' ? refH[0]+refH[1]-l : refH[0]);
+    let y = offV!=null ? refV[0]+offV : (al(pv)==='center' ? refV[0]+(refV[1]-h)/2 : al(pv)==='bottom' ? refV[0]+refV[1]-h : refV[0]);
+    const wsp = an.getElementsByTagNameNS(WPS,'wsp')[0], pic = an.getElementsByTagNameNS(PIC,'pic')[0];
+    const div = document.createElement('div'); div.style.cssText = 'position:absolute;box-sizing:border-box;left:'+pt(x)+';top:'+pt(y)+';width:'+pt(l)+';height:'+pt(h)+';';
+    if (wsp){
+      const spPr = kid2(wsp,'spPr'), geom = spPr ? kid2(spPr,'prstGeom') : null, ln = spPr ? kid2(spPr,'ln') : null, fond = spPr ? kid2(spPr,'solidFill') : null;
+      if (geom && geom.getAttribute('prst')==='line'){
+        const cl = ln ? couleur(kid2(ln,'solidFill')) : null; if (!cl) return;
+        div.style.height = '0'; div.style.borderTop = pt((Number(ln.getAttribute('w'))||12700)/12700)+' solid '+cl; page.appendChild(div); return; }
+      if (fond){ const c = couleur(fond); if (c) div.style.background = c; }
+      if (ln && !kid2(ln,'noFill') && kid2(ln,'solidFill')){ div.style.border = pt((Number(ln.getAttribute('w'))||9525)/12700)+' solid '+(couleur(kid2(ln,'solidFill'))||'#000'); }
+      const tx = kid2(wsp,'txbx'), bp = kid2(wsp,'bodyPr');
+      if (tx){
+        const gi = (n,d)=>bp && bp.getAttribute(n)!=null ? Number(bp.getAttribute(n))/12700 : d;
+        const ins = { l:gi('lIns',7.2), t:gi('tIns',3.6), r:gi('rIns',7.2), b:gi('bIns',3.6) };
+        const bord = parseFloat(div.style.borderTopWidth)||0;
+        const inner = document.createElement('div'); inner.style.cssText = 'position:absolute;left:'+pt(-bord)+';top:'+pt(-bord)+';width:'+pt(l)+';height:'+pt(h)+';';
+        div.appendChild(inner);
+        const contenu = kid2(tx,'txbxContent'); if (contenu) dessinerTexte(inner, contenu, l, h, ins);
+      }
+    } else if (pic){
+      const blip = pic.getElementsByTagNameNS(A,'blip')[0], id = blip ? (blip.getAttributeNS(R,'embed') || blip.getAttribute('r:embed')) : null;
+      if (!id || !images[id]) return;
+      const xf = pic.getElementsByTagNameNS(A,'xfrm')[0], rot = xf && xf.getAttribute('rot') ? Number(xf.getAttribute('rot'))/60000 : 0;
+      const im = document.createElement('img'); im.src = images[id]; im.style.cssText = 'width:100%;height:100%;display:block;';
+      div.appendChild(im); if (rot) div.style.transform = 'rotate('+rot+'deg)';
+    } else return;
+    page.appendChild(div);
+  });
+  // ---- capture
+  const cadre = document.createElement('iframe');
+  cadre.setAttribute('aria-hidden','true'); cadre.style.cssText = 'position:fixed;left:-10000px;top:0;width:900px;height:1250px;border:0;visibility:hidden;';
+  document.body.appendChild(cadre);
+  try{
+    const d = cadre.contentDocument; d.open(); d.write('<!doctype html><html><head><meta charset="utf-8"></head><body style="margin:0;background:#fff"></body></html>'); d.close();
+    d.body.appendChild(d.importNode(page, true));
+    await Promise.all(Array.from(d.images).map(im=>im.complete ? 0 : new Promise(r=>{ im.onload = im.onerror = r; })));
+    if (d.fonts && d.fonts.ready){ try{ await d.fonts.ready; }catch(e){} }
+    const canvas = await window.html2canvas(d.body.firstChild, { scale:3, backgroundColor:'#ffffff', useCORS:true, logging:false });
+    const { jsPDF } = window.jspdf, pdf = new jsPDF({ unit:'mm', format:'a4', orientation:'portrait', compress:true });
+    pdf.addImage(canvas.toDataURL('image/jpeg', 0.95), 'JPEG', 0, 0, 210, 297, undefined, 'FAST');
+    return pdf.output('blob');
+  } finally { cadre.remove(); }
+}
+// PDF du ticket (le même Word que celui du dossier, cachet ECORIGINE compris) : un échec du PDF ne bloque jamais le ticket Word.
+async function ocTicketPdfDepuisDocx(blob, nomFichier){
+  try{ const pdf = await ticketDocxEnPdf(blob); return { blob:pdf, nomFichier:String(nomFichier).replace(/\.docx$/i, '')+'.pdf' }; }
+  catch(e){ console.warn('PDF du ticket de pesée impossible :', e && e.message); return null; }
 }
 async function genererTicketPesee(achatId, donnees){
   const a = (state.achats||[]).find(x=>x.id===achatId);
