@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Robot SAIGIC — validation des pesées (ORIGEN)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.2.0
+// @version      0.3.0
 // @description  Lit la liste « Validation des pesées par exportateur » du SAIGIC, l'envoie à ORIGEN, et n'approuve / ne conteste QUE les pesées que Nabi a cochées dans ORIGEN (Déclaration › Pesées SAIGIC). Essai à blanc par défaut.
 // @author       ECORIGINE — ORIGEN
 // @match        https://www.conseilcafecacao.ci:8088/Pesee/ValidationExportateur*
@@ -22,7 +22,7 @@
 //  - en mode réel il refuse dès qu'un élément de la fenêtre est ambigu, et vérifie sur la liste relue que le statut a bien changé.
 (function () {
   'use strict';
-  const VERSION = '0.2.0';
+  const VERSION = '0.3.0';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/saigic-validation';
   const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
   const dodo = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -60,7 +60,7 @@
     if (!produitCacao()) throw new Error('Le filtre Produit n’est pas CACAO : choisis CACAO puis « Rechercher ».');
     const lignes = []; let start = 0, total = 0;
     for (let i = 0; i < 40; i++) {
-      const u = new URL(url, location.origin); u.searchParams.set('iDisplayStart', String(start)); u.searchParams.set('iDisplayLength', '100'); u.searchParams.set('sEcho', String(900 + i));
+      const u = new URL(url, location.origin); u.searchParams.set('Approuve', 'Toutes'); u.searchParams.set('iDisplayStart', String(start)); u.searchParams.set('iDisplayLength', '100'); u.searchParams.set('sEcho', String(900 + i));
       const r = await fetch(u.toString(), { credentials: 'same-origin', headers: { 'X-Requested-With': 'XMLHttpRequest' } });
       if (!r.ok) throw new Error('Liste du SAIGIC : HTTP ' + r.status);
       let js; try { js = await r.json(); } catch (e) { throw new Error('Liste du SAIGIC illisible (session expirée ? reconnecte-toi).'); }
@@ -76,9 +76,11 @@
   function boutonValider() {
     return [...document.querySelectorAll('button, input[type=button], input[type=submit], a.btn')].filter((b) => visible(b) && /^valider$/i.test(txt(b) || b.value || '') && !b.closest('.modal, [role=dialog], .ui-dialog'))[0] || null;
   }
+  // Fenêtre « Validation des pesées » (vue sur capture de Nabi) : Pesées (code), Commentaire, Action (liste Approuver / Contester), boutons Valider / Annuler, croix
   function fenetre() {
-    const c = [...document.querySelectorAll('.modal, [role=dialog], .ui-dialog, .bootbox, .swal2-popup, #dialogTarget')].filter(visible);
-    return c.filter((d) => /approuv/i.test(txt(d)) && /contest/i.test(txt(d)))[0] || null;
+    const c = [...document.querySelectorAll('.modal, [role=dialog], .ui-dialog, .bootbox, .swal2-popup, #dialogTarget, div')].filter(visible)
+      .filter((d) => /Validation des pes/i.test(txt(d)) && /Merci de confirmer/i.test(txt(d)) && d.querySelector('select') && d.querySelector('textarea') && [...d.querySelectorAll('button, input[type=button], input[type=submit]')].some((b) => visible(b) && /^valider$/i.test((txt(b) || b.value || '').trim())));
+    return c.length ? c[c.length - 1] : null;   // le plus imbriqué
   }
   function releve(d) {
     const el = (x) => ({ t: x.tagName.toLowerCase(), type: x.type || '', id: x.id || '', name: x.name || '', v: String(x.value || '').slice(0, 30), txt: txt(x).slice(0, 40), dis: !!x.disabled });
@@ -107,32 +109,33 @@
     if (!cb.checked) cb.click();
     await dodo(500);
     const bv = boutonValider();
-    if (!bv || bv.disabled || bv.classList.contains('disabled')) { if (cb.checked) cb.click(); return { etat: 'echec', message: 'Le bouton « Valider » est resté inactif après avoir coché la ligne : rien fait.' }; }
+    if (!bv || bv.disabled || bv.classList.contains('disabled')) { if (cb.checked) cb.click(); return { etat: 'echec', message: 'Le bouton « Valider » est inactif : sur le SAIGIC, mets le filtre Status sur « A Valider » puis « Rechercher ». Rien fait.' }; }
     bv.click();
     const d = await attendre(fenetre, 8000);
-    if (!d) { if (cb.checked) cb.click(); return { etat: 'echec', message: 'La fenêtre Approuver / Contester ne s’est pas ouverte : rien fait.' }; }
+    if (!d) { if (cb.checked) cb.click(); return { etat: 'echec', message: 'La fenêtre « Validation des pesées » ne s’est pas ouverte : rien fait.' }; }
     const rel = releve(d);
     try { await appeler('releve', { texte: code + ' · ' + rel }); } catch (e) { /* ignoré */ }
     if (essai) {
+      const cc = [...d.querySelectorAll('input[type=text], input:not([type])')].filter(visible)[0], se = d.querySelector('select'), te = d.querySelector('textarea');
+      const opts = se ? [...se.options].map((x) => txt(x)).join('/') : '';
+      const bilan = 'code affiché « ' + (cc ? cc.value : '?') + ' »' + (cc && String(cc.value).trim().toUpperCase() === code.toUpperCase() ? ' = pesée demandée' : ' ≠ pesée demandée') + ' · liste Action : ' + opts + ' · commentaire : ' + (te ? 'oui' : 'NON');
+      const bon = cc && String(cc.value).trim().toUpperCase() === code.toUpperCase() && /approuver/i.test(opts) && /contester/i.test(opts) && te;
       fermer(d); await dodo(500); if (cb.checked) cb.click();
+      if (!bon) return { etat: 'echec', message: 'Essai à blanc : fenêtre ouverte mais inattendue (' + bilan + '). Rien confirmé.' };
       GM_setValue('releve_ok', 'oui');
-      return { etat: 'essai', message: 'Essai à blanc : fenêtre ouverte et relevée, rien confirmé. ' + (o.ordre_choix === 'contester' ? 'Contestation' : 'Approbation') + ' prête.' };
+      return { etat: 'essai', message: 'Essai à blanc réussi : ' + bilan + '. Rien confirmé. ' + (o.ordre_choix === 'contester' ? 'Contestation' : 'Approbation') + ' prête.' };
     }
     if (GM_getValue('releve_ok', 'non') !== 'oui') { fermer(d); if (cb.checked) cb.click(); return { etat: 'echec', message: 'Mode réel refusé : fais d’abord un essai à blanc réussi (relevé de la fenêtre).' }; }
-    // choix : un seul élément visible qui correspond exactement
-    const motif = o.ordre_choix === 'contester' ? /contest/i : /approuv/i;
-    const cand = [...d.querySelectorAll('input[type=radio], input[type=checkbox], button, a.btn, label, option')].filter((x) => (x.tagName === 'OPTION' || visible(x)) && motif.test(txt(x) || x.value || ''));
-    const bout = cand.filter((x) => x.tagName !== 'LABEL' || !x.control);
-    const choix = bout.length === 1 ? bout[0] : (cand.length === 1 ? cand[0] : null);
-    if (!choix) { fermer(d); if (cb.checked) cb.click(); return { etat: 'echec', message: 'Fenêtre ambiguë (' + cand.length + ' éléments « ' + o.ordre_choix + ' ») : rien fait.' }; }
-    if (choix.tagName === 'OPTION') { choix.selected = true; choix.parentElement.dispatchEvent(new Event('change', { bubbles: true })); } else choix.click();
-    await dodo(300);
-    const ta = d.querySelector('textarea, input[type=text]');
-    if (o.ordre_choix === 'contester') {
-      if (!ta || !visible(ta)) { fermer(d); if (cb.checked) cb.click(); return { etat: 'echec', message: 'Zone de commentaire introuvable : contestation non envoyée.' }; }
-      ta.value = String(o.ordre_commentaire); ta.dispatchEvent(new Event('input', { bubbles: true })); ta.dispatchEvent(new Event('change', { bubbles: true }));
-    }
-    const conf = [...d.querySelectorAll('button, input[type=button], input[type=submit], a.btn')].filter((x) => visible(x) && /^(valider|confirmer|enregistrer|ok|oui)$/i.test((txt(x) || x.value || '').trim()));
+    // Contrôles de la fenêtre : le code affiché doit être celui de la pesée ; l'Action est une liste (Approuver / Contester) ; le commentaire est une zone de texte
+    const champCode = [...d.querySelectorAll('input[type=text], input:not([type])')].filter(visible)[0];
+    if (!champCode || String(champCode.value || '').trim().toUpperCase() !== code.toUpperCase()) { fermer(d); if (cb.checked) cb.click(); return { etat: 'echec', message: 'La fenêtre affiche « ' + (champCode ? champCode.value : '?') + ' » au lieu de ' + code + ' : rien fait.' }; }
+    const sel = d.querySelector('select'), ta = d.querySelector('textarea');
+    const opt = [...sel.options].filter((x) => (o.ordre_choix === 'contester' ? /^contester/i : /^approuver/i).test(txt(x)));
+    if (opt.length !== 1) { fermer(d); if (cb.checked) cb.click(); return { etat: 'echec', message: 'Liste Action inattendue (' + opt.length + ' option « ' + o.ordre_choix + ' ») : rien fait.' }; }
+    sel.value = opt[0].value; sel.dispatchEvent(new Event('change', { bubbles: true }));
+    if (txt(sel.options[sel.selectedIndex]).toLowerCase().indexOf(o.ordre_choix === 'contester' ? 'contest' : 'approuv') !== 0) { fermer(d); if (cb.checked) cb.click(); return { etat: 'echec', message: 'Le choix Action n\u2019a pas pris : rien fait.' }; }
+    if (o.ordre_choix === 'contester') { ta.value = String(o.ordre_commentaire); ta.dispatchEvent(new Event('input', { bubbles: true })); ta.dispatchEvent(new Event('change', { bubbles: true })); } else if (String(o.ordre_commentaire || '').trim()) { ta.value = String(o.ordre_commentaire); ta.dispatchEvent(new Event('input', { bubbles: true })); }
+    const conf = [...d.querySelectorAll('button, input[type=button], input[type=submit], a.btn')].filter((x) => visible(x) && /^valider$/i.test((txt(x) || x.value || '').trim()));
     if (conf.length !== 1) { fermer(d); if (cb.checked) cb.click(); return { etat: 'echec', message: 'Bouton de confirmation ambigu (' + conf.length + ') : rien envoyé.' }; }
     conf[0].click();
     return { etat: 'envoye', message: 'Confirmation cliquée : vérification sur la liste relue…' };
@@ -186,7 +189,7 @@
       + '<button id="sg-go" style="width:100%;background:#1F6E5C;color:#fff;border:0;border-radius:6px;padding:7px;cursor:pointer;font-weight:bold;margin-bottom:6px">Lire et exécuter maintenant</button>'
       + '<label style="display:block;margin-bottom:3px"><input type="checkbox" id="sg-tours"> 🔄 Tours automatiques toutes les 5 min</label>'
       + '<label style="display:block;margin-bottom:5px"><input type="checkbox" id="sg-essai"> 🧪 Essai à blanc (ne confirme rien)</label>'
-      + '<div id="sg-etat" style="color:#5B6B68;font-size:11px">En attente.</div></div>';
+      + '<div style="font-size:11px;color:#5B6B68;margin-bottom:4px">Sur le SAIGIC : Produit CACAO, Status « A Valider », Afficher 100, puis Rechercher.</div><div id="sg-etat" style="color:#5B6B68;font-size:11px">En attente.</div></div>';
     document.body.appendChild(p);
     const cT = p.querySelector('#sg-tours'), cE = p.querySelector('#sg-essai'), tok = p.querySelector('#sg-token');
     cT.checked = GM_getValue('tours', 'non') === 'oui'; cE.checked = essaiActif();
