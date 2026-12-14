@@ -6082,7 +6082,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-14-922';
+const APP_VERSION = '2026-12-14-923';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -19156,15 +19156,13 @@ function ocPageFicheUsine(texte){
   const concess = /CONCESSIONN?AIRE|CONSEIL DU C|CAFE.?CACAO/.test(t);   // quel que soit le concessionnaire (KMS ou un autre) : sa fiche porte toujours « Code / Nom / Visa du Concessionnaire »
   return qualite && !concess;
 }
-// Page « Bordereau de réception de cacao » de l'usinier AVEC ses données d'analyse (la vraie fiche qualité de l'usine). Les bulletins du concessionnaire (« Bulletin d'analyse cacao brousse », formulaire à code) ne portent pas ce titre.
-function ocPageBordereauUsine(texte){
+// Fiche d'analyse (qualité) de l'USINIER = le « Bulletin d'analyse cacao brousse » de l'usine (Formulaire 0803 F, « Visa analyseur / Chef analyseur »), SANS concessionnaire ni logo du Conseil.
+// Ce n'est NI le bordereau de réception de l'usine (= ticket de pesée, avec les poids) NI la fiche du concessionnaire (KMS : Code/Nom Concessionnaire, logo du Conseil, « Contrôle qualité à l'entrée des usines »).
+function ocPageBulletinUsine(texte){
   const t = String(texte||'').toUpperCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/\s+/g,' ');
-  return /B\w{0,3}RDEREAU\s+DE\s+R.?CEPTION/.test(t) && ocPageFicheUsine(texte);
-}
-// Pages courantes sans titre lisible : on écarte quand même les bulletins du concessionnaire.
-function ocPageBulletinConcess(texte){
-  const t = String(texte||'').toUpperCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/\s+/g,' ');
-  return /BULLETIN D.?ANALYSE|BROUSSE|FORMULAIRE|ANALYSE CACAO/.test(t) && !/BORDEREAU/.test(t);
+  const bulletin = /0803\s*F|BULLETIN D.?ANALYSE|ANALYSE CACAO|BROUSSE|CHEF ANALYSEUR|VISA ANALYSEUR|TAUX D.?HUMIDITE/.test(t);
+  const autre = /CONCESSIONN?AIRE|KMS|MULTI.?SERVICES|CONSEIL DU C|CAFE.?CACAO|ENTREE DES USINES|B\w{0,3}RDEREAU\s+DE\s+R.?CEPTION|CONNAISSEMENT|ENTREE USINE/.test(t);
+  return bulletin && !autre;
 }
 // Feuille d'analyse de l'usine : COPIE À L'IDENTIQUE de la ou des pages « bulletin d'analyse » de la liasse de A (OneDrive), versée au dossier de B.
 // Rien n'est modifié : les pages sont recopiées telles quelles dans un nouveau PDF (le bulletin garde le nom de la coopérative qui a livré).
@@ -19203,10 +19201,10 @@ async function ocFeuilleAnalyseDeA(codeA, onEtat){
     // aucune mention du concessionnaire, pas de logo du Conseil du Café-Cacao). Jamais la fiche du concessionnaire (quel qu'il soit), qui porte « Code/Nom Concessionnaire » et le logo du Conseil.
     // Le titre en haut de page ne suffit pas (le bordereau de l'usine est classé « ticket ») : on lit la page ENTIÈRE des pages candidates et on garde celles qui ont les rubriques qualité sans mention du concessionnaire.
     const types = ltriTypesDepuis(txts), cand = []; types.forEach((t,i)=>{ if (t==='ticket' || t==='analyse' || t==='inconnu') cand.push(i); });
-    const ck2 = 'fq2|'+ck; let cache2 = {}; try{ cache2 = JSON.parse(localStorage.getItem('origen_fiche_usine_v2')||'{}'); }catch(e){}
+    const ck2 = 'fq3|'+ck; let cache2 = {}; try{ cache2 = JSON.parse(localStorage.getItem('origen_fiche_usine_v3')||'{}'); }catch(e){}
     let idx = cache2[ck2] && cache2[ck2].n===doc.numPages ? cache2[ck2].idx : null;
     if (!idx){
-      const Tess = await chargerTesseractJs(), worker = await Tess.createWorker('fra'); idx = []; const strict = [];
+      const Tess = await chargerTesseractJs(), worker = await Tess.createWorker('fra'); idx = [];
       try{
         for (const i of cand){
           if (onEtat) onEtat('recherche de la fiche qualité de l\'usine (page '+(i+1)+'/'+doc.numPages+')…');
@@ -19214,13 +19212,12 @@ async function ocFeuilleAnalyseDeA(codeA, onEtat){
           const c = document.createElement('canvas'); c.width = Math.round(vp.width); c.height = Math.round(vp.height);
           await pg.render({ canvasContext:c.getContext('2d'), viewport:vp }).promise;
           const { data } = await worker.recognize(c);
-          if (ocPageBordereauUsine(data.text)) strict.push(i); else if (ocPageFicheUsine(data.text) && !ocPageBulletinConcess(data.text)) idx.push(i);
+          if (ocPageBulletinUsine(data.text)) idx.push(i);
         }
       } finally { try{ await worker.terminate(); }catch(e){} }
-      if (strict.length) idx = strict.slice(0,1);   // le bordereau de l'usinier avec ses données d'analyse suffit : une seule page, jamais le bulletin du concessionnaire
-      cache2[ck2] = { n:doc.numPages, idx }; try{ localStorage.setItem('origen_fiche_usine_v2', JSON.stringify(cache2)); }catch(e){}
+      cache2[ck2] = { n:doc.numPages, idx }; try{ localStorage.setItem('origen_fiche_usine_v3', JSON.stringify(cache2)); }catch(e){}
     }
-    if (!idx.length) return { raison:'la fiche qualité de l\'usine (sans concessionnaire ni logo du Conseil) n\'a pas été reconnue dans la liasse de A — rien n\'a été copié, ajoute-la à la main' };
+    if (!idx.length) return { raison:'la fiche d\'analyse de l\'usinier (bulletin d\'analyse sans concessionnaire ni logo du Conseil) n\'est pas dans la liasse de A — rien n\'a été copié (le bordereau de réception est le ticket de pesée, pas la fiche qualité) ; ajoute-la à la main' };
     const src = await PL.PDFDocument.load(octets, { ignoreEncryption:true }), dst = await PL.PDFDocument.create();
     (await dst.copyPages(src, idx)).forEach(pg=>dst.addPage(pg));
     const blob = new Blob([await dst.save()], { type:'application/pdf' });
