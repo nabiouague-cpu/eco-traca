@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ORIGEN → OBC (automate de saisie des achats)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.4.90
+// @version      0.4.91
 // @description  Renseigne l'ERP OBC (onpointsunrise.com) à partir d'un lot copié depuis ORIGEN : compte tiers, coopérative, transporteur, producteur, connaissement brousse, données livraison, pesée, bordereau. Cherche avant de créer, remplit chaque écran et s'arrête avant « Enregistrer » pour validation.
 // @author       ECORIGINE — ORIGEN
 // @match        https://onpointsunrise.com/*
@@ -14,7 +14,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.4.90';
+  const VERSION = '0.4.91';
   const CLE = 'origen_obc_etat';
   const ORIGEN_URL = 'https://nabiouague-cpu.github.io/eco-traca/index.html';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/obc-file';   // file d'attente ORIGEN (lecture des lots, retour des résultats)
@@ -120,6 +120,7 @@
   // Rien n'est enregistré avant « Enregistrer » : Noah attend de plus en plus longtemps (45 s, 90 s, 150 s) puis refait la MÊME étape, avant de compter un échec.
   // Les listes « Origine / Destination » (référentiel d'OBC à compléter à la main) sont exclues : un nouvel essai n'y changerait rien.
   const incidentOBC = (m) => /HTTP (403|429) sur|Liste non prise en compte par OBC|non reconnu dans la liste OBC(?![\s\S]*référentiel)|Le formulaire ne s'est pas ouvert|a de parcelle avec un code|fournisseur du bordereau est introuvable/i.test(m || '');   // 0.4.90 : « fournisseur du bordereau introuvable » = refus passager d'OBC (camions voisins de la même coopérative réussissent) : mêmes nouveaux essais que les autres incidents
+  const passagerOBC = (m) => /HTTP (403|429|5\d\d) sur|OBC ne reste pas sur|Enregistrer.{0,3} introuvable|Liste non prise en compte par OBC|non reconnu dans la liste OBC(?![\s\S]*référentiel)|fournisseur du bordereau est introuvable|Le formulaire ne s'est pas ouvert/i.test(m || '');
   const DELAIS_INCIDENT = [45000, 90000, 150000];   // redirection d'OBC vers le menu : quelques nouveaux essais suffisent, pas 10 minutes
   async function suivantFile() {
     const f = lireFile(); if (!f.actif || f.pause) return false;
@@ -288,7 +289,7 @@
     let valid = ''; try { valid = await validerWorkflowBordereau(e); journal(e, 'Validation du workflow : ' + valid); } catch (er) { valid = 'impossible (' + (er && er.message || er) + ') : à approuver à la main'; }
     await rapporter(e.lot.achat_id, 'saisi', '', num);
     const ratt = noterRattrape(f, e.lot);
-    f.saisis = (f.saisis || 0) + 1; f.consecutifs = 0; ecrireFile(f); noterResultat(true, e.lot.connaissement.numero + ' : saisi et contrôlé dans OBC (bordereau ' + num + '). Tous les champs concordent avec ORIGEN. Workflow : ' + valid + '.' + (ratt ? ' ⚠ La saisie avait échoué (' + ratt.texte + ') : refaite, rattrapée et validée.' : ''));
+    f.saisis = (f.saisis || 0) + 1; f.consecutifs = 0; if (f.relances) delete f.relances[e.lot.achat_id]; ecrireFile(f); noterResultat(true, e.lot.connaissement.numero + ' : saisi et contrôlé dans OBC (bordereau ' + num + '). Tous les champs concordent avec ORIGEN. Workflow : ' + valid + '.' + (ratt ? ' ⚠ La saisie avait échoué (' + ratt.texte + ') : refaite, rattrapée et validée.' : ''));
     effacerEtat(); afficherEtat(); afficherFile(); dormir(600).then(boucle);
   }
   // ---------- mémoire des anomalies (0.4.78) ----------
@@ -354,20 +355,22 @@
     const f = lireFile(); const texte = ETAPES[e.etape - 1] + ' : ' + msg;
     // Incident passager d'OBC (redirection vers le menu, formulaire disparu) avant la pesée : rien de risqué n'est enregistré ;
     // Noah remet lui-même le lot en file (3 fois au plus) après une pause, sans le compter comme échec.
-    if (e.etape <= 7 && /OBC ne reste pas sur|Enregistrer.{0,3} introuvable|HTTP (403|429|5\d\d) sur/.test(msg)) {
+    // 0.4.91 : valable à TOUTES les étapes (chaque étape recontrôle ce qui est déjà dans OBC avant d'écrire, donc une reprise ne crée jamais de doublon) et pour tous les refus passagers
+    // (listes qui ne retiennent pas la valeur, pesée absente de la liste, fournisseur introuvable…). Délais croissants : 30 s, 2 min, 5 min. Un camion n'est compté en échec qu'après ces 3 reprises + les 3 nouveaux essais sur place.
+    if (passagerOBC(msg)) {
       f.relances = f.relances || {}; const n = (f.relances[e.lot.achat_id] || 0) + 1; f.relances[e.lot.achat_id] = n;
       if (n <= 3) {
-        ecrireFile(f);
+        ecrireFile(f); const dly = [30000, 120000, 300000][n - 1];
         if (await rapporter(e.lot.achat_id, 'attente', 'Incident passager OBC, nouvel essai automatique (' + n + '/3) : ' + texte, '')) {
-          journal(e, 'Incident passager OBC : lot remis en file automatiquement (' + n + '/3), reprise dans 30 s');
-          effacerEtat(); afficherEtat(); afficherFile(); dormir(30000).then(boucle); return;
+          journal(e, 'Incident passager OBC : lot remis en file automatiquement (' + n + '/3), reprise dans ' + Math.round(dly / 1000) + ' s');
+          effacerEtat(); afficherEtat(); afficherFile(); dormir(dly).then(boucle); return;
         }
       }
     }
     // 0.4.88 : session OBC expirée (HTTP 401/403 qui persiste après les nouveaux essais). Ce n'est la faute d'aucun camion : Noah met la FILE en pause (sans compter d'échec,
     // sans enchaîner les camions suivants qui échoueraient pareil) et attend que Nabi se reconnecte à OBC puis relance la file. Le camion reste « à faire ».
     if (/HTTP (401|403) sur/.test(msg)) {
-      const f2 = lireFile(); f2.pause = true; f2.dernier = 'SESSION OBC EXPIRÉE : reconnecte-toi dans OBC, puis clique « Lancer la file ». Le camion ' + e.lot.connaissement.numero + ' reste à faire (pas compté comme échec).';
+      const f2 = lireFile(); f2.pause = true; f2.pauseSession = true; f2.pauseLe = Date.now(); f2.dernier = 'SESSION OBC EXPIRÉE : reconnecte-toi dans OBC, puis clique « Lancer la file ». Le camion ' + e.lot.connaissement.numero + ' reste à faire (pas compté comme échec).';
       ecrireFile(f2);
       await rapporter(e.lot.achat_id, 'attente', 'Session OBC expirée (HTTP 401/403) : file en pause, camion à reprendre après reconnexion. ' + texte, '');
       journal(e, 'Session OBC expirée : file mise en pause, camion laissé à faire'); effacerEtat(); afficherEtat(); afficherFile(); return;
@@ -506,7 +509,7 @@
     panneau.querySelector('#oo-file-go').onclick = async () => {
       const f = lireFile(); const t = panneau.querySelector('#oo-token').value.trim(); if (t) f.token = t;
       if (!f.token) { alert('Colle d\'abord le code de liaison (ORIGEN › Saisie OBC › 🔑 Code de liaison).'); return; }
-      f.auto = panneau.querySelector('#oo-auto').checked; f.actif = true; f.pause = false; f.saisis = 0; f.rattrapes = []; f.echecs = nbEchecs(f); f.consecutifs = 0; f.dernier = ''; f.erreurApi = null; ecrireFile(f);
+      f.auto = panneau.querySelector('#oo-auto').checked; f.actif = true; f.pause = false; f.pauseSession = false; f.reprisesAuto = 0; f.saisis = 0; f.rattrapes = []; f.echecs = nbEchecs(f); f.consecutifs = 0; f.dernier = ''; f.erreurApi = null; ecrireFile(f);
       try { await api('liberer'); } catch (err) { f.actif = false; f.erreurApi = err.message; ecrireFile(f); afficherFile(); return; }
       // « Lancer la file » = repartir de zéro : ORIGEN vient de libérer les lots en cours, donc tout état local resté d'un lot ou d'une correction précédente (planté, en pause, en erreur) est périmé et empêchait la file de démarrer (03/12/2026 : un seul appel au serveur, jamais de « prochain »).
       effacerEtat(); effacerCorr(); enCours = false;
@@ -1924,6 +1927,20 @@
   dormir(1200).then(boucle);
   // Relance de sécurité : si la boucle s'est arrêtée sans raison (changement de page d'OBC, relance perdue), elle repart toute seule.
   // Elle ne relance jamais un lot en pause, terminé ou en erreur affichée (là, c'est toi qui décides avec « Continuer »).
+  // 0.4.91 : reprise AUTOMATIQUE après une pause « session OBC expirée » : toutes les 12 s, si la file est en pause pour cette raison depuis au moins 2 min, que la page est connectée
+  // et qu'une lecture OBC légère réussit (HTTP 200), la file repart seule (6 reprises automatiques au plus par lancement, pour ne jamais tourner en boucle).
+  let sondeSession = false;
+  setInterval(() => {
+    try {
+      const ff = lireFile(); if (!ff.actif || !ff.pause || !ff.pauseSession || enCours || sondeSession || !connecte()) return;
+      if (Date.now() - (ff.pauseLe || 0) < 120000 || (ff.reprisesAuto || 0) >= 6) return;
+      sondeSession = true;
+      getHtml('/Fournisseur/Index?pageSize=1').then(() => {
+        const g = lireFile(); if (!g.actif || !g.pause || !g.pauseSession) return;
+        g.pause = false; g.pauseSession = false; g.reprisesAuto = (g.reprisesAuto || 0) + 1; g.dernier = 'Session OBC retrouvée : la file reprend toute seule (reprise automatique ' + g.reprisesAuto + '/6).'; ecrireFile(g); afficherFile(); boucle();
+      }).catch(() => { const g = lireFile(); g.pauseLe = Date.now(); ecrireFile(g); }).finally(() => { sondeSession = false; });
+    } catch (er) { /* ignoré */ }
+  }, 12000);
   setInterval(() => {
     try {
       if (enCours) return;
