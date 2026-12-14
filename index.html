@@ -6082,7 +6082,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-14-929';
+const APP_VERSION = '2026-12-14-930';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -19274,19 +19274,36 @@ async function ocLotTelecharger(entriesArg){
   const lot = Array.isArray(entriesArg) ? entriesArg : ocLotLire(); if (!lot.length){ showToast('Aucun dossier dans la liste.'); return; }
   _ocLotEnCours = true; showToast('Préparation du fichier : '+lot.length+' dossier'+(lot.length>1?'s':'')+'…');
   try{
-    const zip = new JSZip(), ko = []; let nb = 0;
+    const zip = new JSZip(), ko = []; let nb = 0, nbMaj = 0, majListe = false;
     for (const e of lot){
-      const dossier = ocLotDossierExport(e.coopId, e.numero);
+      const dossier = ocLotDossierExport(e.coopId, e.numero); let docxTicket = null;
       for (const f of e.fichiers||[]){
         let r = null; try{ r = await supabaseClient.storage.from('documents-coop').download(f.path); }catch(x){}
         if (!r || r.error || !r.data){ ko.push(e.numero+' : '+f.nom); continue; }
         zip.file(dossier+'/'+f.nom, r.data); nb++;
+        if (/^Ticket_de_pesee_.*\.docx$/i.test(f.nom)) docxTicket = { f, blob:r.data };
+      }
+      // Mise à niveau des dossiers rangés avant la v927/v929 : le ticket n'avait que le Word (cachet caché par les cases du modèle) et pas de PDF. On remet le cachet devant, on fait le PDF, on les range aussi dans ORIGEN.
+      if (docxTicket && !(e.fichiers||[]).some(x=>/^Ticket_de_pesee_.*\.pdf$/i.test(x.nom))){
+        try{
+          const doc2 = await ocTicketCachetDevant(docxTicket.blob), pdfT = await ocTicketPdfDepuisDocx(doc2, docxTicket.f.nom);
+          if (pdfT){
+            zip.file(dossier+'/'+docxTicket.f.nom, doc2); zip.file(dossier+'/'+pdfT.nomFichier, pdfT.blob); nb++; nbMaj++;
+            try{
+              const pathPdf = docxTicket.f.path.replace(/\.docx$/i, '.pdf');
+              const u1 = await supabaseClient.storage.from('documents-coop').upload(pathPdf, pdfT.blob, { upsert:true, contentType:'application/pdf' });
+              await supabaseClient.storage.from('documents-coop').upload(docxTicket.f.path, doc2, { upsert:true, contentType:docxTicket.f.type||'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
+              if (!u1.error){ e.fichiers.push({ path:pathPdf, nom:pdfT.nomFichier }); majListe = true; }
+            }catch(x){}
+          }
+        }catch(x){ console.warn('Mise à niveau du ticket impossible pour '+e.numero+' :', x && x.message); }
       }
     }
+    if (majListe && !Array.isArray(entriesArg)) ocLotEcrire(lot);
     if (!nb){ showToast('Téléchargement impossible : aucun document lu dans le stockage.', 'error'); return; }
     telechargerBlob(await zip.generateAsync({ type:'blob', compression:'DEFLATE' }), 'Dossiers_'+(new Set(lot.map(e=>e.coopId)).size===1 ? ocLotCoopNom(lot[0].coopId)+'_' : 'plusieurs_cooperatives_')+new Date().toISOString().slice(0,10)+'_'+lot.length+'_camion'+(lot.length>1?'s':'')+'.zip');
     if (!Array.isArray(entriesArg)){ const cur = ocLotLire(); cur.forEach(e=>{ e.tele = true; }); ocLotEcrire(cur); try{ render(); }catch(e){} }
-    showToast(lot.length+' dossier'+(lot.length>1?'s':'')+' téléchargé'+(lot.length>1?'s':'')+' en un seul fichier ('+nb+' documents, un dossier par connaissement)'+(ko.length ? ' — non lus : '+ko.join(' ; ') : '')+'.', ko.length ? 'error' : 'success');
+    showToast(lot.length+' dossier'+(lot.length>1?'s':'')+' téléchargé'+(lot.length>1?'s':'')+' en un seul fichier ('+nb+' documents, un dossier par connaissement'+(nbMaj ? ' ; ticket de pesée PDF ajouté à '+nbMaj+' dossier'+(nbMaj>1?'s':'') : '')+')'+(ko.length ? ' — non lus : '+ko.join(' ; ') : '')+'.', ko.length ? 'error' : 'success');
   }catch(e){ showToast('Téléchargement groupé impossible : '+(e && e.message ? e.message : e), 'error'); }
   finally{ _ocLotEnCours = false; }
 }
@@ -41113,6 +41130,14 @@ async function ticketDocxEnPdf(docxBlob){
   } finally { cadre.remove(); }
 }
 // PDF du ticket (le même Word que celui du dossier, cachet ECORIGINE compris) : un échec du PDF ne bloque jamais le ticket Word.
+// Remet le cachet ECORIGINE DEVANT les cases du modèle dans un ticket Word déjà rangé (avant v929 Word le cachait derrière les cases blanches).
+async function ocTicketCachetDevant(blob){
+  const zip = await JSZip.loadAsync(blob), f = zip.file('word/document.xml'); if (!f) return blob;
+  const x = await f.async('string'); if (x.indexOf('name="Cachet ECORIGINE"')<0) return blob;
+  const y = x.replace(/relativeHeight="251700000"/g, 'relativeHeight="4000000000"'); if (y===x) return blob;
+  zip.file('word/document.xml', y);
+  return await zip.generateAsync({ type:'blob', mimeType:'application/vnd.openxmlformats-officedocument.wordprocessingml.document', compression:'DEFLATE' });
+}
 async function ocTicketPdfDepuisDocx(blob, nomFichier){
   try{ const pdf = await ticketDocxEnPdf(blob); return { blob:pdf, nomFichier:String(nomFichier).replace(/\.docx$/i, '')+'.pdf' }; }
   catch(e){ console.warn('PDF du ticket de pesée impossible :', e && e.message); return null; }
