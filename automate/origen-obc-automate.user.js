@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ORIGEN → OBC (automate de saisie des achats)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.4.89
+// @version      0.4.90
 // @description  Renseigne l'ERP OBC (onpointsunrise.com) à partir d'un lot copié depuis ORIGEN : compte tiers, coopérative, transporteur, producteur, connaissement brousse, données livraison, pesée, bordereau. Cherche avant de créer, remplit chaque écran et s'arrête avant « Enregistrer » pour validation.
 // @author       ECORIGINE — ORIGEN
 // @match        https://onpointsunrise.com/*
@@ -14,7 +14,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.4.89';
+  const VERSION = '0.4.90';
   const CLE = 'origen_obc_etat';
   const ORIGEN_URL = 'https://nabiouague-cpu.github.io/eco-traca/index.html';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/obc-file';   // file d'attente ORIGEN (lecture des lots, retour des résultats)
@@ -119,7 +119,7 @@
   // 0.4.75 : refus passagers d'OBC (HTTP 403/429, listes déroulantes qui ne se chargent pas, pesée brousse absente de la liste) à N'IMPORTE QUELLE étape (8 à 10 comprises).
   // Rien n'est enregistré avant « Enregistrer » : Noah attend de plus en plus longtemps (45 s, 90 s, 150 s) puis refait la MÊME étape, avant de compter un échec.
   // Les listes « Origine / Destination » (référentiel d'OBC à compléter à la main) sont exclues : un nouvel essai n'y changerait rien.
-  const incidentOBC = (m) => /HTTP (403|429) sur|Liste non prise en compte par OBC|non reconnu dans la liste OBC(?![\s\S]*référentiel)|Le formulaire ne s'est pas ouvert|a de parcelle avec un code/i.test(m || '');
+  const incidentOBC = (m) => /HTTP (403|429) sur|Liste non prise en compte par OBC|non reconnu dans la liste OBC(?![\s\S]*référentiel)|Le formulaire ne s'est pas ouvert|a de parcelle avec un code|fournisseur du bordereau est introuvable/i.test(m || '');   // 0.4.90 : « fournisseur du bordereau introuvable » = refus passager d'OBC (camions voisins de la même coopérative réussissent) : mêmes nouveaux essais que les autres incidents
   const DELAIS_INCIDENT = [45000, 90000, 150000];   // redirection d'OBC vers le menu : quelques nouveaux essais suffisent, pas 10 minutes
   async function suivantFile() {
     const f = lireFile(); if (!f.actif || f.pause) return false;
@@ -304,7 +304,7 @@
     { id: 'liste-non-prise-en-compte', motif: /Liste non prise en compte par OBC/i, resume: 'une liste déroulante d\u2019OBC (campagne, connaissement usine…) ne retient pas la valeur : regarder « OBC contient » pour voir si l\u2019élément est déjà consommé ou absent', corrigee: null },
     { id: 'pesee-non-reconnue-bordereau', motif: /Pesée brousse : .* non reconnu dans la liste OBC/i, resume: 'la pesée n\u2019est pas proposée par le formulaire du bordereau (déjà dans un bordereau, incomplète ou absente : voir « OBC contient »)', corrigee: null },
     { id: 'session-obc', motif: /HTTP (401|403) sur/i, resume: 'session OBC expirée ou refus d\u2019OBC : la file se met en pause, il faut se reconnecter à OBC puis relancer la file', corrigee: '0.4.88 (pause de la file, camion laissé à faire)' },
-    { id: 'fournisseur-bordereau', motif: /fournisseur du bordereau est introuvable/i, resume: 'OBC ne retrouve pas le fournisseur à partir de la pesée', corrigee: null }
+    { id: 'fournisseur-bordereau', motif: /fournisseur du bordereau est introuvable/i, resume: 'OBC ne retrouve pas le fournisseur à partir de la pesée', corrigee: '0.4.90 (nouveaux essais 45 s / 90 s / 150 s avant de compter un échec)' }
   ];
   // 0.4.80 : à chaque échec, Noah va LUI-MÊME regarder dans OBC (lecture seule) où en est le camion et l'écrit dans le message d'échec :
   // brousse / livraison / pesée / bordereau présents ou absents (avec leur ligne), listes ouvertes du formulaire (nombre d'options, campagne choisie).
