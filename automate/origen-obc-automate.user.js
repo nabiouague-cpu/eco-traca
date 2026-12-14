@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ORIGEN → OBC (automate de saisie des achats)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.4.87
+// @version      0.4.88
 // @description  Renseigne l'ERP OBC (onpointsunrise.com) à partir d'un lot copié depuis ORIGEN : compte tiers, coopérative, transporteur, producteur, connaissement brousse, données livraison, pesée, bordereau. Cherche avant de créer, remplit chaque écran et s'arrête avant « Enregistrer » pour validation.
 // @author       ECORIGINE — ORIGEN
 // @match        https://onpointsunrise.com/*
@@ -14,7 +14,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.4.87';
+  const VERSION = '0.4.88';
   const CLE = 'origen_obc_etat';
   const ORIGEN_URL = 'https://nabiouague-cpu.github.io/eco-traca/index.html';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/obc-file';   // file d'attente ORIGEN (lecture des lots, retour des résultats)
@@ -303,6 +303,7 @@
     { id: 'net-bordereau', motif: /Bordereau › net à payer/i, resume: 'net à payer d\u2019OBC différent d\u2019ORIGEN (voir l\u2019écart par kg)', corrigee: null },
     { id: 'liste-non-prise-en-compte', motif: /Liste non prise en compte par OBC/i, resume: 'une liste déroulante d\u2019OBC (campagne, connaissement usine…) ne retient pas la valeur : regarder « OBC contient » pour voir si l\u2019élément est déjà consommé ou absent', corrigee: null },
     { id: 'pesee-non-reconnue-bordereau', motif: /Pesée brousse : .* non reconnu dans la liste OBC/i, resume: 'la pesée n\u2019est pas proposée par le formulaire du bordereau (déjà dans un bordereau, incomplète ou absente : voir « OBC contient »)', corrigee: null },
+    { id: 'session-obc', motif: /HTTP (401|403) sur/i, resume: 'session OBC expirée ou refus d\u2019OBC : la file se met en pause, il faut se reconnecter à OBC puis relancer la file', corrigee: '0.4.88 (pause de la file, camion laissé à faire)' },
     { id: 'fournisseur-bordereau', motif: /fournisseur du bordereau est introuvable/i, resume: 'OBC ne retrouve pas le fournisseur à partir de la pesée', corrigee: null }
   ];
   // 0.4.80 : à chaque échec, Noah va LUI-MÊME regarder dans OBC (lecture seule) où en est le camion et l'écrit dans le message d'échec :
@@ -362,6 +363,14 @@
           effacerEtat(); afficherEtat(); afficherFile(); dormir(30000).then(boucle); return;
         }
       }
+    }
+    // 0.4.88 : session OBC expirée (HTTP 401/403 qui persiste après les nouveaux essais). Ce n'est la faute d'aucun camion : Noah met la FILE en pause (sans compter d'échec,
+    // sans enchaîner les camions suivants qui échoueraient pareil) et attend que Nabi se reconnecte à OBC puis relance la file. Le camion reste « à faire ».
+    if (/HTTP (401|403) sur/.test(msg)) {
+      const f2 = lireFile(); f2.pause = true; f2.dernier = 'SESSION OBC EXPIRÉE : reconnecte-toi dans OBC, puis clique « Lancer la file ». Le camion ' + e.lot.connaissement.numero + ' reste à faire (pas compté comme échec).';
+      ecrireFile(f2);
+      await rapporter(e.lot.achat_id, 'attente', 'Session OBC expirée (HTTP 401/403) : file en pause, camion à reprendre après reconnexion. ' + texte, '');
+      journal(e, 'Session OBC expirée : file mise en pause, camion laissé à faire'); effacerEtat(); afficherEtat(); afficherFile(); return;
     }
     let diag = ''; try { diag = await avecDelai(diagnostiquer(e, msg), 45000, 'diagnostic OBC'); } catch (er) { diag = 'diagnostic impossible (' + String(er && er.message || er).slice(0, 80) + ')'; }
     const complet = etiqueterAnomalie(e, texte, diag);
