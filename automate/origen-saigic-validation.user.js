@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Robot SAIGIC — validation des pesées (ORIGEN)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.3.2
-// @description  Lit la liste « Validation des pesées par exportateur » du SAIGIC, l'envoie à ORIGEN, et n'approuve / ne conteste QUE les pesées que Nabi a cochées dans ORIGEN (Déclaration › Pesées SAIGIC). Essai à blanc par défaut.
+// @version      0.4.0
+// @description  Isaiah : prépare seul la page (Produit CACAO, Status A Valider, 100 lignes, Rechercher), lit la liste « Validation des pesées par exportateur » du SAIGIC, l'envoie à ORIGEN, et n'approuve / ne conteste QUE les pesées que Nabi a cochées dans ORIGEN (Déclaration › Pesées SAIGIC). Essai à blanc par défaut.
 // @author       ECORIGINE — ORIGEN
 // @match        https://www.conseilcafecacao.ci:8088/Pesee/ValidationExportateur*
 // @updateURL    https://nabiouague-cpu.github.io/eco-traca/automate/origen-saigic-validation.user.js
@@ -22,7 +22,7 @@
 //  - en mode réel il refuse dès qu'un élément de la fenêtre est ambigu, et vérifie sur la liste relue que le statut a bien changé.
 (function () {
   'use strict';
-  const VERSION = '0.3.2';
+  const VERSION = '0.4.0';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/saigic-validation';
   const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
   const dodo = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -30,7 +30,7 @@
   const txt = (e) => String((e && (e.innerText || e.textContent)) || '').replace(/\s+/g, ' ').trim();
   const visible = (e) => !!(e && (e.offsetWidth || e.offsetHeight || e.getClientRects().length)) && getComputedStyle(e).visibility !== 'hidden';
   const essaiActif = () => GM_getValue('essai', 'oui') !== 'non';
-  let occupe = false, listeUrl = '', dernierStatuts = {};
+  let occupe = false, listeUrl = '', dernierStatuts = {}, ajaxN = 0;
 
   function appeler(action, data) {
     return new Promise((resolve, reject) => {
@@ -47,7 +47,7 @@
   // ---------- Lecture de la liste : on rejoue la requête que la page vient de faire (mêmes filtres que Nabi) ----------
   function accrocher() {
     const $ = W.jQuery || W.$; if (!$ || !$(document).ajaxComplete) return false;
-    $(document).ajaxComplete((e, xhr, s) => { try { if (/AjaxHandlerIndex/i.test(s && s.url || '') && (s.type || 'GET').toUpperCase() === 'GET') { listeUrl = s.url; GM_setValue('listeUrl', s.url); } } catch (x) { /* ignoré */ } });
+    $(document).ajaxComplete((e, xhr, s) => { try { if (/AjaxHandlerIndex/i.test(s && s.url || '') && (s.type || 'GET').toUpperCase() === 'GET') { ajaxN++; listeUrl = s.url; GM_setValue('listeUrl', s.url); } } catch (x) { /* ignoré */ } });
     return true;
   }
   function produitCacao() {
@@ -141,11 +141,69 @@
     return { etat: 'envoye', message: 'Confirmation cliquée : vérification sur la liste relue…' };
   }
 
+  // ---------- Préparation de la page par Isaiah : Produit CACAO, Status « A Valider », Afficher 100, Rechercher (comme le ferait Nabi) ----------
+  // Jamais de clic sur « Valider » ici : on ne fait que régler les filtres et lancer la recherche.
+  const sans = (x) => String(x || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
+  function controleDe(libelle) {
+    const re = new RegExp('^' + libelle, 'i');
+    const labs = [...document.querySelectorAll('label, th, td, span, div, strong, b, p')].filter((l) => visible(l) && txt(l).length < 30 && re.test(sans(txt(l))) && !l.querySelector('select, input, textarea, button'));
+    for (const l of labs) {
+      if (l.htmlFor) { const c = document.getElementById(l.htmlFor); if (c) return c; }
+      const n = l.nextElementSibling;
+      if (n) { const c = n.matches('select,input,textarea') ? n : n.querySelector('select,input:not([type=checkbox]),textarea'); if (c) return c; }
+      const bloc = l.closest('.form-group, .row, tr, div');
+      if (bloc) { const c = bloc.querySelector('select,input:not([type=checkbox]),textarea'); if (c) return c; }
+    }
+    return null;
+  }
+  function choisirOption(sel, re) {
+    const o = [...sel.options].filter((x) => re.test(sans(txt(x))));
+    if (o.length !== 1) return false;
+    sel.value = o[0].value;
+    try { const $ = W.jQuery || W.$; if ($) $(sel).val(o[0].value).trigger('change'); } catch (e) { /* ignoré */ }
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    return sel.options[sel.selectedIndex] === o[0];
+  }
+  const selects = () => [...document.querySelectorAll('select')].filter(visible);
+  const optionChoisie = (sel) => sans(txt(sel && sel.options[sel.selectedIndex] || {}));
+  async function diagnostic(pourquoi) {
+    const f = selects().slice(0, 14).map((s) => ({ id: s.id || '', name: s.name || '', choisi: optionChoisie(s), options: [...s.options].slice(0, 8).map((x) => txt(x)) }));
+    const b = [...document.querySelectorAll('button, input[type=button], input[type=submit], a.btn')].filter(visible).slice(0, 14).map((x) => (txt(x) || x.value || '').slice(0, 25));
+    try { await appeler('releve', { texte: 'PRÉPARATION ÉCHOUÉE · ' + pourquoi + ' · SELECTS: ' + JSON.stringify(f) + ' · BOUTONS: ' + JSON.stringify(b) }); } catch (e) { /* ignoré */ }
+  }
+  async function preparerPage(dit) {
+    dit('Isaiah règle les filtres…');
+    // 1. Produit = CACAO
+    let prod = controleDe('produit'); if (!prod || prod.tagName !== 'SELECT') prod = selects().find((s) => [...s.options].some((x) => /^cacao/i.test(txt(x)))) || null;
+    if (!prod) { await diagnostic('champ Produit introuvable'); throw new Error('Isaiah ne trouve pas le filtre Produit : diagnostic envoyé à ORIGEN. Règle-le à la main (CACAO) puis relance.'); }
+    if (!/^cacao/.test(optionChoisie(prod))) { if (!choisirOption(prod, /^cacao/)) { await diagnostic('option CACAO refusée'); throw new Error('Isaiah n’a pas pu choisir Produit = CACAO : diagnostic envoyé à ORIGEN.'); } await dodo(1200); }
+    // 2. Status = « A Valider » (sinon le bouton Valider reste grisé)
+    let stt = controleDe('stat(u|ut)s?'); if (!stt || stt.tagName !== 'SELECT') stt = selects().find((s) => [...s.options].some((x) => /^a\s*valider/.test(sans(txt(x))))) || null;
+    if (!stt) { await diagnostic('champ Status introuvable'); throw new Error('Isaiah ne trouve pas le filtre Status : diagnostic envoyé à ORIGEN. Règle-le à la main (A Valider) puis relance.'); }
+    if (!/^a\s*valider/.test(optionChoisie(stt))) { if (!choisirOption(stt, /^a\s*valider/)) { await diagnostic('option « A Valider » refusée'); throw new Error('Isaiah n’a pas pu choisir Status = « A Valider » : diagnostic envoyé à ORIGEN.'); } await dodo(500); }
+    // 3. Afficher 100 lignes (liste du tableau)
+    const lon = selects().find((s) => /length/i.test(s.name || '') || [...s.options].map((x) => txt(x)).join(',').replace(/\s/g, '').indexOf('10,') === 0 && [...s.options].some((x) => txt(x) === '100'));
+    if (lon && txt(lon.options[lon.selectedIndex] || {}) !== '100') choisirOption(lon, /^100$/);
+    // 4. Période : début au plus tard le 01/09/2026 (les pesées plus anciennes sans statut doivent apparaître)
+    const per = controleDe('periode'); const bloc = per && per.closest('.form-group, .row, tr, div');
+    const dates = bloc ? [...bloc.querySelectorAll('input[type=text], input:not([type])')].filter((x) => visible(x) && /^\d{2}\/\d{2}\/\d{4}$/.test(String(x.value || '').trim())) : [];
+    if (dates.length) { const [j, m, a] = dates[0].value.trim().split('/').map(Number); if (new Date(a, m - 1, j) > new Date(2026, 8, 1)) { dates[0].value = '01/09/2026'; try { const $ = W.jQuery || W.$; if ($) $(dates[0]).trigger('change'); } catch (e) { /* ignoré */ } dates[0].dispatchEvent(new Event('change', { bubbles: true })); } }
+    // 5. Rechercher, puis attendre que la liste soit rechargée
+    const br = [...document.querySelectorAll('button, input[type=button], input[type=submit], a.btn')].filter((b) => visible(b) && /^rechercher$/i.test((txt(b) || b.value || '').trim()) && !b.closest('.modal, [role=dialog], .ui-dialog'))[0];
+    if (!br) { await diagnostic('bouton Rechercher introuvable'); throw new Error('Isaiah ne trouve pas le bouton « Rechercher » : diagnostic envoyé à ORIGEN.'); }
+    const n0 = ajaxN; dit('Isaiah clique « Rechercher »…'); br.click();
+    const ok = await attendre(() => ajaxN > n0, 25000);
+    if (!ok) throw new Error('La recherche du SAIGIC n’a pas répondu en 25 s : rien fait.');
+    await dodo(1500);
+    if (!produitCacao() || !/^a\s*valider/.test(optionChoisie(stt))) { await diagnostic('filtres non pris après Rechercher'); throw new Error('Les filtres (CACAO, A Valider) ne sont pas restés après « Rechercher » : rien fait.'); }
+  }
+
   // ---------- Un tour ----------
   async function tour(manuel) {
     if (occupe) return; occupe = true; const etat = document.getElementById('sg-etat');
     const dit = (m) => { if (etat) etat.textContent = m; };
     try {
+      await preparerPage(dit);
       dit('Lecture de la liste…');
       let liste = await lireListe();
       const stat = {}; liste.forEach((l) => { stat[l.code] = l; });
@@ -201,12 +259,12 @@
     if (document.getElementById('origen-saigic')) return;
     const p = document.createElement('div'); p.id = 'origen-saigic';
     p.style.cssText = 'position:fixed;right:12px;bottom:12px;z-index:99999;width:460px;min-width:320px;max-width:95vw;max-height:90vh;overflow:auto;resize:both;background:#fff;border:2px solid #0E3B36;border-radius:10px;font:14px Arial;box-shadow:0 4px 18px rgba(0,0,0,.3)';
-    p.innerHTML = '<div style="background:#0E3B36;color:#fff;padding:7px 10px;font-weight:bold">Robot SAIGIC · pesées <small>v' + VERSION + '</small> <small style="font-weight:normal;opacity:.7">(glisse pour déplacer · coin bas-droit = agrandir)</small></div><div style="padding:12px">'
+    p.innerHTML = '<div style="background:#0E3B36;color:#fff;padding:7px 10px;font-weight:bold">Isaiah · robot SAIGIC <small>v' + VERSION + '</small> <small style="font-weight:normal;opacity:.7">(glisse pour déplacer · coin bas-droit = agrandir)</small></div><div style="padding:12px">'
       + '<input id="sg-token" placeholder="Code de liaison (ORIGEN › Déclaration › Saisie OBC › 🔑)" style="display:none;width:100%;box-sizing:border-box;border:1px solid #bbb;border-radius:5px;padding:8px;font-size:13px;margin-bottom:8px">'
       + '<button id="sg-go" style="width:100%;background:#1F6E5C;color:#fff;border:0;border-radius:6px;padding:10px;font-size:14px;cursor:pointer;font-weight:bold;margin-bottom:8px">Lire et exécuter maintenant</button>'
       + '<label style="display:block;margin-bottom:3px"><input type="checkbox" id="sg-tours"> 🔄 Tours automatiques toutes les 5 min</label>'
       + '<label style="display:block;margin-bottom:5px"><input type="checkbox" id="sg-essai"> 🧪 Essai à blanc (ne confirme rien)</label>'
-      + '<div style="font-size:12px;color:#5B6B68;margin-bottom:6px">Sur le SAIGIC : Produit CACAO, Status « A Valider », Afficher 100, puis Rechercher.</div><div id="sg-etat" style="color:#333;font-size:13px;line-height:1.4;max-height:40vh;overflow:auto;white-space:normal;word-break:break-word">En attente.</div></div>';
+      + '<div style="font-size:12px;color:#5B6B68;margin-bottom:6px">Isaiah règle seul les filtres (Produit CACAO, Status « A Valider », 100 lignes) et clique « Rechercher » à chaque tour : il suffit de laisser cette page ouverte.</div><div id="sg-etat" style="color:#333;font-size:13px;line-height:1.4;max-height:40vh;overflow:auto;white-space:normal;word-break:break-word">En attente.</div></div>';
     document.body.appendChild(p); rendreDeplacable(p);
     const cT = p.querySelector('#sg-tours'), cE = p.querySelector('#sg-essai'), tok = p.querySelector('#sg-token');
     cT.checked = GM_getValue('tours', 'non') === 'oui'; cE.checked = essaiActif();
