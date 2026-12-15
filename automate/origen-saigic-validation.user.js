@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Robot SAIGIC — validation des pesées (ORIGEN)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.4.0
+// @version      0.4.1
 // @description  Isaiah : prépare seul la page (Produit CACAO, Status A Valider, 100 lignes, Rechercher), lit la liste « Validation des pesées par exportateur » du SAIGIC, l'envoie à ORIGEN, et n'approuve / ne conteste QUE les pesées que Nabi a cochées dans ORIGEN (Déclaration › Pesées SAIGIC). Essai à blanc par défaut.
 // @author       ECORIGINE — ORIGEN
 // @match        https://www.conseilcafecacao.ci:8088/Pesee/ValidationExportateur*
@@ -22,7 +22,7 @@
 //  - en mode réel il refuse dès qu'un élément de la fenêtre est ambigu, et vérifie sur la liste relue que le statut a bien changé.
 (function () {
   'use strict';
-  const VERSION = '0.4.0';
+  const VERSION = '0.4.1';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/saigic-validation';
   const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
   const dodo = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -171,24 +171,23 @@
     const b = [...document.querySelectorAll('button, input[type=button], input[type=submit], a.btn')].filter(visible).slice(0, 14).map((x) => (txt(x) || x.value || '').slice(0, 25));
     try { await appeler('releve', { texte: 'PRÉPARATION ÉCHOUÉE · ' + pourquoi + ' · SELECTS: ' + JSON.stringify(f) + ' · BOUTONS: ' + JSON.stringify(b) }); } catch (e) { /* ignoré */ }
   }
+  // Sur le vrai SAIGIC (vérifié le 15/12) : Produit = liste CAFE/CACAO (Prdt_Id), Status = liste contenant « A Valider » (le libellé « Status » est collé à la liste Acceptation : on ne s'y fie pas),
+  // Période = case + deux dates jj/mm/aaaa, Afficher = liste « tblPesees_length » (10, 20, 50, 100).
   async function preparerPage(dit) {
     dit('Isaiah règle les filtres…');
-    // 1. Produit = CACAO
-    let prod = controleDe('produit'); if (!prod || prod.tagName !== 'SELECT') prod = selects().find((s) => [...s.options].some((x) => /^cacao/i.test(txt(x)))) || null;
-    if (!prod) { await diagnostic('champ Produit introuvable'); throw new Error('Isaiah ne trouve pas le filtre Produit : diagnostic envoyé à ORIGEN. Règle-le à la main (CACAO) puis relance.'); }
-    if (!/^cacao/.test(optionChoisie(prod))) { if (!choisirOption(prod, /^cacao/)) { await diagnostic('option CACAO refusée'); throw new Error('Isaiah n’a pas pu choisir Produit = CACAO : diagnostic envoyé à ORIGEN.'); } await dodo(1200); }
-    // 2. Status = « A Valider » (sinon le bouton Valider reste grisé)
-    let stt = controleDe('stat(u|ut)s?'); if (!stt || stt.tagName !== 'SELECT') stt = selects().find((s) => [...s.options].some((x) => /^a\s*valider/.test(sans(txt(x))))) || null;
-    if (!stt) { await diagnostic('champ Status introuvable'); throw new Error('Isaiah ne trouve pas le filtre Status : diagnostic envoyé à ORIGEN. Règle-le à la main (A Valider) puis relance.'); }
+    const aOpt = (s, re) => [...s.options].some((x) => re.test(sans(txt(x))));
+    const prod = selects().find((s) => aOpt(s, /^cacao$/) && aOpt(s, /^cafe$/));
+    if (!prod) { await diagnostic('liste Produit (CAFE/CACAO) introuvable'); throw new Error('Isaiah ne trouve pas le filtre Produit : diagnostic envoyé à ORIGEN.'); }
+    if (!/^cacao/.test(optionChoisie(prod))) { if (!choisirOption(prod, /^cacao$/)) { await diagnostic('option CACAO refusée'); throw new Error('Isaiah n’a pas pu choisir Produit = CACAO : diagnostic envoyé à ORIGEN.'); } await dodo(1200); }
+    const stt = selects().find((s) => aOpt(s, /^a\s*valider/));
+    if (!stt) { await diagnostic('liste Status (A Valider) introuvable'); throw new Error('Isaiah ne trouve pas le filtre Status : diagnostic envoyé à ORIGEN.'); }
     if (!/^a\s*valider/.test(optionChoisie(stt))) { if (!choisirOption(stt, /^a\s*valider/)) { await diagnostic('option « A Valider » refusée'); throw new Error('Isaiah n’a pas pu choisir Status = « A Valider » : diagnostic envoyé à ORIGEN.'); } await dodo(500); }
-    // 3. Afficher 100 lignes (liste du tableau)
-    const lon = selects().find((s) => /length/i.test(s.name || '') || [...s.options].map((x) => txt(x)).join(',').replace(/\s/g, '').indexOf('10,') === 0 && [...s.options].some((x) => txt(x) === '100'));
-    if (lon && txt(lon.options[lon.selectedIndex] || {}) !== '100') choisirOption(lon, /^100$/);
-    // 4. Période : début au plus tard le 01/09/2026 (les pesées plus anciennes sans statut doivent apparaître)
-    const per = controleDe('periode'); const bloc = per && per.closest('.form-group, .row, tr, div');
-    const dates = bloc ? [...bloc.querySelectorAll('input[type=text], input:not([type])')].filter((x) => visible(x) && /^\d{2}\/\d{2}\/\d{4}$/.test(String(x.value || '').trim())) : [];
+    const lon = selects().find((s) => /length/i.test(s.name || '') && [...s.options].some((x) => txt(x) === '100'));
+    if (lon && txt(lon.options[lon.selectedIndex] || {}) !== '100') { choisirOption(lon, /^100$/); await dodo(500); }
+    // Période : case cochée et début au plus tard le 01/09/2026
+    const caseP = document.getElementById('optPeriode'); if (caseP && !caseP.checked) caseP.click();
+    const dates = [...document.querySelectorAll('input[type=text], input:not([type])')].filter((x) => visible(x) && /^\d{2}\/\d{2}\/\d{4}$/.test(String(x.value || '').trim()));
     if (dates.length) { const [j, m, a] = dates[0].value.trim().split('/').map(Number); if (new Date(a, m - 1, j) > new Date(2026, 8, 1)) { dates[0].value = '01/09/2026'; try { const $ = W.jQuery || W.$; if ($) $(dates[0]).trigger('change'); } catch (e) { /* ignoré */ } dates[0].dispatchEvent(new Event('change', { bubbles: true })); } }
-    // 5. Rechercher, puis attendre que la liste soit rechargée
     const br = [...document.querySelectorAll('button, input[type=button], input[type=submit], a.btn')].filter((b) => visible(b) && /^rechercher$/i.test((txt(b) || b.value || '').trim()) && !b.closest('.modal, [role=dialog], .ui-dialog'))[0];
     if (!br) { await diagnostic('bouton Rechercher introuvable'); throw new Error('Isaiah ne trouve pas le bouton « Rechercher » : diagnostic envoyé à ORIGEN.'); }
     const n0 = ajaxN; dit('Isaiah clique « Rechercher »…'); br.click();
