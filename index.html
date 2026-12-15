@@ -6091,7 +6091,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-15-944';
+const APP_VERSION = '2026-12-15-945';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -10979,71 +10979,33 @@ function impBicDemandes(trait){
 }
 async function impExporterTraitant(){
   const sel = document.getElementById('imp-traitant'), choix = sel ? sel.value : '';
-  const liste = choix==='*' ? impTraitants() : [choix];
-  if (!choix){ showToast('Choisis un traitant.'); return; }
+  if (!choix){ showToast('Choisis d\'abord le client.'); return; }
+  const tous = choix==='*', clients = tous ? impTraitants() : [choix];
+  const parAnnee = {}; let total = 0;
+  IMPOTS_ANNEES.forEach(a=>{ parAnnee[a] = []; });
+  clients.forEach(t=>impBicDemandes(t).forEach(r=>{ parAnnee[r.annee].push(Object.assign({ client:t }, r)); total++; }));
+  if (!total){ showToast('Aucun BIC à demander'+(tous?'.':' à '+choix+'.'), 'success'); return; }
   let ExcelJS; try{ ExcelJS = await qcChargerExcelJS(); }catch(e){ showToast('Impossible de préparer le classeur : '+e.message, 'error'); return; }
   const wb = new ExcelJS.Workbook(); wb.creator = 'ORIGEN · ECORIGINE'; wb.created = new Date();
   const F = o=>Object.assign({name:'Arial',size:10}, o||{}), VERT = 'FF15493B', bord = { style:'thin', color:{argb:'FFBBBBBB'} }, cadre = { top:bord, bottom:bord, left:bord, right:bord };
-  let nb = 0, vides = [];
-  liste.forEach(t=>{
-    const R = impBicDemandes(t);
-    if (!R.length){ vides.push(t); return; }
-    nb++;
-    const ws = wb.addWorksheet(String(t).replace(/[\\\/\?\*\[\]:]/g,' ').slice(0,31));
-    ws.columns = [{width:14},{width:40},{width:12},{width:20},{width:20},{width:34}];
-    ws.getCell('A1').value = 'ECORIGINE SA : demande des attestations de suspension du BIC'; ws.getCell('A1').font = F({size:13,bold:true,color:{argb:VERT}});
-    ws.getCell('A2').value = 'Traitant : '+t+' · '+R.length+' attestation(s) demandée(s) · établi le '+new Date().toLocaleDateString('fr-FR'); ws.getCell('A2').font = F({italic:true});
-    ws.getCell('A3').value = 'Pour chaque coopérative et chaque année de livraison ci-dessous, merci de nous transmettre l\'attestation de suspension du BIC de l\'année indiquée.'; ws.getCell('A3').font = F();
-    const H = ws.getRow(5); ['Code coopérative','Coopérative','Année du BIC','Volume livré par '+t+' (kg)','Date d\'envoi de l\'attestation','Remarque'].forEach((h,k)=>{ const c = H.getCell(k+1); c.value = h; c.font = F({bold:true,color:{argb:'FFFFFFFF'}}); c.fill = { type:'pattern', pattern:'solid', fgColor:{argb:VERT} }; c.alignment = { wrapText:true, vertical:'middle', horizontal:'center' }; c.border = cadre; });
+  const libClient = tous ? 'tous les clients' : choix;
+  IMPOTS_ANNEES.forEach(a=>{
+    const R = parAnnee[a].sort((x,y)=>String(x.client).localeCompare(String(y.client),'fr') || String(x.nom).localeCompare(String(y.nom),'fr'));
+    const ws = wb.addWorksheet('BIC '+a);
+    const cols = (tous ? ['Client'] : []).concat(['Code coopérative','Coopérative','Année du BIC','Volume livré '+a+' (kg)','Date d\'envoi de l\'attestation','Remarque']);
+    const k0 = tous ? 1 : 0, kVol = k0+3;
+    ws.columns = (tous ? [{width:16}] : []).concat([{width:14},{width:40},{width:12},{width:20},{width:22},{width:34}]);
+    ws.getCell('A1').value = 'ECORIGINE SA : demande des attestations de suspension du BIC '+a; ws.getCell('A1').font = F({size:13,bold:true,color:{argb:VERT}});
+    ws.getCell('A2').value = 'Client : '+libClient+' · '+R.length+' attestation(s) demandée(s) pour l\'année '+a+' · établi le '+new Date().toLocaleDateString('fr-FR'); ws.getCell('A2').font = F({italic:true});
+    ws.getCell('A3').value = R.length ? 'Pour chaque coopérative ci-dessous, merci de nous transmettre l\'attestation de suspension du BIC de l\'année '+a+'.' : 'Aucune attestation à demander pour cette année.'; ws.getCell('A3').font = F();
+    const H = ws.getRow(5); cols.forEach((h,k)=>{ const c = H.getCell(k+1); c.value = h; c.font = F({bold:true,color:{argb:'FFFFFFFF'}}); c.fill = { type:'pattern', pattern:'solid', fgColor:{argb:VERT} }; c.alignment = { wrapText:true, vertical:'middle', horizontal:'center' }; c.border = cadre; });
     H.height = 32;
-    R.forEach((r,k)=>{ const row = ws.getRow(6+k); [r.code,r.nom,r.annee,r.kg,'',''].forEach((v,j)=>{ const c = row.getCell(j+1); c.value = v; c.font = F(); c.border = cadre; if (j===3) c.numFmt = '#,##0'; if (j===2) c.alignment = { horizontal:'center' }; }); });
-    const tr = ws.getRow(6+R.length); tr.getCell(2).value = 'TOTAL'; tr.getCell(4).value = { formula:'SUM(D6:D'+(5+R.length)+')', result:R.reduce((a,r)=>a+r.kg,0) }; tr.getCell(4).numFmt = '#,##0';
-    [2,4].forEach(j=>{ tr.getCell(j).font = F({bold:true}); });
+    R.forEach((r,k)=>{ const row = ws.getRow(6+k); (tous ? [r.client] : []).concat([r.code,r.nom,r.annee,r.kg,'','']).forEach((v,j)=>{ const c = row.getCell(j+1); c.value = v; c.font = F(); c.border = cadre; if (j===kVol) c.numFmt = '#,##0'; if (j===k0+2) c.alignment = { horizontal:'center' }; }); });
+    if (R.length){ const tr = ws.getRow(6+R.length), L = String.fromCharCode(65+kVol); tr.getCell(k0+2).value = 'TOTAL'; tr.getCell(kVol+1).value = { formula:'SUM('+L+'6:'+L+(5+R.length)+')', result:R.reduce((x,r)=>x+r.kg,0) }; tr.getCell(kVol+1).numFmt = '#,##0'; [k0+2,kVol+1].forEach(j=>{ tr.getCell(j).font = F({bold:true}); }); }
     ws.views = [{ state:'frozen', ySplit:5 }];
   });
-  if (!nb){ showToast('Aucun BIC à demander à '+(choix==='*'?'aucun traitant':choix)+'.', 'success'); return; }
   const buf = await wb.xlsx.writeBuffer();
-  telechargerBlob(new Blob([buf], { type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), 'Demande_BIC_'+(choix==='*'?'tous_traitants':assainirNomFichier(choix).replace(/\s+/g,'_'))+'_'+aujourdhuiIso()+'.xlsx');
-  if (vides.length) showToast('Aucun BIC à demander à : '+vides.join(', ')+'.', 'success');
-}
-
-// ---- Primes : lignes ajoutées à la main (année + coopérative + montants), gardées dans le même fichier de suivi
-function impP(){
-  const D = {}; Object.keys(IMPOTS_PRIMES).forEach(y=>{ D[y] = IMPOTS_PRIMES[y].slice(); });
-  ((state.impSuivi && state.impSuivi.primes) || []).forEach(p=>{ const y = String(p.annee), att = Number(p.attendue)||0, pay = Number(p.payee)||0;
-    (D[y] = D[y] || []).push({ c:p.cooperative, t:'', kg:Number(p.volume_kg)||0, att, pay, rest:Math.max(0, att-pay), rem:p.remarque||'', src:p.source||'Ajout manuel', dos:'', _id:p.id }); });
-  return D;
-}
-function impPrimeOuvrir(id){
-  const p = id ? ((state.impSuivi && state.impSuivi.primes) || []).find(x=>x.id===id) : null;
-  openModal('impPrime', p ? Object.assign({}, p) : { annee:Number(state.impAnnee)||2024 });
-}
-function renderImpPrimeModal(m){
-  const pl = m.payload, f = (lib, nom, type, val, extra)=>'<label class="field">'+lib+'<input type="'+type+'" name="'+nom+'" value="'+esc(val==null?'':val)+'"'+(extra||'')+'></label>';
-  const g = (...c)=>'<div style="display:grid;grid-template-columns:repeat('+c.length+',1fr);gap:0 12px">'+c.join('')+'</div>';
-  const annees = [2022,2023,2024,2025,2026].map(a=>'<option value="'+a+'"'+(Number(pl.annee)===a?' selected':'')+'>'+a+'</option>').join('');
-  const noms = Array.from(new Set((state.cooperatives||[]).map(c=>c.nom).filter(Boolean))).sort((a,b)=>a.localeCompare(b,'fr'));
-  return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal wide"><h3>'+(pl.id?'Modifier la prime':'Ajouter une prime')+'</h3><div id="modal-fields">'
-    + g('<label class="field">Année de livraison<select name="ip_annee">'+annees+'</select></label>', '<label class="field">Coopérative<input type="text" name="ip_coop" list="ip-coops" value="'+esc(pl.cooperative||'')+'" placeholder="Choisir ou écrire le nom" autocomplete="off"></label><datalist id="ip-coops">'+noms.map(n=>'<option value="'+esc(n)+'">').join('')+'</datalist>')
-    + g(f('Volume livré (kg)','ip_kg','number',pl.volume_kg,' min="0" step="1"'), f('Prime attendue (FCFA)','ip_att','number',pl.attendue,' min="0" step="1"'), f('Prime payée (FCFA)','ip_pay','number',pl.payee,' min="0" step="1"'))
-    + g(f('Source de la pièce (Sucden, Touton, ECORIGINE…)','ip_src','text',pl.source), f('Remarque (n° de chèque, date…)','ip_rem','text',pl.remarque))
-    + '<div class="hint">Le reste à payer se calcule tout seul : attendue moins payée.</div>'
-    + '</div><div class="actions"><button class="btn" onclick="closeModal()">Annuler</button><button class="btn btn-primary" onclick="impPrimeEnregistrer()">Enregistrer</button></div></div></div>';
-}
-async function impPrimeEnregistrer(){
-  const pl = state.modal && state.modal.type==='impPrime' ? state.modal.payload : null; if (!pl) return;
-  const coop = fv('ip_coop').trim(); if (!coop){ showToast('Indique la coopérative.'); return; }
-  const att = Number(fv('ip_att')||0), pay = Number(fv('ip_pay')||0);
-  if (!att && !pay){ showToast('Indique la prime attendue ou la prime payée.'); return; }
-  state.impSuivi = state.impSuivi || { coops:{} }; state.impSuivi.primes = state.impSuivi.primes || [];
-  const ligne = { id:pl.id || genId('prime'), annee:Number(fv('ip_annee')), cooperative:coop, volume_kg:Number(fv('ip_kg')||0), attendue:att, payee:pay, source:fv('ip_src').trim(), remarque:fv('ip_rem').trim(), maj:new Date().toISOString(), par:(state.user && state.user.email)||'' };
-  const k = state.impSuivi.primes.findIndex(x=>x.id===ligne.id); if (k>=0) state.impSuivi.primes[k] = ligne; else state.impSuivi.primes.push(ligne);
-  state.impAnnee = String(ligne.annee);
-  await impSauver(); closeModal(); render(); showToast('Prime enregistrée.', 'success');
-}
-function impPrimeSupprimer(id){
-  const p = ((state.impSuivi && state.impSuivi.primes) || []).find(x=>x.id===id); if (!p) return;
-  askConfirm('Supprimer la prime de '+p.cooperative+' ('+p.annee+') ?', async ()=>{ state.impSuivi.primes = state.impSuivi.primes.filter(x=>x.id!==id); await impSauver(); render(); showToast('Prime supprimée.', 'success'); });
+  telechargerBlob(new Blob([buf], { type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), 'Demande_BIC_'+(tous?'tous_les_clients':assainirNomFichier(choix).replace(/\s+/g,'_'))+'_'+aujourdhuiIso()+'.xlsx');
 }
 function impFiltrer(v){ state.impQ = v; const q = String(v||'').toLowerCase(); document.querySelectorAll('#imp-bic-tbl tbody tr').forEach(tr=>{ tr.style.display = (!q || (tr.getAttribute('data-q')||'').indexOf(q)>=0) ? '' : 'none'; }); }
 function impSetFiltre(k, v){ state['imp'+k] = v; render(); }
@@ -11141,7 +11103,7 @@ function impVueBic(){
     + '<span style="width:8px"></span>'+['toutes'].concat(IMPOTS_ANNEES.map(String)).map(a=>'<button class="imp-chip'+(an===a?' active':'')+'" onclick="impSetFiltre(\'A\',\''+a+'\')">'+(a==='toutes'?'Toutes les années':a)+'</button>').join('')
     + '</div>';
   h += '<input type="search" class="bd-q" placeholder="Rechercher une coopérative, un code ou un client…" value="'+esc(state.impQ||'')+'" oninput="impFiltrer(this.value)" autocomplete="off">';
-  h += '<div class="imp-barre" style="background:var(--surface-2);border:1px solid var(--border);border-radius:12px;padding:12px"><b style="font-size:13px">Demander les BIC à un traitant</b><select id="imp-traitant" class="imp-sel" style="max-width:220px"><option value="*">Tous (un onglet par traitant)</option>'+impTraitants().map(t=>'<option value="'+esc(t)+'">'+esc(t)+' ('+impBicDemandes(t).length+' à demander)</option>').join('')+'</select><button class="btn btn-primary btn-compact" onclick="impExporterTraitant()">⬇ Fichier Excel de demande</button><span style="font-size:12px;color:var(--ink-soft)">Liste des coopératives et années dont le BIC manque, à envoyer au traitant.</span></div>';
+  h += '<div class="imp-barre" style="background:var(--surface-2);border:1px solid var(--border);border-radius:12px;padding:12px"><b style="font-size:13px">Demander les BIC à un client</b><select id="imp-traitant" class="imp-sel" style="max-width:220px"><option value="">— Choisir le client —</option>'+impTraitants().map(t=>'<option value="'+esc(t)+'">'+esc(t)+' ('+impBicDemandes(t).length+' à demander)</option>').join('')+'<option value="*">Tous les clients</option></select><button class="btn btn-primary btn-compact" onclick="impExporterTraitant()">⬇ Fichier Excel de demande</button><span style="font-size:12px;color:var(--ink-soft)">Le fichier se remplit tout seul avec les coopératives du client dont le BIC manque : un onglet par année (2023, 2024, 2025).</span></div>';
   h += '<div style="font-size:12px;color:var(--ink-soft);margin:0 0 8px">'+L.length+' ligne(s). Une ligne = une coopérative livrant une année (année de la pesée). Le statut se règle ici et est enregistré.</div>';
   h += '<div class="achats-defile"><table class="tbl-fiches imp-tbl" id="imp-bic-tbl"><thead><tr><th>Coopérative</th><th>Année</th><th>Client(s)</th><th class="num">Volume (kg)</th><th>BIC</th><th>Fichier BIC</th></tr></thead><tbody>'
     + L.map(l=>{ const e = (state.impSuivi && state.impSuivi.coops && state.impSuivi.coops[l.b.code]) || {}, cls = l.st==='Oui'?'oui':l.st==='Non'?'non':l.st==='Fichier sans année'?'sans':'';
