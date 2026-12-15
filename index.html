@@ -6091,7 +6091,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-15-943';
+const APP_VERSION = '2026-12-15-944';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -11006,6 +11006,45 @@ async function impExporterTraitant(){
   telechargerBlob(new Blob([buf], { type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), 'Demande_BIC_'+(choix==='*'?'tous_traitants':assainirNomFichier(choix).replace(/\s+/g,'_'))+'_'+aujourdhuiIso()+'.xlsx');
   if (vides.length) showToast('Aucun BIC à demander à : '+vides.join(', ')+'.', 'success');
 }
+
+// ---- Primes : lignes ajoutées à la main (année + coopérative + montants), gardées dans le même fichier de suivi
+function impP(){
+  const D = {}; Object.keys(IMPOTS_PRIMES).forEach(y=>{ D[y] = IMPOTS_PRIMES[y].slice(); });
+  ((state.impSuivi && state.impSuivi.primes) || []).forEach(p=>{ const y = String(p.annee), att = Number(p.attendue)||0, pay = Number(p.payee)||0;
+    (D[y] = D[y] || []).push({ c:p.cooperative, t:'', kg:Number(p.volume_kg)||0, att, pay, rest:Math.max(0, att-pay), rem:p.remarque||'', src:p.source||'Ajout manuel', dos:'', _id:p.id }); });
+  return D;
+}
+function impPrimeOuvrir(id){
+  const p = id ? ((state.impSuivi && state.impSuivi.primes) || []).find(x=>x.id===id) : null;
+  openModal('impPrime', p ? Object.assign({}, p) : { annee:Number(state.impAnnee)||2024 });
+}
+function renderImpPrimeModal(m){
+  const pl = m.payload, f = (lib, nom, type, val, extra)=>'<label class="field">'+lib+'<input type="'+type+'" name="'+nom+'" value="'+esc(val==null?'':val)+'"'+(extra||'')+'></label>';
+  const g = (...c)=>'<div style="display:grid;grid-template-columns:repeat('+c.length+',1fr);gap:0 12px">'+c.join('')+'</div>';
+  const annees = [2022,2023,2024,2025,2026].map(a=>'<option value="'+a+'"'+(Number(pl.annee)===a?' selected':'')+'>'+a+'</option>').join('');
+  const noms = Array.from(new Set((state.cooperatives||[]).map(c=>c.nom).filter(Boolean))).sort((a,b)=>a.localeCompare(b,'fr'));
+  return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal wide"><h3>'+(pl.id?'Modifier la prime':'Ajouter une prime')+'</h3><div id="modal-fields">'
+    + g('<label class="field">Année de livraison<select name="ip_annee">'+annees+'</select></label>', '<label class="field">Coopérative<input type="text" name="ip_coop" list="ip-coops" value="'+esc(pl.cooperative||'')+'" placeholder="Choisir ou écrire le nom" autocomplete="off"></label><datalist id="ip-coops">'+noms.map(n=>'<option value="'+esc(n)+'">').join('')+'</datalist>')
+    + g(f('Volume livré (kg)','ip_kg','number',pl.volume_kg,' min="0" step="1"'), f('Prime attendue (FCFA)','ip_att','number',pl.attendue,' min="0" step="1"'), f('Prime payée (FCFA)','ip_pay','number',pl.payee,' min="0" step="1"'))
+    + g(f('Source de la pièce (Sucden, Touton, ECORIGINE…)','ip_src','text',pl.source), f('Remarque (n° de chèque, date…)','ip_rem','text',pl.remarque))
+    + '<div class="hint">Le reste à payer se calcule tout seul : attendue moins payée.</div>'
+    + '</div><div class="actions"><button class="btn" onclick="closeModal()">Annuler</button><button class="btn btn-primary" onclick="impPrimeEnregistrer()">Enregistrer</button></div></div></div>';
+}
+async function impPrimeEnregistrer(){
+  const pl = state.modal && state.modal.type==='impPrime' ? state.modal.payload : null; if (!pl) return;
+  const coop = fv('ip_coop').trim(); if (!coop){ showToast('Indique la coopérative.'); return; }
+  const att = Number(fv('ip_att')||0), pay = Number(fv('ip_pay')||0);
+  if (!att && !pay){ showToast('Indique la prime attendue ou la prime payée.'); return; }
+  state.impSuivi = state.impSuivi || { coops:{} }; state.impSuivi.primes = state.impSuivi.primes || [];
+  const ligne = { id:pl.id || genId('prime'), annee:Number(fv('ip_annee')), cooperative:coop, volume_kg:Number(fv('ip_kg')||0), attendue:att, payee:pay, source:fv('ip_src').trim(), remarque:fv('ip_rem').trim(), maj:new Date().toISOString(), par:(state.user && state.user.email)||'' };
+  const k = state.impSuivi.primes.findIndex(x=>x.id===ligne.id); if (k>=0) state.impSuivi.primes[k] = ligne; else state.impSuivi.primes.push(ligne);
+  state.impAnnee = String(ligne.annee);
+  await impSauver(); closeModal(); render(); showToast('Prime enregistrée.', 'success');
+}
+function impPrimeSupprimer(id){
+  const p = ((state.impSuivi && state.impSuivi.primes) || []).find(x=>x.id===id); if (!p) return;
+  askConfirm('Supprimer la prime de '+p.cooperative+' ('+p.annee+') ?', async ()=>{ state.impSuivi.primes = state.impSuivi.primes.filter(x=>x.id!==id); await impSauver(); render(); showToast('Prime supprimée.', 'success'); });
+}
 function impFiltrer(v){ state.impQ = v; const q = String(v||'').toLowerCase(); document.querySelectorAll('#imp-bic-tbl tbody tr').forEach(tr=>{ tr.style.display = (!q || (tr.getAttribute('data-q')||'').indexOf(q)>=0) ? '' : 'none'; }); }
 function impSetFiltre(k, v){ state['imp'+k] = v; render(); }
 // ---- Calculs
@@ -11022,8 +11061,8 @@ function impBicStats(){
 }
 function impPrimesTot(){
   const t = { att:0, pay:0, rest:0, kg:0, par:{} };
-  Object.keys(IMPOTS_PRIMES).forEach(y=>{ const p = { att:0, pay:0, rest:0, kg:0, n:IMPOTS_PRIMES[y].length };
-    IMPOTS_PRIMES[y].forEach(r=>{ p.att += r.att; p.pay += r.pay; p.rest += r.rest; p.kg += r.kg||0; });
+  Object.keys(impP()).forEach(y=>{ const p = { att:0, pay:0, rest:0, kg:0, n:impP()[y].length };
+    impP()[y].forEach(r=>{ p.att += r.att; p.pay += r.pay; p.rest += r.rest; p.kg += r.kg||0; });
     t.par[y] = p; t.att += p.att; t.pay += p.pay; t.rest += p.rest; t.kg += p.kg; });
   return t;
 }
@@ -11033,13 +11072,13 @@ function renderFinImpots(){
   if (!state.impSuiviCharge && !state.impSuiviEnCours){ state.impSuiviEnCours = true; setTimeout(()=>{ impChargerSuivi(); }, 0); }
   const v = impSousVue();
   const onglets = [['synthese','Synthèse'],['primes','Primes de certification'],['bic','BIC']];
-  let html = '<div class="panel"><div class="panel-head"><div><h2 style="margin:0">Impôts : éléments à justifier</h2>'
+  let html = '<div class="panel"><div class="panel-head" style="padding:20px 28px"><div><h2 style="margin:0">Impôts : éléments à justifier</h2>'
     + '<div style="font-size:13px;color:var(--ink-soft);margin-top:4px">Suivi du contrôle fiscal : preuve du paiement des primes de certification aux coopératives et attestations de suspension du BIC. Données du 15/12/2026.</div></div>'
     + '<div class="row-actions"><span id="imp-etat" style="font-size:12px;color:var(--ink-soft)">'+esc(state.impEtat||'')+'</span>'
     + '<button class="btn btn-ghost btn-compact" onclick="impExporter()">⬇ Exporter en Excel</button></div></div>'
-    + '<div class="oc-subtabs" style="margin:12px 0 16px">'+onglets.map(([k,l])=>'<button class="'+(v===k?'active':'')+'" onclick="impSetVue(\''+k+'\')">'+l+'</button>').join('')+'</div>'
+    + '<div style="padding:20px 28px 28px"><div class="oc-subtabs" style="margin:0 0 16px">'+onglets.map(([k,l])=>'<button class="'+(v===k?'active':'')+'" onclick="impSetVue(\''+k+'\')">'+l+'</button>').join('')+'</div>'
     + (v==='primes' ? impVuePrimes() : v==='bic' ? impVueBic() : impVueSynthese())
-    + '</div>';
+    + '</div></div>';
   return html;
 }
 function impVueSynthese(){
@@ -11074,15 +11113,16 @@ function impVueSynthese(){
   return h;
 }
 function impVuePrimes(){
-  const ann = Object.keys(IMPOTS_PRIMES).sort(), y = state.impAnnee && IMPOTS_PRIMES[state.impAnnee] ? state.impAnnee : ann[ann.length-1];
-  const R = IMPOTS_PRIMES[y].slice().sort((a,b)=>b.att-a.att);
+  const ann = Object.keys(impP()).sort(), y = state.impAnnee && impP()[state.impAnnee] ? state.impAnnee : ann[ann.length-1];
+  const R = impP()[y].slice().sort((a,b)=>b.att-a.att);
   const p = impPrimesTot().par[y];
   let h = '<div class="imp-barre">'+ann.map(a=>'<button class="imp-chip'+(a===y?' active':'')+'" onclick="impSetFiltre(\'Annee\',\''+a+'\')">'+a+'</button>').join('')
-    + '<input type="search" placeholder="Chercher une coopérative…" oninput="impFiltrerPrimes(this.value)" style="flex:1;min-width:200px;max-width:340px"></div>';
-  h += '<div class="imp-kpis">'+impKpi(impNb(p.att)+' F','Prime attendue '+y,p.n+' coopératives · '+impNb(p.kg/1000)+' t')+impKpi(impNb(p.pay)+' F','Prime payée',impPct(p.pay,p.att)+' % de l\'attendu','ok',impPct(p.pay,p.att))+impKpi(impNb(p.rest)+' F','Reste à payer',p.rest>0?'à obtenir de Sucden':'tout est payé',p.rest>0?'alerte':'ok')+'</div>';
-  h += '<div class="achats-defile"><table class="tbl-fiches imp-tbl" id="imp-primes-tbl"><thead><tr><th>Coopérative</th><th class="num">Volume (kg)</th><th class="num">Attendue (F)</th><th class="num">Payée (F)</th><th class="num">Reste (F)</th><th>Source des pièces</th><th>Dossier d\'attestations</th></tr></thead><tbody>'
-    + R.map(r=>'<tr data-q="'+esc(String(r.c).toLowerCase())+'"><td><b>'+esc(r.c)+'</b>'+(r.rem?'<div style="font-size:12px;color:var(--ink-soft)">'+esc(r.rem)+'</div>':'')+'</td><td class="num">'+impNb(r.kg)+'</td><td class="num">'+impNb(r.att)+'</td><td class="num">'+impNb(r.pay)+'</td><td class="num">'+(r.rest>0?'<span class="badge warn">'+impNb(r.rest)+'</span>':'<span class="badge ok">soldé</span>')+'</td><td>'+esc(r.src||'')+'</td><td style="font-size:12px;color:var(--ink-soft)">'+esc(r.dos||'')+'</td></tr>').join('')
-    + '<tr class="tot"><td>Total '+y+'</td><td class="num">'+impNb(p.kg)+'</td><td class="num">'+impNb(p.att)+'</td><td class="num">'+impNb(p.pay)+'</td><td class="num">'+impNb(p.rest)+'</td><td></td><td></td></tr></tbody></table></div>'
+    + '<span style="flex:1"></span><button class="btn btn-primary btn-compact" onclick="impPrimeOuvrir()">+ Ajouter une prime</button></div>'
+    + '<input type="search" class="bd-q" placeholder="Rechercher une coopérative…" oninput="impFiltrerPrimes(this.value)" autocomplete="off">';
+  h += '<div class="imp-kpis">'+impKpi(impNb(p.att)+' F','Prime attendue '+y,p.n+(p.n>1?' coopératives':' coopérative')+' · '+impNb(p.kg/1000)+' t')+impKpi(impNb(p.pay)+' F','Prime payée',impPct(p.pay,p.att)+' % de l\'attendu','ok',impPct(p.pay,p.att))+impKpi(impNb(p.rest)+' F','Reste à payer',p.rest>0?'à payer ou à justifier':'tout est payé',p.rest>0?'alerte':'ok')+'</div>';
+  h += '<div class="achats-defile"><table class="tbl-fiches imp-tbl" id="imp-primes-tbl"><thead><tr><th>Coopérative</th><th class="num">Volume (kg)</th><th class="num">Attendue (F)</th><th class="num">Payée (F)</th><th class="num">Reste (F)</th><th>Source des pièces</th><th>Dossier d\'attestations</th><th></th></tr></thead><tbody>'
+    + R.map(r=>'<tr data-q="'+esc(String(r.c).toLowerCase())+'"><td><b>'+esc(r.c)+'</b>'+(r.rem?'<div style="font-size:12px;color:var(--ink-soft)">'+esc(r.rem)+'</div>':'')+'</td><td class="num">'+impNb(r.kg)+'</td><td class="num">'+impNb(r.att)+'</td><td class="num">'+impNb(r.pay)+'</td><td class="num">'+(r.rest>0?'<span class="badge warn">'+impNb(r.rest)+'</span>':'<span class="badge ok">soldé</span>')+'</td><td>'+esc(r.src||'')+'</td><td style="font-size:12px;color:var(--ink-soft)">'+esc(r.dos||'')+'</td><td style="white-space:nowrap">'+(r._id?'<button class="btn btn-ghost btn-compact" onclick="impPrimeOuvrir(\''+escJs(r._id)+'\')" title="Modifier">✎</button> <button class="btn btn-ghost btn-compact" onclick="impPrimeSupprimer(\''+escJs(r._id)+'\')" title="Supprimer">✕</button>':'')+'</td></tr>').join('')
+    + '<tr class="tot"><td>Total '+y+'</td><td class="num">'+impNb(p.kg)+'</td><td class="num">'+impNb(p.att)+'</td><td class="num">'+impNb(p.pay)+'</td><td class="num">'+impNb(p.rest)+'</td><td></td><td></td><td></td></tr></tbody></table></div>'
     + '<div style="font-size:12px;color:var(--ink-soft);margin-top:8px">Les attestations de paiement sont classées par année dans le dossier « Dossier_Primes_RA_par_annee » (70 pièces). Les primes Fairtrade ne sont pas comptées (payées en 2025).</div>';
   return h;
 }
@@ -11099,7 +11139,8 @@ function impVueBic(){
   h += '<div class="imp-kpis">'+kp+'</div>';
   h += '<div class="imp-barre">'+filtres.map(([k,l])=>'<button class="imp-chip'+(f===k?' active':'')+'" onclick="impSetFiltre(\'F\',\''+k+'\')">'+l+'</button>').join('')
     + '<span style="width:8px"></span>'+['toutes'].concat(IMPOTS_ANNEES.map(String)).map(a=>'<button class="imp-chip'+(an===a?' active':'')+'" onclick="impSetFiltre(\'A\',\''+a+'\')">'+(a==='toutes'?'Toutes les années':a)+'</button>').join('')
-    + '<input type="search" placeholder="Chercher une coopérative, un code, un client…" value="'+esc(state.impQ||'')+'" oninput="impFiltrer(this.value)" style="flex:1;min-width:220px;max-width:360px"></div>';
+    + '</div>';
+  h += '<input type="search" class="bd-q" placeholder="Rechercher une coopérative, un code ou un client…" value="'+esc(state.impQ||'')+'" oninput="impFiltrer(this.value)" autocomplete="off">';
   h += '<div class="imp-barre" style="background:var(--surface-2);border:1px solid var(--border);border-radius:12px;padding:12px"><b style="font-size:13px">Demander les BIC à un traitant</b><select id="imp-traitant" class="imp-sel" style="max-width:220px"><option value="*">Tous (un onglet par traitant)</option>'+impTraitants().map(t=>'<option value="'+esc(t)+'">'+esc(t)+' ('+impBicDemandes(t).length+' à demander)</option>').join('')+'</select><button class="btn btn-primary btn-compact" onclick="impExporterTraitant()">⬇ Fichier Excel de demande</button><span style="font-size:12px;color:var(--ink-soft)">Liste des coopératives et années dont le BIC manque, à envoyer au traitant.</span></div>';
   h += '<div style="font-size:12px;color:var(--ink-soft);margin:0 0 8px">'+L.length+' ligne(s). Une ligne = une coopérative livrant une année (année de la pesée). Le statut se règle ici et est enregistré.</div>';
   h += '<div class="achats-defile"><table class="tbl-fiches imp-tbl" id="imp-bic-tbl"><thead><tr><th>Coopérative</th><th>Année</th><th>Client(s)</th><th class="num">Volume (kg)</th><th>BIC</th><th>Fichier BIC</th></tr></thead><tbody>'
@@ -11121,7 +11162,7 @@ async function impExporter(){
   const feuille = (nom, ent, lignes, larg)=>{ const ws = wb.addWorksheet(nom, { views:[{ state:'frozen', ySplit:1 }] }); ws.columns = larg.map(w=>({width:w}));
     const h = ws.addRow(ent); h.eachCell(c=>{ c.font = F({bold:true,color:{argb:'FFFFFFFF'}}); c.fill = { type:'pattern', pattern:'solid', fgColor:{argb:VERT} }; c.alignment = { wrapText:true, vertical:'middle' }; });
     lignes.forEach(l=>{ const r = ws.addRow(l); r.eachCell(c=>{ c.font = F(); }); }); ws.autoFilter = { from:{row:1,column:1}, to:{row:1,column:ent.length} }; return ws; };
-  Object.keys(IMPOTS_PRIMES).sort().forEach(y=>{ const R = IMPOTS_PRIMES[y]; const ws = feuille('Primes '+y, ['Coopérative','Volume (kg)','Prime attendue (F)','Prime payée (F)','Reste à payer (F)','Remarque','Source des pièces','Dossier d\'attestations'], R.map(r=>[r.c,r.kg,r.att,r.pay,r.rest,r.rem||'',r.src||'',r.dos||'']), [34,14,18,18,18,40,24,40]);
+  Object.keys(impP()).sort().forEach(y=>{ const R = impP()[y]; const ws = feuille('Primes '+y, ['Coopérative','Volume (kg)','Prime attendue (F)','Prime payée (F)','Reste à payer (F)','Remarque','Source des pièces','Dossier d\'attestations'], R.map(r=>[r.c,r.kg,r.att,r.pay,r.rest,r.rem||'',r.src||'',r.dos||'']), [34,14,18,18,18,40,24,40]);
     [2,3,4,5].forEach(c=>{ ws.getColumn(c).numFmt = '#,##0'; }); });
   const S = impBicStats();
   const ws2 = feuille('BIC par année', ['Code','Coopérative','Année BIC','Client(s)','Volume (kg)','BIC','Fichier / où le trouver','Remarque'], S.L.map(l=>{ const e = (state.impSuivi && state.impSuivi.coops && state.impSuivi.coops[l.b.code]) || {};
@@ -18055,6 +18096,7 @@ function lotsModalsHtml(){
   if (m.type==='finBic') return renderFinBicModal(m);
   if (m.type==='finDech') return renderFinDechModal(m);
   if (m.type==='finLtd') return renderFinLtdModal(m);
+  if (m.type==='impPrime') return renderImpPrimeModal(m);
   if (m.type==='finCoopDetail') return renderFinCoopDetailModal(m);
   if (m.type==='finPrime') return renderFinPrimeModal(m);
   if (m.type==='finPartDetail') return renderFinPartDetailModal(m);
