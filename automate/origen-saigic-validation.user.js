@@ -1,10 +1,11 @@
 // ==UserScript==
 // @name         Robot SAIGIC — validation des pesées (ORIGEN)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.4.2
+// @version      0.5.0
 // @description  Isaiah : prépare seul la page (Produit CACAO, Status A Valider, 100 lignes, Rechercher), lit la liste « Validation des pesées par exportateur » du SAIGIC, l'envoie à ORIGEN, et n'approuve / ne conteste QUE les pesées que Nabi a cochées dans ORIGEN (Déclaration › Pesées SAIGIC). Essai à blanc par défaut.
 // @author       ECORIGINE — ORIGEN
 // @match        https://www.conseilcafecacao.ci:8088/Pesee/ValidationExportateur*
+// @match        https://www.conseilcafecacao.ci:8088/Pesee/DeclarationExportateur*
 // @updateURL    https://nabiouague-cpu.github.io/eco-traca/automate/origen-saigic-validation.user.js
 // @downloadURL  https://nabiouague-cpu.github.io/eco-traca/automate/origen-saigic-validation.user.js
 // @grant        GM_xmlhttpRequest
@@ -22,7 +23,7 @@
 //  - en mode réel il refuse dès qu'un élément de la fenêtre est ambigu, et vérifie sur la liste relue que le statut a bien changé.
 (function () {
   'use strict';
-  const VERSION = '0.4.2';
+  const VERSION = '0.5.0';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/saigic-validation';
   const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
   const dodo = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -32,7 +33,7 @@
   let confirmOrig = null;
   try {
     const aO = W.alert.bind(W); confirmOrig = W.confirm.bind(W);
-    W.alert = function (m) { if (agit) { alertes.push(String(m)); return undefined; } return aO(m); };
+    W.alert = function (m) { if (agit) { alertes.push(String(m)); try { if (GM_getValue('decl_en_cours', '')) GM_setValue('decl_msg', String(m).slice(0, 300)); } catch (x) { /* ignoré */ } return undefined; } return aO(m); };
     W.confirm = function (m) { if (agit) { alertes.push('[confirmation] ' + m); return /valid|pes[eé]e|confirm/i.test(String(m)); } return confirmOrig(m); };
   } catch (e) { /* ignoré */ }
   const nb = (v) => { const x = parseFloat(String(v == null ? '' : v).replace(/[\s ]/g, '').replace(',', '.')); return isNaN(x) ? 0 : x; };
@@ -218,7 +219,7 @@
       const stat = {}; liste.forEach((l) => { stat[l.code] = l; });
       await appeler('scan', { lignes: liste, message: liste.filter((l) => !l.statut).length + ' pesée(s) sans statut sur ' + liste.length + ' lues' });
       const { ordres } = await appeler('ordres');
-      let note = '', faits = 0;
+      let note = '', faits = 0, approuvees = 0;
       // Tous les ordres demandés par Nabi, l'un après l'autre ; arrêt à la première pesée qui échoue (les suivantes restent en attente)
       for (const o of (ordres || [])) {
         const cur = stat[o.code_pesee];
@@ -236,15 +237,106 @@
           await appeler('scan', { lignes: apres, message: 'Relecture après ' + o.code_pesee });
         }
         await appeler('resultat', { id: o.code_pesee, etat: r.etat, message: r.message });
-        note += ' · ' + o.code_pesee + ' : ' + r.message; faits++;
+        note += ' · ' + o.code_pesee + ' : ' + r.message; faits++; if (r.etat === 'fait' && o.ordre_choix === 'approuver') approuvees++;
         if (r.etat === 'echec') { note += ' · arrêt : les pesées suivantes restent en attente'; break; }
         await dodo(1500);
       }
+      if (!essaiActif() && GM_getValue('declarer', 'oui') !== 'non' && approuvees > 0 && !note.includes('arrêt')) { GM_setValue('decl_auto', 'oui'); dit('Validation faite : j’ouvre l’écran de déclaration…'); await dodo(1500); location.href = PAGE_DECL; return; }
       dit('Dernier tour : ' + new Date().toLocaleTimeString('fr-FR') + ' · ' + liste.filter((l) => !l.statut).length + ' sans statut' + note);
     } catch (e) {
       dit('⚠ ' + (e && e.message || e));
       try { await appeler('signe', { message: '⚠ ' + String(e && e.message || e).slice(0, 200) }); } catch (x) { /* ignoré */ }
     } finally { agit = false; occupe = false; }
+  }
+
+
+  // ---------- Déclaration des achats brousse (écran « Déclaration des pesées Exportateur ») ----------
+  // Déroulé réel du SAIGIC : Produit CACAO › Rechercher (la fiche apparaît : n° de ticket + pesées APPROUVÉES non déclarées, par semaine) › Imprimer (active Enregistrer) › Enregistrer.
+  // Le SAIGIC déclare d'un coup TOUTES les pesées approuvées en attente (on ne peut pas en choisir) ; seules les pesées approuvées et non refoulées y figurent.
+  const PAGE_VALID = '/Pesee/ValidationExportateur', PAGE_DECL = '/Pesee/DeclarationExportateur';
+  const surDecl = () => /\/Pesee\/DeclarationExportateur/i.test(location.pathname);
+  const lignesDe = (id) => [...document.querySelectorAll('#' + id + ' tbody tr, #' + id + ' tr')].filter((tr) => tr.querySelector('td') && !tr.querySelector('th')).map((tr) => [...tr.children].map((c) => txt(c)));
+  function ficheLue() {
+    const kv = {}; lignesDe('peeps').forEach((c) => { if (c.length > 1) kv[c[0].toLowerCase()] = c[1].replace(/^[:\s]+/, ''); });
+    const ticket = Object.keys(kv).filter((k) => /ticket/.test(k)).map((k) => kv[k])[0] || '';
+    const produit = Object.keys(kv).filter((k) => /produit/.test(k)).map((k) => kv[k])[0] || '';
+    const semaines = lignesDe('tblPesee').filter((c) => c.length >= 6 && /^\d+$/.test(c[3]) && nb(c[5]) > 0).map((c) => ({ recolte: c[0], semaine: c[3], parite: c[4], kg: nb(c[5]) }));
+    return { ticket, produit, semaines, total: semaines.reduce((a, x) => a + x.kg, 0) };
+  }
+  function detailLu() { return lignesDe('tblpeseeDetail').filter((c) => c.length >= 4 && /\w-\d/.test(c[0])).map((c) => ({ code: c[0], date: c[1], sacs: nb(c[2]), kg: nb(c[3]) })); }
+  async function preparerDeclaration(dit) {
+    dit('Déclaration : choix du produit CACAO…');
+    const sel = document.getElementById('ProduitFamille'); if (!sel) throw new Error('Écran de déclaration introuvable (liste « Produit » absente) : rien fait.');
+    const o = [...sel.options].find((x) => /^cacao/i.test(txt(x))); if (!o) throw new Error('Option CACAO absente de la liste Produit : rien fait.');
+    sel.value = o.value; sel.dispatchEvent(new Event('change', { bubbles: true })); try { (W.jQuery || W.$)(sel).trigger('change'); } catch (e) { /* ignoré */ }
+    await dodo(600);
+    const rech = document.getElementById('btnRechercher'); if (!rech) throw new Error('Bouton « Rechercher » introuvable : rien fait.');
+    rech.click();
+    const ok = await attendre(() => { const f = ficheLue(); return f.ticket || /aucune\s+d[eé]claration/i.test(txt(document.body)); }, 25000);
+    if (!ok) throw new Error('Le SAIGIC n’a pas répondu à « Rechercher » en 25 s : rien déclaré.');
+    await dodo(1500);
+  }
+  // Retourne { etat: 'rien' | 'essai' | 'fait' | 'echec', message }
+  async function declarer(dit) {
+    const reel = !essaiActif();
+    await preparerDeclaration(dit);
+    const f = ficheLue();
+    if (!f.semaines.length) return { etat: 'rien', message: 'Rien à déclarer : aucune pesée approuvée en attente sur l’écran de déclaration.' };
+    if (!/cacao/i.test(f.produit)) return { etat: 'echec', message: 'La fiche n’est pas du produit CACAO (« ' + f.produit + ' ») : rien déclaré.' };
+    if (!f.ticket) return { etat: 'echec', message: 'La fiche n’a pas de n° de ticket : rien déclaré.' };
+    // Contrôle : pour chaque semaine, le détail des pesées doit totaliser exactement la quantité de la fiche
+    const codes = []; let sacs = 0;
+    const lignes = [...document.querySelectorAll('#tblPesee tbody tr')].filter((tr) => tr.querySelector('.detail'));
+    if (lignes.length !== f.semaines.length) return { etat: 'echec', message: 'Boutons « Détails » (' + lignes.length + ') ≠ semaines de la fiche (' + f.semaines.length + ') : rien déclaré.' };
+    for (let i = 0; i < f.semaines.length; i++) {
+      dit('Déclaration : contrôle de la semaine ' + f.semaines[i].semaine + ' (' + (i + 1) + '/' + f.semaines.length + ')…');
+      lignes[i].querySelector('.detail').click();
+      const ok = await attendre(() => { const d = detailLu(); return d.length && Math.abs(d.reduce((a, x) => a + x.kg, 0) - f.semaines[i].kg) < 1; }, 20000);
+      if (!ok) return { etat: 'echec', message: 'Semaine ' + f.semaines[i].semaine + ' : le détail des pesées ne totalise pas ' + f.semaines[i].kg + ' kg : rien déclaré.' };
+      detailLu().forEach((x) => { codes.push(x.code); sacs += x.sacs; });
+    }
+    const resume = codes.length + ' pesée(s) · ' + sacs + ' sacs · ' + f.total + ' kg · ticket ' + f.ticket + ' · semaines ' + f.semaines.map((x) => x.semaine).join(', ');
+    if (!reel) { GM_setValue('releve_decl_ok', 'oui'); return { etat: 'essai', message: 'ESSAI À BLANC : fiche lue et contrôlée (' + resume + '). Rien enregistré.' }; }
+    if (GM_getValue('releve_decl_ok', 'non') !== 'oui') return { etat: 'echec', message: 'Mode réel refusé : fais d’abord un essai à blanc de la déclaration.' };
+    // Réel : Imprimer (sans ouvrir de fenêtre) puis Enregistrer
+    const imp = document.getElementById('btnImprimer'), enr = document.getElementById('btnEnregistrer');
+    if (!imp || !enr) return { etat: 'echec', message: 'Boutons Imprimer / Enregistrer introuvables : rien déclaré.' };
+    dit('Déclaration : enregistrement de ' + resume + '…');
+    GM_setValue('decl_en_cours', JSON.stringify({ ticket: f.ticket, total: f.total, codes: codes.length, resume })); GM_setValue('decl_msg', '');
+    alertes.length = 0; agit = true;
+    const openO = W.open; W.open = function () { return null; };
+    try { imp.click(); } finally { W.open = openO; }
+    const actif = await attendre(() => !enr.disabled, 6000);
+    if (!actif) { GM_setValue('decl_en_cours', ''); agit = false; return { etat: 'echec', message: '« Enregistrer » ne s’est pas activé après « Imprimer » : rien déclaré.' }; }
+    enr.click();   // le SAIGIC affiche un message puis recharge la page : la suite est dans verifierDeclaration()
+    await dodo(30000);
+    return { etat: 'attente', message: 'Enregistrer cliqué ; le SAIGIC n’a pas rechargé la page en 30 s.' };
+  }
+  // Au rechargement qui suit « Enregistrer » : on relit la fiche, elle doit être vide
+  async function verifierDeclaration(dit) {
+    let info; try { info = JSON.parse(GM_getValue('decl_en_cours', '') || 'null'); } catch (e) { info = null; }
+    if (!info) return false;
+    GM_setValue('decl_en_cours', ''); const msg = GM_getValue('decl_msg', ''); GM_setValue('decl_msg', '');
+    occupe = true; agit = true;
+    let r;
+    try {
+      await preparerDeclaration(dit); const f = ficheLue();
+      r = f.semaines.length
+        ? { etat: 'echec', message: 'Enregistrer cliqué (' + info.resume + ') mais le SAIGIC affiche encore ' + f.total + ' kg à déclarer' + (msg ? ' · message : « ' + msg + ' »' : '') + '.' }
+        : { etat: 'fait', message: 'DÉCLARATION FAITE sur le SAIGIC : ' + info.resume + (msg ? ' · message du SAIGIC : « ' + msg + ' »' : '') + ' · vérifié : plus rien à déclarer.' };
+    } catch (e) { r = { etat: 'echec', message: 'Déclaration enregistrée (' + info.resume + ') mais vérification impossible : ' + (e && e.message || e) }; }
+    finally { agit = false; occupe = false; }
+    dit(r.message); try { await appeler('signe', { message: r.message.slice(0, 400) }); } catch (x) { /* ignoré */ }
+    return true;
+  }
+  async function lancerDeclaration(manuel) {
+    if (occupe) return; occupe = true; const etat = document.getElementById('sg-etat'); const dit = (m) => { if (etat) etat.textContent = m; };
+    try {
+      const r = await declarer(dit);
+      dit(r.message); try { await appeler('signe', { message: r.message.slice(0, 400) }); } catch (x) { /* ignoré */ }
+      if (r.etat === 'attente') dit(r.message);
+    } catch (e) { dit('⚠ ' + (e && e.message || e)); try { await appeler('signe', { message: '⚠ Déclaration : ' + String(e && e.message || e).slice(0, 200) }); } catch (x) { /* ignoré */ } }
+    finally { agit = false; occupe = false; }
   }
 
   // ---------- Panneau ----------
@@ -255,7 +347,7 @@
     p.style.left = x + 'px'; p.style.top = y + 'px'; p.style.right = 'auto'; p.style.bottom = 'auto'; return { x, y };
   }
   function rendreDeplacable(p) {
-    const tete = p.firstElementChild; tete.style.cursor = 'move'; tete.style.userSelect = 'none'; tete.title = 'Glisse pour déplacer · double-clic = remettre en bas à droite';
+    const tete = p.firstElementChild; tete.style.cursor = 'move'; tete.style.userSelect = 'none'; 
     try { const pos = JSON.parse(GM_getValue('pos', 'null')); if (pos && typeof pos.x === 'number') placer(p, pos.x, pos.y); } catch (e) { /* ignoré */ }
     tete.addEventListener('mousedown', (ev) => {
       const r = p.getBoundingClientRect(); const dx = ev.clientX - r.left, dy = ev.clientY - r.top; let pos = null;
@@ -263,33 +355,114 @@
       const fin = () => { document.removeEventListener('mousemove', bouge); document.removeEventListener('mouseup', fin); if (pos) { try { GM_setValue('pos', JSON.stringify(pos)); } catch (e) { /* ignoré */ } } };
       document.addEventListener('mousemove', bouge); document.addEventListener('mouseup', fin); ev.preventDefault();
     });
-    tete.addEventListener('dblclick', () => { p.style.left = ''; p.style.top = ''; p.style.right = '12px'; p.style.bottom = '12px'; try { GM_setValue('pos', 'null'); } catch (e) { /* ignoré */ } });
+    tete.addEventListener('dblclick', () => { try { GM_setValue('pos', 'null'); } catch (e) { /* ignoré */ } ranger(p); });
+  }
+  const CSS = '#origen-saigic{position:fixed;z-index:99999;box-sizing:border-box;background:#fff;border:1px solid #cfdcd8;border-radius:14px;box-shadow:0 10px 30px rgba(14,59,54,.22);font:12.5px/1.4 "Segoe UI",Arial,sans-serif;color:#1E2B29;overflow:hidden}'
+    + '#origen-saigic *{box-sizing:border-box}'
+    + '#origen-saigic .sg-t{display:flex;align-items:center;gap:9px;padding:10px 12px;background:linear-gradient(135deg,#0E3B36,#1F6E5C);color:#fff;cursor:move;user-select:none}'
+    + '#origen-saigic .sg-av{width:30px;height:30px;border-radius:50%;background:#fff;color:#0E3B36;font-weight:800;font-size:16px;display:flex;align-items:center;justify-content:center;flex:none}'
+    + '#origen-saigic .sg-nom{font-weight:700;font-size:14px;line-height:1.1}#origen-saigic .sg-nom small{display:block;font-weight:400;opacity:.75;font-size:10.5px;margin-top:2px}'
+    + '#origen-saigic .sg-min{margin-left:auto;cursor:pointer;width:24px;height:24px;border-radius:50%;background:rgba(255,255,255,.18);display:flex;align-items:center;justify-content:center;font-size:15px;line-height:1}'
+    + '#origen-saigic .sg-c{padding:11px 12px 12px}'
+    + '#origen-saigic .sg-pill{display:flex;align-items:center;gap:8px;padding:7px 10px;border-radius:10px;background:#EAF4F0;color:#0E3B36;font-weight:600;margin-bottom:9px}'
+    + '#origen-saigic .sg-pill i{width:10px;height:10px;border-radius:50%;background:#22A06B;flex:none;box-shadow:0 0 0 3px rgba(34,160,107,.25)}'
+    + '#origen-saigic .sg-pill.w{background:#EAF1FB;color:#1B4F9C}#origen-saigic .sg-pill.w i{background:#2F6FDB;box-shadow:0 0 0 3px rgba(47,111,219,.25);animation:sgp 1s infinite}'
+    + '#origen-saigic .sg-pill.e{background:#FFF4DC;color:#8A5A00}#origen-saigic .sg-pill.e i{background:#E8A317;box-shadow:0 0 0 3px rgba(232,163,23,.28)}'
+    + '#origen-saigic .sg-pill.x{background:#FDEBEA;color:#A52019}#origen-saigic .sg-pill.x i{background:#D93025;box-shadow:0 0 0 3px rgba(217,48,37,.25)}'
+    + '@keyframes sgp{50%{opacity:.35}}'
+    + '#origen-saigic .sg-b{display:flex;align-items:center;justify-content:center;gap:7px;width:100%;border:0;border-radius:10px;padding:9px 10px;margin-bottom:6px;font:600 12.5px "Segoe UI",Arial,sans-serif;cursor:pointer;color:#fff}'
+    + '#origen-saigic .sg-b.v{background:#1F6E5C}#origen-saigic .sg-b.d{background:#B8720A}#origen-saigic .sg-b:hover{filter:brightness(1.08)}'
+    + '#origen-saigic .sg-sw{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 2px;border-top:1px solid #EDF2F0;cursor:pointer}'
+    + '#origen-saigic .sg-sw input{display:none}#origen-saigic .sg-sw b{position:relative;width:34px;height:19px;border-radius:19px;background:#C5CFCB;flex:none;transition:.15s}'
+    + '#origen-saigic .sg-sw b:after{content:"";position:absolute;top:2px;left:2px;width:15px;height:15px;border-radius:50%;background:#fff;transition:.15s;box-shadow:0 1px 2px rgba(0,0,0,.3)}'
+    + '#origen-saigic .sg-sw input:checked+b{background:#1F6E5C}#origen-saigic .sg-sw input:checked+b:after{left:17px}'
+    + '#origen-saigic .sg-sw.es input:checked+b{background:#E8A317}'
+    + '#origen-saigic .sg-lb{font-size:10.5px;text-transform:uppercase;letter-spacing:.6px;color:#7A8A86;margin:10px 0 4px;font-weight:700}'
+    + '#origen-saigic #sg-etat{background:#F4F8F6;border-radius:8px;padding:7px 9px;font-size:11.5px;max-height:84px;overflow:auto;word-break:break-word}'
+    + '#origen-saigic #sg-hist{margin:0;padding:0;list-style:none;font-size:11px;color:#4D5E5A;max-height:110px;overflow:auto}#origen-saigic #sg-hist li{padding:3px 0;border-bottom:1px dashed #E1E9E6}#origen-saigic #sg-hist time{color:#9AA8A4;margin-right:5px}'
+    + '#origen-saigic .sg-foot{margin-top:8px;font-size:10px;color:#9AA8A4;text-align:center}'
+    + '#origen-saigic.reduit{border-radius:22px}#origen-saigic.reduit .sg-c{display:none}#origen-saigic.reduit .sg-t{padding:7px 10px}';
+  function classer(m) {
+    m = String(m || '');
+    if (/⚠|échec|refus|erreur|impossible|encore /i.test(m)) return ['x', 'À vérifier'];
+    if (/traitement|lecture|contrôle|enregistrement|choix du produit|j’ouvre|le robot/i.test(m) && occupe) return ['w', 'Au travail…'];
+    if (/^ESSAI/.test(m)) return ['e', 'Essai à blanc'];
+    if (/d[ée]claration faite|fait sur le saigic|approuvé sur|contesté sur/i.test(m)) return ['', 'Terminé'];
+    return ['', essaiActif() ? 'Prêt · essai à blanc' : 'Prêt · mode réel'];
+  }
+  function ranger(p) {
+    // Case compacte rangée dans la marge libre à droite de la page (entre le contenu et le bord de la fenêtre)
+    const vw = window.innerWidth || 1200; const c = document.querySelector('.body-content, body > .container, .container'); const r = c ? c.getBoundingClientRect() : null;
+    const marge = r ? vw - r.right : 0; const large = Math.max(216, Math.min(268, marge - 16));
+    p.style.width = large + 'px'; p.style.right = '8px'; p.style.left = 'auto'; p.style.bottom = 'auto'; p.style.top = '112px';
   }
   function panneau() {
     if (document.getElementById('origen-saigic')) return;
+    const st = document.createElement('style'); st.textContent = CSS; document.head.appendChild(st);
     const p = document.createElement('div'); p.id = 'origen-saigic';
-    p.style.cssText = 'position:fixed;right:12px;bottom:12px;z-index:99999;width:460px;min-width:320px;max-width:95vw;max-height:90vh;overflow:auto;resize:both;background:#fff;border:2px solid #0E3B36;border-radius:10px;font:14px Arial;box-shadow:0 4px 18px rgba(0,0,0,.3)';
-    p.innerHTML = '<div style="background:#0E3B36;color:#fff;padding:7px 10px;font-weight:bold">Isaiah · robot SAIGIC <small>v' + VERSION + '</small> <small style="font-weight:normal;opacity:.7">(glisse pour déplacer · coin bas-droit = agrandir)</small></div><div style="padding:12px">'
-      + '<input id="sg-token" placeholder="Code de liaison (ORIGEN › Déclaration › Saisie OBC › 🔑)" style="display:none;width:100%;box-sizing:border-box;border:1px solid #bbb;border-radius:5px;padding:8px;font-size:13px;margin-bottom:8px">'
-      + '<button id="sg-go" style="width:100%;background:#1F6E5C;color:#fff;border:0;border-radius:6px;padding:10px;font-size:14px;cursor:pointer;font-weight:bold;margin-bottom:8px">Lire et exécuter maintenant</button>'
-      + '<label style="display:block;margin-bottom:3px"><input type="checkbox" id="sg-tours"> 🔄 Tours automatiques toutes les 5 min</label>'
-      + '<label style="display:block;margin-bottom:5px"><input type="checkbox" id="sg-essai"> 🧪 Essai à blanc (ne confirme rien)</label>'
-      + '<div style="font-size:12px;color:#5B6B68;margin-bottom:6px">Isaiah règle seul les filtres (Produit CACAO, Status « A Valider », 100 lignes) et clique « Rechercher » à chaque tour : il suffit de laisser cette page ouverte.</div><div id="sg-etat" style="color:#333;font-size:13px;line-height:1.4;max-height:40vh;overflow:auto;white-space:normal;word-break:break-word">En attente.</div></div>';
-    document.body.appendChild(p); rendreDeplacable(p);
+    p.innerHTML = '<div class="sg-t" title="Glisse pour déplacer · double-clic = ranger à droite"><div class="sg-av">I</div><div class="sg-nom">Isaiah<small>Robot SAIGIC · v' + VERSION + '</small></div><div class="sg-min" id="sg-min" title="Réduire / agrandir">–</div></div>'
+      + '<div class="sg-c">'
+      + '<input id="sg-token" placeholder="Code de liaison (ORIGEN › Déclaration › Saisie OBC › 🔑)" style="display:none;width:100%;border:1px solid #bbb;border-radius:8px;padding:7px;font-size:12px;margin-bottom:8px">'
+      + '<div class="sg-pill" id="sg-pill"><i></i><span id="sg-pt">Prêt</span></div>'
+      + '<button class="sg-b v" id="sg-go">▶ Valider les pesées</button>'
+      + '<button class="sg-b d" id="sg-decl">📦 Déclarer les achats brousse</button>'
+      + '<label class="sg-sw"><span>🔄 Tours auto · 5 min</span><input type="checkbox" id="sg-tours"><b></b></label>'
+      + '<label class="sg-sw"><span>📦 Déclarer après validation</span><input type="checkbox" id="sg-auto-decl"><b></b></label>'
+      + '<label class="sg-sw es"><span>🧪 Essai à blanc</span><input type="checkbox" id="sg-essai"><b></b></label>'
+      + '<div class="sg-lb">Dernier message</div><div id="sg-etat">Isaiah règle seul les filtres (CACAO, « A Valider », 100 lignes) : laisse la page ouverte.</div>'
+      + '<div class="sg-lb">Historique</div><ul id="sg-hist"></ul>'
+      + '<div class="sg-foot">Glisse l’en-tête pour déplacer · double-clic = ranger</div></div>';
+    document.body.appendChild(p);
+    let pos = null; try { pos = JSON.parse(GM_getValue('pos', 'null')); } catch (e) { pos = null; }
+    if (!(pos && typeof pos.x === 'number')) ranger(p);
+    rendreDeplacable(p);
+    window.addEventListener('resize', () => { let q = null; try { q = JSON.parse(GM_getValue('pos', 'null')); } catch (e) { /* ignoré */ } if (!(q && typeof q.x === 'number')) ranger(p); });
+    const cD = p.querySelector('#sg-auto-decl'); cD.checked = GM_getValue('declarer', 'oui') !== 'non'; cD.onchange = () => GM_setValue('declarer', cD.checked ? 'oui' : 'non');
     const cT = p.querySelector('#sg-tours'), cE = p.querySelector('#sg-essai'), tok = p.querySelector('#sg-token');
     cT.checked = GM_getValue('tours', 'non') === 'oui'; cE.checked = essaiActif();
     cT.onchange = () => GM_setValue('tours', cT.checked ? 'oui' : 'non');
+    const maj = () => { const e = document.getElementById('sg-etat'), pl = p.querySelector('#sg-pill'), pt = p.querySelector('#sg-pt'); const [c, t] = classer(e && e.textContent); pl.className = 'sg-pill' + (c ? ' ' + c : ''); pt.textContent = t; };
     cE.onchange = () => {
-      if (!cE.checked && !(confirmOrig || confirm)('Passer en MODE RÉEL ?\n\nLe robot approuvera ou contestera vraiment, sur le SAIGIC, les pesées que tu coches dans ORIGEN.')) { cE.checked = true; return; }
-      GM_setValue('essai', cE.checked ? 'oui' : 'non');
+      if (!cE.checked && !(confirmOrig || confirm)('Passer en MODE RÉEL ?\n\nIsaiah approuvera, contestera et déclarera vraiment sur le SAIGIC ce que tu demandes dans ORIGEN.')) { cE.checked = true; return; }
+      GM_setValue('essai', cE.checked ? 'oui' : 'non'); maj();
     };
     if (!GM_getValue('token', '')) tok.style.display = '';
     tok.onchange = () => { GM_setValue('token', tok.value.trim()); tok.style.display = 'none'; };
-    p.querySelector('#sg-go').onclick = () => tour(true);
+    // état et historique tirés du message courant
+    const etat = p.querySelector('#sg-etat'), hist = p.querySelector('#sg-hist'); let dernier = '';
+    new MutationObserver(() => {
+      maj(); const m = (etat.textContent || '').trim(); if (!m || m === dernier || /^Isaiah règle seul/.test(m)) return; dernier = m;
+      const li = document.createElement('li'); li.innerHTML = '<time>' + new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }) + '</time>'; li.appendChild(document.createTextNode(m.length > 110 ? m.slice(0, 110) + '…' : m));
+      hist.insertBefore(li, hist.firstChild); while (hist.children.length > 6) hist.removeChild(hist.lastChild);
+    }).observe(etat, { childList: true, characterData: true, subtree: true });
+    maj();
+    const reduire = (v) => { p.classList.toggle('reduit', v); p.querySelector('#sg-min').textContent = v ? '+' : '–'; try { GM_setValue('reduit', v ? 'oui' : 'non'); } catch (e) { /* ignoré */ } };
+    p.querySelector('#sg-min').onclick = (ev) => { ev.stopPropagation(); reduire(!p.classList.contains('reduit')); };
+    reduire(GM_getValue('reduit', 'non') === 'oui');
+    const bGo = p.querySelector('#sg-go'), bDecl = p.querySelector('#sg-decl');
+    if (surDecl()) { bGo.style.display = 'none'; cT.parentNode.style.display = 'none'; cD.parentNode.style.display = 'none'; }
+    bGo.onclick = () => tour(true);
+    bDecl.onclick = () => { if (surDecl()) lancerDeclaration(true); else { GM_setValue('decl_manuel', 'oui'); location.href = PAGE_DECL; } };
   }
 
   function demarrer() {
     panneau();
+    if (surDecl()) {
+      const etat = document.getElementById('sg-etat'); const dit = (m) => { if (etat) etat.textContent = m; };
+      dit('Écran de déclaration ouvert. Clique « Déclarer les achats brousse maintenant » (essai à blanc : rien n’est enregistré).');
+      setInterval(() => { if (GM_getValue('token', '') && !occupe) appeler('signe', { message: 'Page de déclaration ouverte' }).catch(() => {}); }, 60 * 1000);
+      setTimeout(async () => {
+        try {
+          if (await verifierDeclaration(dit)) { await dodo(3000); if (GM_getValue('decl_auto', '') === 'oui') { GM_setValue('decl_auto', ''); location.href = PAGE_VALID; } return; }
+          if (GM_getValue('decl_auto', '') === 'oui' || GM_getValue('decl_manuel', '') === 'oui') {
+            const retour = GM_getValue('decl_auto', '') === 'oui'; GM_setValue('decl_auto', ''); GM_setValue('decl_manuel', '');
+            await lancerDeclaration(false);
+            if (retour && !GM_getValue('decl_en_cours', '')) { await dodo(3000); location.href = PAGE_VALID; }
+          }
+        } catch (e) { dit('⚠ ' + (e && e.message || e)); }
+      }, 1500);
+      return;
+    }
     let essais = 0; const t = setInterval(() => { if (accrocher() || ++essais > 40) clearInterval(t); }, 500);
     setInterval(() => { if (GM_getValue('tours', 'non') === 'oui' && GM_getValue('token', '') && !occupe && document.visibilityState === 'visible') tour(false); }, 5 * 60 * 1000);
     setInterval(() => { if (GM_getValue('token', '') && !occupe) appeler('signe', { message: 'Page ouverte' }).catch(() => {}); }, 60 * 1000);
