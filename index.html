@@ -6091,7 +6091,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-15-946';
+const APP_VERSION = '2026-12-15-947';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -10977,15 +10977,13 @@ function impBicDemandes(trait){
   R.sort((x,y)=>String(x.nom).localeCompare(String(y.nom),'fr') || x.annee-y.annee);
   return R;
 }
-async function impExporterTraitant(){
-  const sel = document.getElementById('imp-traitant'), choix = sel ? sel.value : '';
-  if (!choix){ showToast('Choisis d\'abord le client.'); return; }
+// Classeur de demande pour un client (ou « * » = tous) : un onglet par année. Renvoie null s'il n'y a rien à demander.
+function impClasseurDemande(ExcelJS, choix){
   const tous = choix==='*', clients = tous ? impTraitants() : [choix];
   const parAnnee = {}; let total = 0;
   IMPOTS_ANNEES.forEach(a=>{ parAnnee[a] = []; });
   clients.forEach(t=>impBicDemandes(t).forEach(r=>{ parAnnee[r.annee].push(Object.assign({ client:t }, r)); total++; }));
-  if (!total){ showToast('Aucun BIC à demander'+(tous?'.':' à '+choix+'.'), 'success'); return; }
-  let ExcelJS; try{ ExcelJS = await qcChargerExcelJS(); }catch(e){ showToast('Impossible de préparer le classeur : '+e.message, 'error'); return; }
+  if (!total) return null;
   const wb = new ExcelJS.Workbook(); wb.creator = 'ORIGEN · ECORIGINE'; wb.created = new Date();
   const F = o=>Object.assign({name:'Arial',size:10}, o||{}), VERT = 'FF15493B', bord = { style:'thin', color:{argb:'FFBBBBBB'} }, cadre = { top:bord, bottom:bord, left:bord, right:bord };
   const libClient = tous ? 'tous les clients' : choix;
@@ -11004,8 +11002,33 @@ async function impExporterTraitant(){
     if (R.length){ const tr = ws.getRow(6+R.length), L = String.fromCharCode(65+kVol); tr.getCell(k0+2).value = 'TOTAL'; tr.getCell(kVol+1).value = { formula:'SUM('+L+'6:'+L+(5+R.length)+')', result:R.reduce((x,r)=>x+r.kg,0) }; tr.getCell(kVol+1).numFmt = '#,##0'; [k0+2,kVol+1].forEach(j=>{ tr.getCell(j).font = F({bold:true}); }); }
     ws.views = [{ state:'frozen', ySplit:5 }];
   });
-  const buf = await wb.xlsx.writeBuffer();
-  telechargerBlob(new Blob([buf], { type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), 'Demande_BIC_'+(tous?'tous_les_clients':assainirNomFichier(choix).replace(/\s+/g,'_'))+'_'+aujourdhuiIso()+'.xlsx');
+  return { wb, total };
+}
+function impNomDemande(client){ return 'Demande_BIC_'+assainirNomFichier(client).replace(/\s+/g,'_').toUpperCase(); }
+async function impExporterTraitant(){
+  const sel = document.getElementById('imp-traitant'), choix = sel ? sel.value : '';
+  if (!choix){ showToast('Choisis d\'abord le client.'); return; }
+  let ExcelJS; try{ ExcelJS = await qcChargerExcelJS(); }catch(e){ showToast('Impossible de préparer le classeur : '+e.message, 'error'); return; }
+  const r = impClasseurDemande(ExcelJS, choix);
+  if (!r){ showToast('Aucun BIC à demander'+(choix==='*'?'.':' à '+choix+'.'), 'success'); return; }
+  const buf = await r.wb.xlsx.writeBuffer();
+  telechargerBlob(new Blob([buf], { type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), (choix==='*' ? 'Demande_BIC_TOUS_LES_CLIENTS' : impNomDemande(choix))+'.xlsx');
+}
+// Export groupé : un dossier ZIP contenant une fiche « Demande_BIC_<CLIENT>.xlsx » par client (clients sans BIC à demander ignorés).
+async function impExporterTraitantsZip(){
+  if (typeof JSZip === 'undefined'){ showToast('La bibliothèque de compression n\'a pas pu se charger (connexion internet requise).'); return; }
+  let ExcelJS; try{ ExcelJS = await qcChargerExcelJS(); }catch(e){ showToast('Impossible de préparer le classeur : '+e.message, 'error'); return; }
+  const zip = new JSZip(), faits = [], vides = [];
+  for (const t of impTraitants()){
+    const r = impClasseurDemande(ExcelJS, t);
+    if (!r){ vides.push(t); continue; }
+    zip.file(impNomDemande(t)+'.xlsx', await r.wb.xlsx.writeBuffer());
+    faits.push(t+' ('+r.total+')');
+  }
+  if (!faits.length){ showToast('Aucun BIC à demander.', 'success'); return; }
+  const blob = await zip.generateAsync({ type:'blob', compression:'DEFLATE' });
+  telechargerBlob(blob, 'Demandes_BIC_'+aujourdhuiIso()+'.zip');
+  showToast(faits.length+' fiche(s) dans le dossier ZIP : '+faits.join(', ')+(vides.length ? ' · rien à demander à : '+vides.join(', ') : ''), 'success');
 }
 // ---- Primes : lignes ajoutées à la main (année + coopérative + montants), gardées dans le même fichier de suivi
 function impP(){
@@ -11141,7 +11164,7 @@ function impVueBic(){
     + '<span style="width:8px"></span>'+['toutes'].concat(IMPOTS_ANNEES.map(String)).map(a=>'<button class="imp-chip'+(an===a?' active':'')+'" onclick="impSetFiltre(\'A\',\''+a+'\')">'+(a==='toutes'?'Toutes les années':a)+'</button>').join('')
     + '</div>';
   h += '<input type="search" class="bd-q" placeholder="Rechercher une coopérative, un code ou un client…" value="'+esc(state.impQ||'')+'" oninput="impFiltrer(this.value)" autocomplete="off">';
-  h += '<div class="imp-barre" style="background:var(--surface-2);border:1px solid var(--border);border-radius:12px;padding:12px"><b style="font-size:13px">Demander les BIC à un client</b><select id="imp-traitant" class="imp-sel" style="max-width:220px"><option value="">— Choisir le client —</option>'+impTraitants().map(t=>'<option value="'+esc(t)+'">'+esc(t)+' ('+impBicDemandes(t).length+' à demander)</option>').join('')+'<option value="*">Tous les clients</option></select><button class="btn btn-primary btn-compact" onclick="impExporterTraitant()">⬇ Fichier Excel de demande</button><span style="font-size:12px;color:var(--ink-soft)">Le fichier se remplit tout seul avec les coopératives du client dont le BIC manque : un onglet par année (2023, 2024, 2025).</span></div>';
+  h += '<div class="imp-barre" style="background:var(--surface-2);border:1px solid var(--border);border-radius:12px;padding:12px"><b style="font-size:13px">Demander les BIC à un client</b><select id="imp-traitant" class="imp-sel" style="max-width:220px"><option value="">— Choisir le client —</option>'+impTraitants().map(t=>'<option value="'+esc(t)+'">'+esc(t)+' ('+impBicDemandes(t).length+' à demander)</option>').join('')+'<option value="*">Tous les clients</option></select><button class="btn btn-primary btn-compact" onclick="impExporterTraitant()">⬇ Fichier Excel de demande</button><button class="btn btn-compact" onclick="impExporterTraitantsZip()" title="Une fiche Demande_BIC_<CLIENT> par client, toutes dans un même dossier ZIP">📦 Export groupé (ZIP)</button><span style="font-size:12px;color:var(--ink-soft)">Le fichier se remplit tout seul avec les coopératives du client dont le BIC manque : un onglet par année (2023, 2024, 2025).</span></div>';
   h += '<div style="font-size:12px;color:var(--ink-soft);margin:0 0 8px">'+L.length+' ligne(s). Une ligne = une coopérative livrant une année (année de la pesée). Le statut se règle ici et est enregistré.</div>';
   h += '<div class="achats-defile"><table class="tbl-fiches imp-tbl" id="imp-bic-tbl"><thead><tr><th>Coopérative</th><th>Année</th><th>Client(s)</th><th class="num">Volume (kg)</th><th>BIC</th><th>Fichier BIC</th></tr></thead><tbody>'
     + L.map(l=>{ const e = (state.impSuivi && state.impSuivi.coops && state.impSuivi.coops[l.b.code]) || {}, cls = l.st==='Oui'?'oui':l.st==='Non'?'non':l.st==='Fichier sans année'?'sans':'';
