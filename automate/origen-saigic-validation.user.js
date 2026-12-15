@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Robot SAIGIC — validation des pesées (ORIGEN)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.4.1
+// @version      0.4.2
 // @description  Isaiah : prépare seul la page (Produit CACAO, Status A Valider, 100 lignes, Rechercher), lit la liste « Validation des pesées par exportateur » du SAIGIC, l'envoie à ORIGEN, et n'approuve / ne conteste QUE les pesées que Nabi a cochées dans ORIGEN (Déclaration › Pesées SAIGIC). Essai à blanc par défaut.
 // @author       ECORIGINE — ORIGEN
 // @match        https://www.conseilcafecacao.ci:8088/Pesee/ValidationExportateur*
@@ -22,10 +22,19 @@
 //  - en mode réel il refuse dès qu'un élément de la fenêtre est ambigu, et vérifie sur la liste relue que le statut a bien changé.
 (function () {
   'use strict';
-  const VERSION = '0.4.1';
+  const VERSION = '0.4.2';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/saigic-validation';
   const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
   const dodo = (ms) => new Promise((r) => setTimeout(r, ms));
+  // Après « Valider », le SAIGIC affiche une fenêtre du navigateur « Validation pesées effectuée avec succès ! » (alert) qui BLOQUE la page tant que personne ne clique OK.
+  // Pendant qu'Isaiah agit (agit = true), on lit le message et on laisse passer sans blocage ; le reste du temps (Nabi à la main) la fenêtre s'affiche comme d'habitude.
+  let agit = false; const alertes = [];
+  let confirmOrig = null;
+  try {
+    const aO = W.alert.bind(W); confirmOrig = W.confirm.bind(W);
+    W.alert = function (m) { if (agit) { alertes.push(String(m)); return undefined; } return aO(m); };
+    W.confirm = function (m) { if (agit) { alertes.push('[confirmation] ' + m); return /valid|pes[eé]e|confirm/i.test(String(m)); } return confirmOrig(m); };
+  } catch (e) { /* ignoré */ }
   const nb = (v) => { const x = parseFloat(String(v == null ? '' : v).replace(/[\s ]/g, '').replace(',', '.')); return isNaN(x) ? 0 : x; };
   const txt = (e) => String((e && (e.innerText || e.textContent)) || '').replace(/\s+/g, ' ').trim();
   const visible = (e) => !!(e && (e.offsetWidth || e.offsetHeight || e.getClientRects().length)) && getComputedStyle(e).visibility !== 'hidden';
@@ -98,7 +107,7 @@
   // Exécute UN ordre : { code_pesee, ordre_choix, ordre_commentaire, ordre_poids_kg }
   async function executer(o, courant) {
     const essai = essaiActif(), code = o.code_pesee;
-    if (courant.statut) return { etat: 'echec', message: 'La pesée a déjà un statut (« ' + courant.statut + ' ») : rien fait.' };
+    if (courant.statut) return { etat: courant.statut === (o.ordre_choix === 'contester' ? 'Contesté' : 'Approuvé') ? 'fait' : 'echec', message: courant.statut === (o.ordre_choix === 'contester' ? 'Contesté' : 'Approuvé') ? 'Déjà « ' + courant.statut + ' » sur le SAIGIC : rien à refaire.' : 'La pesée a déjà un statut (« ' + courant.statut + ' ») : rien fait.' };
     if (Math.abs(courant.poids - nb(o.ordre_poids_kg)) > 0.5) return { etat: 'echec', message: 'Le poids a changé (ORIGEN ' + o.ordre_poids_kg + ' kg, SAIGIC ' + courant.poids + ' kg) : rien fait.' };
     if (o.ordre_choix === 'contester' && !String(o.ordre_commentaire || '').trim()) return { etat: 'echec', message: 'Contestation sans commentaire : rien fait.' };
     const tr = ligneDe(code);
@@ -137,6 +146,7 @@
     if (o.ordre_choix === 'contester') { ta.value = String(o.ordre_commentaire); ta.dispatchEvent(new Event('input', { bubbles: true })); ta.dispatchEvent(new Event('change', { bubbles: true })); } else if (String(o.ordre_commentaire || '').trim()) { ta.value = String(o.ordre_commentaire); ta.dispatchEvent(new Event('input', { bubbles: true })); }
     const conf = [...d.querySelectorAll('button, input[type=button], input[type=submit], a.btn')].filter((x) => visible(x) && /^valider$/i.test((txt(x) || x.value || '').trim()));
     if (conf.length !== 1) { fermer(d); if (cb.checked) cb.click(); return { etat: 'echec', message: 'Bouton de confirmation ambigu (' + conf.length + ') : rien envoyé.' }; }
+    alertes.length = 0; agit = true;
     conf[0].click();
     return { etat: 'envoye', message: 'Confirmation cliquée : vérification sur la liste relue…' };
   }
@@ -217,10 +227,11 @@
         dit('Traitement de ' + o.code_pesee + ' (' + (faits + 1) + '/' + ordres.length + ')…');
         let r; try { r = await executer(o, cur); } catch (e) { r = { etat: 'echec', message: 'Erreur : ' + (e && e.message || e) }; }
         if (r.etat === 'envoye') {
-          await dodo(2500);
+          await attendre(() => alertes.length > 0, 15000); await dodo(2000);
+          const msgSaigic = alertes.join(' | ');
           const apres = await lireListe(); const n = apres.find((l) => l.code === o.code_pesee);
           const attendu = o.ordre_choix === 'contester' ? 'Contesté' : 'Approuvé';
-          r = n && n.statut === attendu ? { etat: 'fait', message: attendu + ' sur le SAIGIC (vérifié sur la liste relue).' } : { etat: 'echec', message: 'Confirmation cliquée mais le statut lu est « ' + (n ? n.statut || 'vide' : 'absent') + ' » : à vérifier sur le SAIGIC.' };
+          r = n && n.statut === attendu ? { etat: 'fait', message: attendu + ' sur le SAIGIC (vérifié sur la liste relue)' + (msgSaigic ? ' · message du SAIGIC : « ' + msgSaigic + ' »' : '') + '.' } : { etat: 'echec', message: 'Confirmation cliquée mais le statut lu est « ' + (n ? n.statut || 'vide' : 'absent') + ' »' + (msgSaigic ? ' · message du SAIGIC : « ' + msgSaigic + ' »' : '') + ' : à vérifier sur le SAIGIC.' };
           apres.forEach((l) => { stat[l.code] = l; liste = apres; });
           await appeler('scan', { lignes: apres, message: 'Relecture après ' + o.code_pesee });
         }
@@ -233,7 +244,7 @@
     } catch (e) {
       dit('⚠ ' + (e && e.message || e));
       try { await appeler('signe', { message: '⚠ ' + String(e && e.message || e).slice(0, 200) }); } catch (x) { /* ignoré */ }
-    } finally { occupe = false; }
+    } finally { agit = false; occupe = false; }
   }
 
   // ---------- Panneau ----------
@@ -269,7 +280,7 @@
     cT.checked = GM_getValue('tours', 'non') === 'oui'; cE.checked = essaiActif();
     cT.onchange = () => GM_setValue('tours', cT.checked ? 'oui' : 'non');
     cE.onchange = () => {
-      if (!cE.checked && !confirm('Passer en MODE RÉEL ?\n\nLe robot approuvera ou contestera vraiment, sur le SAIGIC, les pesées que tu coches dans ORIGEN.')) { cE.checked = true; return; }
+      if (!cE.checked && !(confirmOrig || confirm)('Passer en MODE RÉEL ?\n\nLe robot approuvera ou contestera vraiment, sur le SAIGIC, les pesées que tu coches dans ORIGEN.')) { cE.checked = true; return; }
       GM_setValue('essai', cE.checked ? 'oui' : 'non');
     };
     if (!GM_getValue('token', '')) tok.style.display = '';
