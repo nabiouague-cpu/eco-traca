@@ -6091,7 +6091,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-15-941';
+const APP_VERSION = '2026-12-15-942';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -10919,6 +10919,51 @@ function impSetStatut(code, annee, val){
   impSauver(); render();
 }
 function impSetTexte(code, champ, val){ impEntree(code)[champ] = val; impEntree(code).maj = new Date().toISOString(); impSauver(); }
+
+// ---- Ajout / ouverture / retrait du fichier BIC d'une coopérative pour une année
+function impFichier(code, annee){ const e = (state.impSuivi && state.impSuivi.coops && state.impSuivi.coops[code]) || {}; return e['f'+annee] || null; }
+function impChoisirFichier(code, annee){ const inp = document.getElementById('imp-file'); if (!inp) return; inp.value = ''; inp.setAttribute('data-code', code); inp.setAttribute('data-annee', annee); inp.click(); }
+async function impFichierChoisi(inp){
+  const f = inp.files && inp.files[0]; if (!f) return;
+  const code = inp.getAttribute('data-code'), annee = inp.getAttribute('data-annee');
+  if (f.size > 20*1024*1024){ showToast('Fichier trop lourd (20 Mo maximum).'); return; }
+  const path = 'impots/bic/'+code+'/'+annee+'_'+assainirNomFichier(f.name);
+  showToast('Envoi du BIC…', 'success');
+  try{
+    const ancien = impFichier(code, annee);
+    const { error } = await supabaseClient.storage.from('documents-coop').upload(path, f, { upsert:true, contentType:f.type||'application/pdf' });
+    if (error) throw new Error(error.message);
+    if (ancien && ancien.path && ancien.path !== path) await supabaseClient.storage.from('documents-coop').remove([ancien.path]);
+    const e = impEntree(code); e['f'+annee] = { path, nom:f.name, le:new Date().toISOString(), par:(state.user && state.user.email)||'' }; e['s'+annee] = 'Oui'; e.maj = new Date().toISOString();
+    await impSauver(); render(); showToast('BIC '+annee+' ajouté.', 'success');
+  }catch(err){ showToast('Ajout impossible : '+err.message, 'error'); }
+}
+async function impOuvrirFichier(code, annee){
+  const r = impFichier(code, annee); if (!r) return;
+  const { data, error } = await supabaseClient.storage.from('documents-coop').createSignedUrl(r.path, 600);
+  if (error || !data){ showToast('Ouverture impossible : '+((error && error.message)||'fichier introuvable')); return; }
+  window.open(data.signedUrl, '_blank');
+}
+function impRetirerFichier(code, annee){
+  const r = impFichier(code, annee); if (!r) return;
+  askConfirm('Retirer le BIC '+annee+' de cette coopérative ? Le fichier sera supprimé.', async ()=>{
+    const { error } = await supabaseClient.storage.from('documents-coop').remove([r.path]);
+    if (error){ showToast('Suppression impossible : '+error.message); return; }
+    const e = impEntree(code); delete e['f'+annee]; e['s'+annee] = 'Non'; e.maj = new Date().toISOString();
+    await impSauver(); render(); showToast('BIC retiré.', 'success');
+  });
+}
+
+function impCelluleFichier(l, e){
+  const code = escJs(l.b.code), r = impFichier(l.b.code, l.a);
+  let h = '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">';
+  if (r) h += '<button class="btn btn-ghost btn-compact" onclick="impOuvrirFichier(\''+code+'\','+l.a+')" title="'+esc(r.nom)+'">📄 Ouvrir</button><button class="btn btn-ghost btn-compact" onclick="impChoisirFichier(\''+code+'\','+l.a+')">Remplacer</button><button class="btn btn-ghost btn-compact" onclick="impRetirerFichier(\''+code+'\','+l.a+')" title="Retirer ce BIC">✕</button>';
+  else h += '<button class="btn btn-primary btn-compact" onclick="impChoisirFichier(\''+code+'\','+l.a+')">📎 Ajouter le BIC '+l.a+'</button>';
+  h += '</div>';
+  if (r) h += '<div style="font-size:11px;color:var(--ink-soft);margin-top:4px;max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+esc(r.nom)+' · ajouté le '+dateFr(r.le)+'</div>';
+  else if (e.fichier || l.b.fichier) h += '<div style="font-size:11px;color:var(--ink-soft);margin-top:4px;max-width:240px">'+esc(e.fichier!=null?e.fichier:l.b.fichier)+'</div>';
+  return h;
+}
 function impFiltrer(v){ state.impQ = v; const q = String(v||'').toLowerCase(); document.querySelectorAll('#imp-bic-tbl tbody tr').forEach(tr=>{ tr.style.display = (!q || (tr.getAttribute('data-q')||'').indexOf(q)>=0) ? '' : 'none'; }); }
 function impSetFiltre(k, v){ state['imp'+k] = v; render(); }
 // ---- Calculs
@@ -11008,19 +11053,20 @@ function impVueBic(){
   if (state.impQ){ const q = String(state.impQ).toLowerCase(); L = L.filter(l=>(l.b.nom+' '+l.b.code+' '+l.cl.map(c=>c[0]).join(' ')+' '+l.a).toLowerCase().indexOf(q)>=0); }
   L.sort((x,y)=>y.vol-x.vol);
   const kp = IMPOTS_ANNEES.map(a=>{ const p = S.par[a]; return impKpi(p.oui+' / '+p.n,'BIC '+a,impNb(p.vol/1000)+' t livrées',p.non?'alerte':'ok',impPct(p.oui,p.n)); }).join('');
-  let h = '<div class="imp-kpis">'+kp+'</div>';
+  let h = '<input type="file" id="imp-file" accept=".pdf,.jpg,.jpeg,.png" style="display:none" onchange="impFichierChoisi(this)">';
+  h += '<div class="imp-kpis">'+kp+'</div>';
   h += '<div class="imp-barre">'+filtres.map(([k,l])=>'<button class="imp-chip'+(f===k?' active':'')+'" onclick="impSetFiltre(\'F\',\''+k+'\')">'+l+'</button>').join('')
     + '<span style="width:8px"></span>'+['toutes'].concat(IMPOTS_ANNEES.map(String)).map(a=>'<button class="imp-chip'+(an===a?' active':'')+'" onclick="impSetFiltre(\'A\',\''+a+'\')">'+(a==='toutes'?'Toutes les années':a)+'</button>').join('')
     + '<input type="search" placeholder="Chercher une coopérative, un code, un client…" value="'+esc(state.impQ||'')+'" oninput="impFiltrer(this.value)" style="flex:1;min-width:220px;max-width:360px"></div>';
   h += '<div style="font-size:12px;color:var(--ink-soft);margin:0 0 8px">'+L.length+' ligne(s). Une ligne = une coopérative livrant une année (année de la pesée). Le statut se règle ici et est enregistré.</div>';
-  h += '<div class="achats-defile"><table class="tbl-fiches imp-tbl" id="imp-bic-tbl"><thead><tr><th>Coopérative</th><th>Année</th><th>Client(s)</th><th class="num">Volume (kg)</th><th>BIC</th><th>Fichier / où le trouver</th></tr></thead><tbody>'
+  h += '<div class="achats-defile"><table class="tbl-fiches imp-tbl" id="imp-bic-tbl"><thead><tr><th>Coopérative</th><th>Année</th><th>Client(s)</th><th class="num">Volume (kg)</th><th>BIC</th><th>Fichier BIC</th></tr></thead><tbody>'
     + L.map(l=>{ const e = (state.impSuivi && state.impSuivi.coops && state.impSuivi.coops[l.b.code]) || {}, cls = l.st==='Oui'?'oui':l.st==='Non'?'non':l.st==='Fichier sans année'?'sans':'';
       const cl = l.cl.map(c=>esc(c[0])+' ('+impNb(c[1]/1000)+' t)').join(', ');
       const q = (l.b.nom+' '+l.b.code+' '+l.cl.map(c=>c[0]).join(' ')+' '+l.a).toLowerCase();
       return '<tr data-q="'+esc(q)+'"><td><b>'+esc(l.b.nom)+'</b><div style="font-size:12px;color:var(--ink-soft)">'+esc(l.b.code)+(l.b.type==='autre'?' · fournisseur hors coopérative':'')+'</div></td>'
         + '<td>'+l.a+'</td><td style="font-size:12px">'+cl+'</td><td class="num">'+impNb(l.vol)+'</td>'
         + '<td><select class="imp-sel '+cls+'" onchange="impSetStatut(\''+escJs(l.b.code)+'\','+l.a+',this.value)">'+IMPOTS_STATUTS.map(([k,t])=>'<option value="'+k+'"'+(l.st===k?' selected':'')+'>'+t+'</option>').join('')+'</select></td>'
-        + '<td><input type="text" value="'+esc(e.fichier!=null?e.fichier:(l.b.fichier||''))+'" placeholder="nom du fichier, dossier…" onchange="impSetTexte(\''+escJs(l.b.code)+'\',\'fichier\',this.value)" style="width:100%;min-width:200px;font-size:12px"></td></tr>'; }).join('')
+        + '<td>'+impCelluleFichier(l, e)+'</td></tr>'; }).join('')
     + (L.length ? '' : '<tr><td colspan="6" style="text-align:center;color:var(--ink-soft);padding:24px">Rien dans cette sélection.</td></tr>')
     + '</tbody></table></div>';
   return h;
