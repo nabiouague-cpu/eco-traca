@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ORIGEN → OBC (automate de saisie des achats)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.4.92
+// @version      0.4.93
 // @description  Renseigne l'ERP OBC (onpointsunrise.com) à partir d'un lot copié depuis ORIGEN : compte tiers, coopérative, transporteur, producteur, connaissement brousse, données livraison, pesée, bordereau. Cherche avant de créer, remplit chaque écran et s'arrête avant « Enregistrer » pour validation.
 // @author       ECORIGINE — ORIGEN
 // @match        https://onpointsunrise.com/*
@@ -14,7 +14,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.4.92';
+  const VERSION = '0.4.93';
   const CLE = 'origen_obc_etat';
   const ORIGEN_URL = 'https://nabiouague-cpu.github.io/eco-traca/index.html';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/obc-file';   // file d'attente ORIGEN (lecture des lots, retour des résultats)
@@ -305,7 +305,7 @@
     let valid = ''; try { valid = await validerWorkflowBordereau(e); journal(e, 'Validation du workflow : ' + valid); } catch (er) { valid = 'impossible (' + (er && er.message || er) + ') : à approuver à la main'; }
     await rapporter(e.lot.achat_id, 'saisi', '', num);
     const ratt = noterRattrape(f, e.lot);
-    f.saisis = (f.saisis || 0) + 1; f.consecutifs = 0; if (f.relances) delete f.relances[e.lot.achat_id]; ecrireFile(f); noterResultat(true, e.lot.connaissement.numero + ' : saisi et contrôlé dans OBC (bordereau ' + num + '). Tous les champs concordent avec ORIGEN. Workflow : ' + valid + '.' + (ratt ? ' ⚠ La saisie avait échoué (' + ratt.texte + ') : refaite, rattrapée et validée.' : ''));
+    f.saisis = (f.saisis || 0) + 1; f.consecutifs = 0; if (f.relances) delete f.relances[e.lot.achat_id]; if (f.autoRefaire) delete f.autoRefaire[e.lot.achat_id]; ecrireFile(f); noterResultat(true, e.lot.connaissement.numero + ' : saisi et contrôlé dans OBC (bordereau ' + num + '). Tous les champs concordent avec ORIGEN. Workflow : ' + valid + '.' + (ratt ? ' ⚠ La saisie avait échoué (' + ratt.texte + ') : refaite, rattrapée et validée.' : ''));
     effacerEtat(); afficherEtat(); afficherFile(); dormir(600).then(boucle);
   }
   // ---------- mémoire des anomalies (0.4.78) ----------
@@ -321,7 +321,7 @@
     { id: 'liste-non-prise-en-compte', motif: /Liste non prise en compte par OBC/i, resume: 'une liste déroulante d\u2019OBC (campagne, connaissement usine…) ne retient pas la valeur : regarder « OBC contient » pour voir si l\u2019élément est déjà consommé ou absent', corrigee: null },
     { id: 'pesee-non-reconnue-bordereau', motif: /Pesée brousse : .* non reconnu dans la liste OBC/i, resume: 'la pesée n\u2019est pas proposée par le formulaire du bordereau (déjà dans un bordereau, incomplète ou absente : voir « OBC contient »)', corrigee: null },
     { id: 'session-obc', motif: /HTTP (401|403) sur/i, resume: 'session OBC expirée ou refus d\u2019OBC : la file se met en pause, il faut se reconnecter à OBC puis relancer la file', corrigee: '0.4.88 (pause de la file, camion laissé à faire)' },
-    { id: 'fournisseur-bordereau', motif: /fournisseur du bordereau est introuvable/i, resume: 'OBC ne retrouve pas le fournisseur à partir de la pesée', corrigee: '0.4.90 (nouveaux essais 45 s / 90 s / 150 s avant de compter un échec) ; 0.4.92 (relances remises à zéro à chaque lancement, attente plus longue après le choix de la pesée aux reprises)' }
+    { id: 'fournisseur-bordereau', motif: /fournisseur du bordereau est introuvable/i, resume: 'OBC ne retrouve pas le fournisseur à partir de la pesée', corrigee: '0.4.90 (nouveaux essais 45 s / 90 s / 150 s avant de compter un échec) ; 0.4.92 (relances remises à zéro à chaque lancement, attente plus longue après le choix de la pesée aux reprises) ; 0.4.93 (Noah ferme la fenêtre d\'erreur et refait seul le camion à partir des données livraison, une fois)' }
   ];
   // 0.4.80 : à chaque échec, Noah va LUI-MÊME regarder dans OBC (lecture seule) où en est le camion et l'écrit dans le message d'échec :
   // brousse / livraison / pesée / bordereau présents ou absents (avec leur ligne), listes ouvertes du formulaire (nombre d'options, campagne choisie).
@@ -368,7 +368,16 @@
     return (String(texte) + marque + (diag ? ' | OBC contient : ' + diag : '') + vis + ctx).slice(0, 1800);
   }
   async function echecLot(e, msg) {
+    fermerFenetresOBC();   // 0.4.93 : plus de fenêtre d'erreur laissée ouverte sur la page
     const f = lireFile(); const texte = ETAPES[e.etape - 1] + ' : ' + msg;
+    // 0.4.93 : « fournisseur du bordereau introuvable » = OBC n'a pas de fournisseur sur les données livraison / la pesée de CE camion (constaté deux fois sur SC081885-2026-2-51 : refaire le même formulaire ne change rien).
+    // Noah refait lui-même ce camion à partir des données livraison (UNE seule fois par camion), comme le conseil affiché dans son panneau. Garde-fous : jamais si un bordereau existe déjà dans OBC ; ce camion seul ; chaque suppression est relue.
+    if (/fournisseur du bordereau est introuvable/i.test(msg) && e.lot && !((f.autoRefaire || {})[e.lot.achat_id])) {
+      f.autoRefaire = f.autoRefaire || {}; f.autoRefaire[e.lot.achat_id] = Date.now(); ecrireFile(f);
+      journal(e, 'Fournisseur du bordereau introuvable : Noah refait ce camion seul à partir des données livraison (suppression dans OBC de la pesée et des données livraison de ce camion, puis ressaisie avec ORIGEN)'); ecrireEtat(e);
+      if (await refaireDepuis(8, true)) return;
+      const e5 = lireEtat() || e; journal(e5, 'Reprise automatique impossible : le camion suit le circuit normal des échecs'); ecrireEtat(e5);
+    }
     // Incident passager d'OBC (redirection vers le menu, formulaire disparu) avant la pesée : rien de risqué n'est enregistré ;
     // Noah remet lui-même le lot en file (3 fois au plus) après une pause, sans le compter comme échec.
     // 0.4.91 : valable à TOUTES les étapes (chaque étape recontrôle ce qui est déjà dans OBC avant d'écrire, donc une reprise ne crée jamais de doublon) et pour tous les refus passagers
@@ -433,6 +442,18 @@
   }
   function erreurVisible() { return [...document.querySelectorAll('.toast-error .toast-message, .toast-error, .alert-danger, .swal2-html-container, .field-validation-error, .validation-summary-errors, .text-danger, .has-error .help-block, .invalid-feedback, .toast-warning, .toast-info')].filter((x) => x.offsetParent !== null).map((x) => x.textContent.trim()).filter(Boolean).slice(0, 2).join(' | ').slice(0, 220); }
   // Si OBC demande une confirmation après « Enregistrer » (boîte SweetAlert / Bootbox), on l'accepte.
+  // 0.4.93 : ferme la fenêtre d'OBC (SweetAlert, Bootbox, modale) en cliquant sur son bouton OK. À n'appeler qu'APRÈS avoir lu et gardé son texte.
+  function fermerFenetresOBC() {
+    try {
+      const vis = (x) => x && x.offsetParent !== null;
+      let n = 0;
+      [...document.querySelectorAll('.swal2-confirm, .swal-button--confirm, .bootbox-accept, .sweet-alert .confirm')].filter(vis).forEach((b) => { try { b.click(); n++; } catch (_) { /* ignoré */ } });
+      if (!n) { const boite = [...document.querySelectorAll('.swal2-popup, .swal-modal, .sweet-alert, .bootbox, .modal.show, .modal.in')].find(vis);
+        const ok = boite && [...boite.querySelectorAll('button, input[type=button], a.btn')].filter(vis).find((b) => /^\s*(ok|fermer|oui)\s*$/i.test(b.textContent || b.value || ''));
+        if (ok) { ok.click(); n++; } }
+      return n;
+    } catch (_) { return 0; }
+  }
   function confirmerBoite() {
     let n = 0;
     const t = setInterval(() => {
@@ -441,6 +462,7 @@
       const txt = boite ? String(boite.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 300) : '';
       if (txt && /introuvable|erreur|impossible|invalide|refus|échec|echec|n'existe|obligatoire|interdit|doit |non enregistr|existe d[ée]j[àa]|d[ée]j[àa] (enregistr|dans la base|utilis)/i.test(txt)) {
         clearInterval(t); const ee = lireEtat(); if (ee) { ee.erreurBoite = txt; journal(ee, 'Fenêtre OBC : ' + txt); ecrireEtat(ee); }
+        setTimeout(() => { if (fermerFenetresOBC()) { const e3 = lireEtat(); if (e3) { journal(e3, 'Fenêtre d\'erreur fermée (OK) par Noah'); ecrireEtat(e3); } } }, 500);   // 0.4.93 : le texte est gardé, on ferme la fenêtre pour ne pas bloquer la page
         return;
       }
       const b = [...document.querySelectorAll('.swal2-confirm, .swal-button--confirm, .bootbox-accept, .sweet-alert .confirm')].find((x) => x.offsetParent !== null);
@@ -1673,7 +1695,7 @@
   }
   const NOMS_REPRISE = { 7: 'la saisie depuis le début', 8: 'les données livraison', 9: 'la pesée', 10: 'le bordereau' };
   // k = 8 (données livraison), 9 (pesée) ou 10 (bordereau) : supprime dans OBC ce qui est après ce point (bordereau, puis pesée, puis livraison), seulement après confirmation, puis Noah refait avec ORIGEN.
-  async function refaireDepuis(k) {
+  async function refaireDepuis(k, auto) {   // auto (0.4.93) : appelé par Noah lui-même, sans confirmation, jamais si un bordereau existe ; renvoie true si la reprise est lancée
     let e = lireEtat(); let reprisDepuisFile = false;
     if (!e || !e.lot) {
       // Pas de lot en mémoire (il a été mis en échec) : on le retrouve dans ORIGEN.
@@ -1695,19 +1717,20 @@
     try {
       const brs = k <= 7 ? await existeBrousse(e) : null, liv = k <= 8 ? await existeUsine(e) : null, pes = k <= 9 ? await existePesee(e) : null, bor = await existeBordereau(e);
       [['connaissement brousse', brs], ['données livraison', liv], ['pesée', pes], ['bordereau', bor]].forEach(([n, x]) => { if (x && x.illisible) throw new Error('OBC plante en affichant la liste « ' + n + ' » : rien n\'a été supprimé. Corrige à la main ou dis-le-moi.'); });
+      if (auto && bor) throw new Error('un bordereau existe déjà dans OBC pour ce camion : pas de suppression automatique');
       const nv = (i) => Number(String(pes && pes.c[i] || '').replace(/[\s  ]/g, '').replace(',', '.'));
       const attP = Number(e.lot.pesee.poids_net_paye_attendu) || NaN;
       // Depuis la pesée seulement : une pesée identique à ORIGEN est protégée. Depuis les données livraison ou le bordereau, c'est ton choix explicite (confirmation ci-dessous).
       if (k === 9 && pes && nv(5) > 0 && nv(8) > 0 && nv(10) > 0 && isFinite(attP) && Math.abs(nv(10) - attP) < 0.5 && !confirm('La pesée ' + e.lot.pesee.code + ' a les bons poids dans OBC (net payé ' + pes.c[10] + ').\n\nLa supprimer quand même pour la refaire (par exemple parce qu\'elle a été enregistrée sans fournisseur ni certification) ?')) return;
       const lignes = []; if (bor) lignes.push('le bordereau ' + (e.lot.bordereau && e.lot.bordereau.numero || '')); if (pes) lignes.push('la pesée ' + e.lot.pesee.code + ' (brut ' + pes.c[5] + ', net payé ' + pes.c[10] + ')'); if (liv) lignes.push('les données livraison ' + e.lot.connaissement.numero); if (brs) lignes.push('le connaissement brousse ' + e.lot.connaissement.numero);
-      if (lignes.length && !confirm('SUPPRIMER dans OBC, dans cet ordre (camion ' + e.lot.connaissement.numero + ' uniquement) :\n' + lignes.map((x, i) => (i + 1) + ') ' + x).join('\n') + '\n\nLa suppression est définitive. Rien d\'autre ne sera touché. Noah refera ensuite ' + NOMS_REPRISE[k] + (k < 10 ? ' et la suite' : '') + ' avec les valeurs d\'ORIGEN. Continuer ?')) return;
+      if (lignes.length && !auto && !confirm('SUPPRIMER dans OBC, dans cet ordre (camion ' + e.lot.connaissement.numero + ' uniquement) :\n' + lignes.map((x, i) => (i + 1) + ') ' + x).join('\n') + '\n\nLa suppression est définitive. Rien d\'autre ne sera touché. Noah refera ensuite ' + NOMS_REPRISE[k] + (k < 10 ? ' et la suite' : '') + ' avec les valeurs d\'ORIGEN. Continuer ?')) return;
       if (bor) { await supprimerLigne('AgroAchatBordereauReception', bor); journal(e, 'Bordereau supprimé dans OBC (reprise à partir de ' + NOMS_REPRISE[k] + ')'); if (await encore(existeBordereau, e)) throw new Error('Le bordereau est toujours dans OBC après suppression : arrêt' + repSuppr() + ', rien d\'autre n\'est touché'); }
       if (pes) { await supprimerLigne('AgroAchatPeseeBrousse', pes); journal(e, 'Pesée supprimée dans OBC (reprise à partir de ' + NOMS_REPRISE[k] + ')'); if (await encore(existePesee, e)) throw new Error('La pesée est toujours dans OBC après suppression : arrêt' + repSuppr() + ''); }
       if (liv) { await supprimerLigne('AgroAchatConnaissementUsine', liv); journal(e, 'Données livraison supprimées dans OBC (reprise à partir de ' + NOMS_REPRISE[k] + ')'); if (await encore(existeUsine, e)) throw new Error('Les données livraison sont toujours dans OBC après suppression : arrêt' + repSuppr() + ''); }
       if (brs) { await supprimerLigne('AgroAchatConnaissementBrousse', brs); journal(e, 'Connaissement brousse supprimé dans OBC (reprise depuis le début)'); if (await encore(existeBrousse, e)) throw new Error('Le connaissement brousse est toujours dans OBC après suppression : arrêt' + repSuppr() + ''); }
       if (reprisDepuisFile) { try { await api('reprendre', { achat_id: e.lot.achat_id }); } catch (er) { /* la file sera resynchronisée à la fin du lot */ } ecrireEtat(e); }
-      const e2 = lireEtat(); e2.etape = k === 7 ? 1 : k; if (k === 7) e2.ids = {}; e2.statut = 'a_faire'; e2.erreur = null; e2.pause = false; e2.note = 'Reprise à partir de ' + NOMS_REPRISE[k] + ' après suppression dans OBC.'; if (e2.fait) { for (let j = (k === 7 ? 1 : k); j <= 10; j++) delete e2.fait[j]; } delete e2.t_save; delete e2.cliques; delete e2.verifErr; delete e2.sous; delete e2.origineEssayee; delete e2.usineEssayee; ecrireEtat(e2); afficherEtat(); boucle();
-    } catch (err) { const e3 = lireEtat() || e; e3.erreur = 'Reprise : ' + (err && err.message || err); ecrireEtat(e3); afficherEtat(); }
+      const e2 = lireEtat(); e2.etape = k === 7 ? 1 : k; if (k === 7) e2.ids = {}; e2.statut = 'a_faire'; e2.erreur = null; e2.pause = false; e2.note = 'Reprise à partir de ' + NOMS_REPRISE[k] + ' après suppression dans OBC.'; if (e2.fait) { for (let j = (k === 7 ? 1 : k); j <= 10; j++) delete e2.fait[j]; } delete e2.t_save; delete e2.cliques; delete e2.verifErr; delete e2.sous; delete e2.origineEssayee; delete e2.usineEssayee; ecrireEtat(e2); afficherEtat(); boucle(); return true;
+    } catch (err) { const e3 = lireEtat() || e; if (auto) { journal(e3, 'Reprise automatique : ' + (err && err.message || err)); ecrireEtat(e3); return false; } e3.erreur = 'Reprise : ' + (err && err.message || err); ecrireEtat(e3); afficherEtat(); }
   }
   const refaireDepuisPesee = () => refaireDepuis(9);
 
