@@ -6091,7 +6091,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-15-947';
+const APP_VERSION = '2026-12-16-948';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -23570,6 +23570,7 @@ async function loadAll(silencieux){
       (async()=>{ try{ const rs = await supabaseClient.from('sites_usinage').select('*'); if (rs && !rs.error) state.sitesUsinage = rs.data||[]; }catch(e){ console.warn('sites_usinage', e); } })(),
       (async()=>{ const { data: av, error: avErr } = await supabaseClient.from('saigic_connaissements_vus').select('*').eq('a_tracer', true).is('trace_le', null).order('premiere_vue_le', { ascending:false });
         state.saigicATracer = avErr ? (state.saigicATracer||[]) : (av || []); })(),
+      (async()=>{ try{ const ca = await supabaseClient.from('tracage_journal').select('cooperative_id,connaissement').eq('statut','camion_annule').limit(5000); if (ca && !ca.error) state.camionsAnnules = new Set((ca.data||[]).map(x=>x.cooperative_id+'|'+String(x.connaissement||'').trim().toUpperCase())); }catch(e){} })(),
       (async()=>{ const ts = await supabaseClient.from('tracabilite_simulee').select('*'); state.tracaSim = ts.error ? (state.tracaSim||[]) : (ts.data||[]); })(),
       (async()=>{ const ce = await supabaseClient.from('connaissements_externes').select('*'); state.connExt = ce.error ? (state.connExt||[]) : (ce.data||[]); })(),
       (async()=>{ const fp = await supabaseClient.from('fournisseurs_potentiels').select('*').order('ajoute_le'); state.fournPot = fp.error ? (state.fournPot||[]) : (fp.data||[]); })(),
@@ -24603,7 +24604,8 @@ function ocSimCumulDepart(prods, coopId, campagneId, tenir, sauf){
 const OC_SANS_ESTIMATION = new Set(['coop_1791982279913', 'coop_1791979043195', 'coop_1791991240128']);   // CTW (08/12), JATROPHAR et COOP-CA-DMD (08/12, v862)
 // v862 (règle de Nabi, 08/12) : pour ces coopératives, un camion livré ailleurs (numéro sans information, ou client final différent du nôtre) est IGNORÉ :
 // ni simulé, ni estimé, aucun volume réservé sur les producteurs. Seuls sont tracés les camions reçus chez nous et ceux livrés chez le même client final.
-function ocSimIgnore(coopId, r){ if (!OC_SANS_ESTIMATION.has(coopId)) return false; if (!r) return true; return !!r.externe && !r.extCommun; }
+function ocSimIgnore(coopId, r, code){ if (!r && code && ocCamionAnnule(coopId, code)) return true;   // v948 : numéro d'un camion ANNULÉ (jamais existé) : ni simulé ni estimé
+  if (!OC_SANS_ESTIMATION.has(coopId)) return false; if (!r) return true; return !!r.externe && !r.extCommun; }
 function ocSimuler(pl){
   const coopId = pl.coopId, g = ocSimGroupes(coopId).find(x=>x.cle===pl.groupeCle); if (!g) return null;
   const camp = (state.campagnes||[]).find(c=>c.id===pl.campagneId) || null;
@@ -24616,7 +24618,7 @@ function ocSimuler(pl){
     const code = r ? r.code : g.cle+'-'+seq;
     const ligne = { seq, reel:!!r && !r.externe, externe:!!(r && r.externe), code, kg, iso:dateDe(seq), alloc:[], manque:0 };
     // v847 : numéro manquant sans aucune info (client inconnu) : on ne le trace pas, mais on l'ESTIME à 35 t et on réserve ce volume sur les producteurs (plafonds 70 %).
-    if (ocSimIgnore(coopId, r)){ ligne.ignore = true; ligne.kg = 0; camions.push(ligne); continue; }
+    if (ocSimIgnore(coopId, r, code)){ ligne.ignore = true; ligne.kg = 0; camions.push(ligne); continue; }
     if (!r) ligne.estime = true;
     if (traces.has(code)){ ligne.trace = true; camions.push(ligne); continue; }   // déjà tracé pour de bon : il pèse déjà dans le cumul
     const a = ocSimAllouer(prods, cumul, pl.campagneId, kg, r ? r.sacs : 0); ligne.alloc = a.alloc; ligne.manque = a.manque;
@@ -24809,7 +24811,7 @@ async function ocSimCombler(coopId, campagneId, code, courant, pminT){
     const r = reels.get(seq), code_s = r ? r.code : c.cle+'-'+seq;
     if (deja.has(seq) || traces.has(code_s)) continue;
     // v847 : numéro manquant sans info (client inconnu) : estimé à 35 t pour réserver le potentiel des producteurs (sauf coopératives de OC_SANS_ESTIMATION)
-    if (ocSimIgnore(coopId, r)) continue;
+    if (ocSimIgnore(coopId, r, code_s)) continue;
     const kg = r ? (Math.max(0, Math.round(r.kg)) || pmin) : pmin;
     const a = ocSimAllouer(prods, cumul, campagneId, kg, r ? r.sacs : 0);
     lignes.push(ocSimLigneBase(coopId, campagneId, c.cle, { seq, code:code_s, kg, iso:dateDe(seq), reel:!!r && !r.externe, alloc:a.alloc, manque:a.manque }));
@@ -32029,6 +32031,102 @@ async function annulerConnaissementRefoule(achatId){
       }catch(e){
         showToast('Échec de l\'annulation : '+e.message);
       }
+    }
+  );
+}
+
+// ===== v948 : « Annuler le connaissement » (camion ANNULÉ, différent d'un camion REFOULÉ) =====
+// Un connaissement annulé (mauvaise immatriculation, par ex.) n'existe plus : son numéro disparaît et le même chargement est repris sous un NOUVEAU
+// numéro. Ce n'est donc pas une double utilisation du volume. Contrairement au refoulé (volume qui reste compté), on fait comme si le camion
+// n'avait jamais existé : le connaissement et son traçage producteur sont retirés (sauvegardés dans achats_tracage_archive), la simulation du camion
+// est effacée, la fiche et la demande associées sont annulées, et les volumes sont restitués aux producteurs (ils redeviennent disponibles).
+// Le numéro est mémorisé (tracage_journal, statut « camion_annule ») pour que la simulation ne le prenne pas pour un numéro manquant à estimer à 35 t.
+// Le connaissement SAIGIC « vu » est gardé (la veille ne le recrée donc jamais) mais n'est plus « à tracer ».
+function ocCamionAnnule(coopId, code){ return !!(state.camionsAnnules && state.camionsAnnules.has(coopId+'|'+String(code||'').trim().toUpperCase())); }
+async function annulerConnaissementCamion(achatId){
+  const a = (state.achats||[]).find(x=>x.id===achatId);
+  if (!a || !a.connaissement || a.producteur_id) return;
+  const conn = String(a.connaissement).trim(), coopId = a.cooperative_id;
+  if (a.refoulee){ showToast('Ce camion est marqué refoulé : son volume reste compté. Un camion annulé et un camion refoulé sont deux cas différents.'); return; }
+  // Garde : rien n'est retiré si le camion est déjà saisi dans OBC, déclaré, payé, pesé sur ticket ou dans un lot d'usinage.
+  let garde = !!(a.obc_saisi_le || a.declaration_ra_le || a.declaration_ft_le || a.bordereau_groupe_le);
+  if (!garde){
+    try{
+      const q = await Promise.all([
+        supabaseClient.from('paiements').select('id',{count:'exact',head:true}).eq('achat_id', a.id),
+        supabaseClient.from('tickets_pesee').select('achat_id',{count:'exact',head:true}).eq('achat_id', a.id),
+        supabaseClient.from('lots_usinage_achats').select('id',{count:'exact',head:true}).eq('achat_id', a.id) ]);
+      garde = q.some(r=>r && (r.error || (r.count||0)>0));
+    }catch(e){ garde = true; }
+  }
+  if (garde){ showToast('Ce camion est déjà saisi dans OBC, déclaré, payé ou pesé : on ne l\'annule pas d\'ici. Retire d\'abord ces étapes (ou dis-moi comment le traiter).'); return; }
+  const lignes = (state.achats||[]).filter(x=>x.cooperative_id===coopId && x.producteur_id && String(x.connaissement||'').trim()===conn);
+  const kgProd = lignes.reduce((t,x)=>t+(Number(x.quantite_kg)||0),0), nProd = new Set(lignes.map(x=>x.producteur_id)).size;
+  askConfirm(
+    'Annuler le connaissement '+conn+' ?\n\n'
+    + 'Ce camion a été ANNULÉ (et non refoulé) : son numéro n\'existe plus. ORIGEN va faire comme s\'il n\'avait jamais existé :\n'
+    + '- retirer le connaissement et son achat ('+fmtKg(a.quantite_kg)+')\n'
+    + '- retirer son traçage : '+(lignes.length ? fmtNum(lignes.length)+' ligne(s), '+fmtNum(nProd)+' producteur(s), '+fmtKg(kgProd)+' RESTITUÉS aux producteurs' : 'aucune ligne producteur')+'\n'
+    + '- effacer sa simulation et annuler la fiche et la demande de fiche associées\n'
+    + '- ne plus le compter comme camion manquant\n\n'
+    + 'Tout est sauvegardé dans l\'archive. Si le chargement est repris sous un nouveau numéro, il suivra le circuit normal.\n'
+    + 'Pour un camion refoulé pour défaut de qualité, utilise plutôt « Camion refoulé ».',
+    async () => {
+      try{
+        const motif = 'Connaissement annulé (camion annulé, volumes restitués aux producteurs)';
+        // 1) Sauvegarde puis retrait des lignes producteur du traçage
+        const { data: rowsDb } = await supabaseClient.from('achats').select('*').eq('cooperative_id', coopId).eq('connaissement', conn).not('producteur_id','is',null).limit(5000);
+        const rows = rowsDb || [];
+        for (let i=0;i<rows.length;i+=200){
+          const { error } = await supabaseClient.from('achats_tracage_archive').insert(rows.slice(i,i+200).map(r=>({ cooperative_id:coopId, connaissement:conn, motif:motif, achat:r })));
+          if (error) throw new Error('sauvegarde impossible, rien n\'a été retiré : '+error.message);
+        }
+        const { error: eArch } = await supabaseClient.from('achats_tracage_archive').insert({ cooperative_id:coopId, connaissement:conn, motif:motif, achat:Object.assign({}, a, { _annulation:true }) });
+        if (eArch) throw new Error('sauvegarde impossible, rien n\'a été retiré : '+eArch.message);
+        const ids = rows.map(r=>r.id);
+        for (let i=0;i<ids.length;i+=200){
+          const { error } = await supabaseClient.from('achats').delete().in('id', ids.slice(i,i+200));
+          if (error) throw error;
+        }
+        state.achats = (state.achats||[]).filter(x=>!(x.cooperative_id===coopId && x.producteur_id && String(x.connaissement||'').trim()===conn));
+        // 2) Fiche de traçabilité générée, fichiers et demandes associés
+        const fiches = Array.from(new Set(rows.map(r=>r.fiche_generation_id).filter(Boolean)));
+        for (let i=0;i<fiches.length;i+=100) await supabaseClient.from('fiches_tracabilite_generees').delete().in('id', fiches.slice(i,i+100));
+        const { data: fichiers } = await supabaseClient.from('demande_fichiers').select('id,path,demande_id').eq('type','product_movements').eq('connaissement', conn);
+        let dIds = [];
+        if (fichiers && fichiers.length){
+          try{ await supabaseClient.storage.from('documents-coop').remove(fichiers.map(f=>f.path)); }catch(e){}
+          const fIds = fichiers.map(f=>f.id);
+          await supabaseClient.from('demande_fichiers').delete().in('id', fIds);
+          state.demandeFichiers = (state.demandeFichiers||[]).filter(x=>!fIds.includes(x.id));
+          dIds = Array.from(new Set(fichiers.map(f=>f.demande_id)));
+          await supabaseClient.from('demandes').update({ statut:'annulee', commentaire_ecorigine:'Connaissement annulé — camion annulé.' }).in('id', dIds);
+        }
+        const { data: dSans } = await supabaseClient.from('demandes').update({ statut:'annulee', commentaire_ecorigine:'Connaissement annulé — camion annulé.' }).eq('connaissement', conn).eq('statut','demandee').select('id');
+        const tousD = new Set(dIds.concat((dSans||[]).map(d=>d.id)));
+        (state.demandesCoop||[]).forEach(d=>{ if (tousD.has(d.id)){ d.statut = 'annulee'; d.commentaire_ecorigine = 'Connaissement annulé — camion annulé.'; } });
+        // 3) Simulation / réservation de ce camion
+        const rs = await supabaseClient.from('tracabilite_simulee').delete().eq('cooperative_id', coopId).eq('code_connaissement', conn);
+        if (!rs.error) state.tracaSim = (state.tracaSim||[]).filter(r=>!(r.cooperative_id===coopId && String(r.code_connaissement||'').trim()===conn));
+        // 4) Le connaissement lui-même (achat + connaissement de B éventuel)
+        await ocSupprimerConnaissementInterne(coopId, conn, a.id);
+        // 5) Connaissement SAIGIC vu : gardé (jamais recréé) mais plus « à tracer »
+        try{
+          const { data: vus } = await supabaseClient.from('saigic_connaissements_vus').select('id,donnees').eq('code_connaissement', conn);
+          for (const v of (vus||[])){
+            const don = Object.assign({}, v.donnees||{}, { _annule_origen: new Date().toISOString() });
+            await supabaseClient.from('saigic_connaissements_vus').update({ a_tracer:false, trace_le:null, achat_id:null, donnees:don }).eq('id', v.id);
+          }
+          state.saigicATracer = (state.saigicATracer||[]).filter(x=>String(x.code_connaissement||'').trim()!==conn);
+          state.connNouveaux = (state.connNouveaux||[]).filter(x=>String(x.code_connaissement||'').trim()!==conn);
+        }catch(e){ console.warn('Connaissement SAIGIC non mis à jour :', e && e.message); }
+        // 6) Mémoire du numéro annulé + journal
+        await ocTracageJournal([{ coopId, code:conn, statut:'camion_annule', kg:Number(a.quantite_kg)||0, lignes:rows.length, producteurs:nProd, detail:{ motif:'connaissement annulé (camion annulé, pas refoulé)', kg_restitues:kgProd } }]);
+        state.camionsAnnules = state.camionsAnnules || new Set(); state.camionsAnnules.add(coopId+'|'+conn.toUpperCase());
+        state.fichesTracabilite = null; try{ _dossCache = null; }catch(e){}
+        showToast('Connaissement '+conn+' annulé : '+(rows.length ? fmtKg(kgProd)+' restitués à '+fmtNum(nProd)+' producteur(s)' : 'aucun traçage à restituer')+'. Comme si le camion n\'avait jamais existé.', 'success');
+        render();
+      }catch(e){ showToast('Échec de l\'annulation du connaissement : '+(e && e.message ? e.message : e)); render(); }
     }
   );
 }
@@ -39845,6 +39943,7 @@ function detailAchatHtml(a, etat){
       : ab('obcCopierLot(\''+a.id+'\')', '🤖', 'Saisir dans OBC', 'act-obc', 'Copie le lot pour l\'automate OBC (Chrome)')+'<button type="button" class="act-lien" onclick="obcMarquer(\''+a.id+'\', true)" title="Marquer cette livraison comme déjà saisie dans OBC">déjà saisi</button>') : '';
   const grpConn = ab('openModal(\'achat\','+esc(JSON.stringify(a)).replace(/&#39;/g,"&apos;")+')', '✎', 'Modifier', '', 'Modifier le connaissement')
     + (a.connaissement && !a.producteur_id ? ab('supprimerConnaissement(\''+a.id+'\')', '⌫', 'Supprimer', 'act-danger', 'Retire ce connaissement et son achat, sans toucher aux producteurs ni à la demande') : '')
+    + (a.connaissement && !a.producteur_id && !a.refoulee ? ab('annulerConnaissementCamion(\''+a.id+'\')', '↩', 'Annuler le connaissement', 'act-danger', 'Camion ANNULÉ (pas refoulé) : retire le connaissement et son traçage, restitue les volumes aux producteurs, comme si le camion n\'avait jamais existé') : '')
     + (a.refoulee ? '<span class="hint" title="'+esc(MSG_PESEE_REFOULEE)+'">Camion refoulé — volume compté, non acheté</span>'
         : ab((a.connaissement?'annulerConnaissementRefoule':'deleteAchat')+'(\''+a.id+'\')', '⛔', a.connaissement ? 'Camion refoulé' : 'Supprimer', 'act-danger', 'Marquer ce camion comme refoulé à l\'usine'));
   const grp = (t, h)=> h ? '<div class="act-grp"><span class="act-grp-lib">'+t+'</span><div class="act-grp-btns">'+h+'</div></div>' : '';
