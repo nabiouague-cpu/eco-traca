@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ORIGEN → OBC (automate de saisie des achats)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.4.91
+// @version      0.4.92
 // @description  Renseigne l'ERP OBC (onpointsunrise.com) à partir d'un lot copié depuis ORIGEN : compte tiers, coopérative, transporteur, producteur, connaissement brousse, données livraison, pesée, bordereau. Cherche avant de créer, remplit chaque écran et s'arrête avant « Enregistrer » pour validation.
 // @author       ECORIGINE — ORIGEN
 // @match        https://onpointsunrise.com/*
@@ -14,7 +14,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.4.91';
+  const VERSION = '0.4.92';
   const CLE = 'origen_obc_etat';
   const ORIGEN_URL = 'https://nabiouague-cpu.github.io/eco-traca/index.html';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/obc-file';   // file d'attente ORIGEN (lecture des lots, retour des résultats)
@@ -216,6 +216,22 @@
   // Échecs non rattrapés (par connaissement) et échecs rattrapés par une reprise réussie
   function noterEchec(f, lot, texte, journal) { f.echecsLots = f.echecsLots || {}; f.echecsLots[lot.achat_id] = { num: lot.connaissement.numero, texte: String(texte || '').slice(0, 1800), journal: (journal || []).slice(-12), quand: new Date().toLocaleTimeString('fr-FR') }; f.echecs = Object.keys(f.echecsLots).length; }
   function nbEchecs(f) { return Object.keys(f.echecsLots || {}).length; }
+  // 0.4.92 : la liste d'échecs est gardée dans le NAVIGATEUR et n'était jamais comparée à ORIGEN. Des camions déjà saisis depuis (à la main, ou par une autre session de Noah) ou retirés de la file
+  // restaient « à reprendre » indéfiniment (16/12/2026 : 5 « échecs » dont 4 périmés, un seul réellement en échec dans ORIGEN). On ne garde donc que les échecs que la file d'ORIGEN
+  // connaît encore (échec, en attente, en cours) ; les autres passent dans « rattrapés » avec la mention « plus en échec dans ORIGEN ». Sans effet si la lecture échoue ou si la liste d'ORIGEN est tronquée (20 lots).
+  async function nettoyerEchecsLocaux() {
+    try {
+      const f0 = lireFile(); const ids = Object.keys(f0.echecsLots || {}); if (!ids.length) return 0;
+      const r = await api('echecs'); const lots = (r && r.lots) || []; if (!r || !Array.isArray(r.lots) || lots.length >= 20) return 0;
+      const actifs = new Set(lots.map((l) => l.achat_id));
+      const g = lireFile(); let n = 0;
+      ids.forEach((id) => { const a = (g.echecsLots || {})[id]; if (!a || actifs.has(id)) return;
+        delete g.echecsLots[id]; if (g.relances) delete g.relances[id];
+        g.rattrapes = (g.rattrapes || []).concat([{ num: a.num, texte: 'plus en échec dans ORIGEN (déjà saisi, ou retiré de la file) — ' + String(a.texte || '').slice(0, 140), quand: new Date().toLocaleTimeString('fr-FR') }]); n++; });
+      if (n) { g.echecs = nbEchecs(g); ecrireFile(g); }
+      return n;
+    } catch (er) { return 0; }
+  }
   function noterRattrape(f, lot) { const a = (f.echecsLots || {})[lot.achat_id]; if (!a) return null; delete f.echecsLots[lot.achat_id]; f.echecs = nbEchecs(f); f.rattrapes = (f.rattrapes || []).concat([{ num: a.num, texte: a.texte, quand: new Date().toLocaleTimeString('fr-FR') }]); return a; }
 
   // Workflow « Bordereau de réception - FNE » (créé dans OBC le 02/12/2026) : chaque bordereau enregistré crée une requête « En attente » que Nabi (Responsable Achats) doit approuver.
@@ -305,7 +321,7 @@
     { id: 'liste-non-prise-en-compte', motif: /Liste non prise en compte par OBC/i, resume: 'une liste déroulante d\u2019OBC (campagne, connaissement usine…) ne retient pas la valeur : regarder « OBC contient » pour voir si l\u2019élément est déjà consommé ou absent', corrigee: null },
     { id: 'pesee-non-reconnue-bordereau', motif: /Pesée brousse : .* non reconnu dans la liste OBC/i, resume: 'la pesée n\u2019est pas proposée par le formulaire du bordereau (déjà dans un bordereau, incomplète ou absente : voir « OBC contient »)', corrigee: null },
     { id: 'session-obc', motif: /HTTP (401|403) sur/i, resume: 'session OBC expirée ou refus d\u2019OBC : la file se met en pause, il faut se reconnecter à OBC puis relancer la file', corrigee: '0.4.88 (pause de la file, camion laissé à faire)' },
-    { id: 'fournisseur-bordereau', motif: /fournisseur du bordereau est introuvable/i, resume: 'OBC ne retrouve pas le fournisseur à partir de la pesée', corrigee: '0.4.90 (nouveaux essais 45 s / 90 s / 150 s avant de compter un échec)' }
+    { id: 'fournisseur-bordereau', motif: /fournisseur du bordereau est introuvable/i, resume: 'OBC ne retrouve pas le fournisseur à partir de la pesée', corrigee: '0.4.90 (nouveaux essais 45 s / 90 s / 150 s avant de compter un échec) ; 0.4.92 (relances remises à zéro à chaque lancement, attente plus longue après le choix de la pesée aux reprises)' }
   ];
   // 0.4.80 : à chaque échec, Noah va LUI-MÊME regarder dans OBC (lecture seule) où en est le camion et l'écrit dans le message d'échec :
   // brousse / livraison / pesée / bordereau présents ou absents (avec leur ligne), listes ouvertes du formulaire (nombre d'options, campagne choisie).
@@ -509,8 +525,9 @@
     panneau.querySelector('#oo-file-go').onclick = async () => {
       const f = lireFile(); const t = panneau.querySelector('#oo-token').value.trim(); if (t) f.token = t;
       if (!f.token) { alert('Colle d\'abord le code de liaison (ORIGEN › Saisie OBC › 🔑 Code de liaison).'); return; }
-      f.auto = panneau.querySelector('#oo-auto').checked; f.actif = true; f.pause = false; f.pauseSession = false; f.reprisesAuto = 0; f.saisis = 0; f.rattrapes = []; f.echecs = nbEchecs(f); f.consecutifs = 0; f.dernier = ''; f.erreurApi = null; ecrireFile(f);
+      f.auto = panneau.querySelector('#oo-auto').checked; f.actif = true; f.pause = false; f.pauseSession = false; f.reprisesAuto = 0; f.saisis = 0; f.rattrapes = []; f.relances = {}; f.echecs = nbEchecs(f); f.consecutifs = 0; f.dernier = ''; f.erreurApi = null; ecrireFile(f);   // 0.4.92 : relances remises à zéro (un camion qui avait épuisé ses 3 reprises échouait aussitôt à chaque nouveau lancement)
       try { await api('liberer'); } catch (err) { f.actif = false; f.erreurApi = err.message; ecrireFile(f); afficherFile(); return; }
+      await nettoyerEchecsLocaux();
       // « Lancer la file » = repartir de zéro : ORIGEN vient de libérer les lots en cours, donc tout état local resté d'un lot ou d'une correction précédente (planté, en pause, en erreur) est périmé et empêchait la file de démarrer (03/12/2026 : un seul appel au serveur, jamais de « prochain »).
       effacerEtat(); effacerCorr(); enCours = false;
       afficherEtat(); afficherFile(); boucle();
@@ -520,6 +537,7 @@
     panneau.querySelector('#oo-continuer').onclick = () => { const e = lireEtat(); if (!e) return; e.pause = false; e.erreur = null; if (e.statut === 'attente_enregistrement') e.statut = 'verifier'; ecrireEtat(e); boucle(); };
     panneau.querySelector('#oo-pause').onclick = () => { const e = lireEtat(); if (!e) return; e.pause = !e.pause; ecrireEtat(e); afficherEtat(); if (!e.pause) boucle(); };
     panneau.querySelector('#oo-echecs-copier').onclick = async () => {
+      await nettoyerEchecsLocaux();
       const f = lireFile(), e = lireEtat(), L = [];
       L.push('Noah v' + VERSION + ' — échecs au ' + new Date().toLocaleString('fr-FR') + ' — page ' + location.pathname);
       L.push(nbEchecs(f) + ' échec(s) à reprendre, ' + (f.saisis || 0) + ' saisi(s), ' + (f.rattrapes || []).length + ' rattrapé(s)');
@@ -1551,7 +1569,8 @@
     // Après le choix de la pesée, OBC résout le fournisseur du bordereau à partir d'elle (pas de champ Fournisseur
     // direct sur ce formulaire) : 1,5 s ne suffisait pas toujours (23/11/2026, « fournisseur du bordereau introuvable »
     // sur SC082296-2026-2-8, alors que deux connaissements voisins de la même coopérative venaient de réussir).
-    await dormir(3000);
+    // 0.4.92 : pause plus longue aux reprises (16/12/2026, SC081885-2026-2-51 : le formulaire a été rempli et enregistré dans la même seconde, OBC n'avait pas encore recalculé BIC, transport et net depuis la pesée, puis « fournisseur introuvable »).
+    { const nRep = Math.min(4, ((lireFile().relances || {})[e.lot.achat_id] || 0) + (e.retriesInc || 0)); await dormir(3000 + nRep * 6000); if (nRep) journal(e, 'Bordereau : attente de ' + Math.round((3000 + nRep * 6000) / 1000) + ' s après le choix de la pesée (reprise n° ' + nRep + ')'); }
     setInput(q('#txtbordereau_reception_dateAdd'), isoDate(b.date)); setInput(q('#txtbordereau_reception_numeroAdd'), b.numero);
     setInput(q('#txtbordereau_reception_pu_commoditeAdd'), num(b.pu_commodite)); setInput(q('#txtbordereau_reception_retenue_pu_bicAdd'), num(b.pu_bic));
     setInput(q('#txtbordereau_reception_retenue_pu_mandatAdd'), '0'); setInput(q('#txtbordereau_reception_retenue_pu_miseencompteAdd'), '0');
@@ -1997,4 +2016,6 @@
       if (e) journal(e, 'Fenêtre « Comptabilisation de l\'opération » fermée automatiquement');
     } catch (er) { /* ignoré */ }
   }, 800);
+  // 0.4.92 : au chargement de la page, retire de la liste d'échecs ceux qu'ORIGEN ne considère plus en échec
+  setTimeout(() => { try { if (lireFile().token) nettoyerEchecsLocaux().then((n) => { if (n) afficherFile(); }); } catch (er) { /* ignoré */ } }, 6000);
 })();
