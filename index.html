@@ -3975,6 +3975,8 @@ const DOCUMENTS_DEMANDABLES = [
     messagePourCoop:(coop)=>"Merci de nous transmettre la procuration ECORIGINE.\n\nVeuillez :\n• renseigner en en-tête les informations de la coopérative ;\n• faire signer cette procuration par "+signatairesPourCoop(coop)+" ;\n• la faire légaliser à la mairie ;\n• nous la transmettre." },
   { id:'attestation_paiement', nom:'Attestation de paiement des livraisons', nature:'signer', interne:true,
     messagePourCoop:(coop)=>"Merci de nous retourner l'attestation de paiement des livraisons ci-jointe, signée par "+signatairesPourCoop(coop)+" et cachetée par la coopérative.\n\nElle récapitule les chèques reçus d'ECORIGINE pour la campagne et sert de preuve de paiement." },
+  { id:'attestation_prime', nom:'Attestation de paiement de prime', nature:'signer', interne:true,
+    messagePourCoop:(coop)=>"Merci de nous retourner l'attestation de paiement de prime ci-jointe, signée par "+signatairesPourCoop(coop)+" et cachetée par la coopérative.\n\nElle récapitule les paiements de prime reçus d'ECORIGINE pour la campagne et sert de preuve de paiement." },
   { id:'code_conduite', nom:'Code de conduite ECORIGINE', nature:'signer',
     fichierModele:{ url:'modeles/code_de_conduite_ecorigine_v1.2.pdf', nom:'CODE_DE_CONDUITE_ECORIGINE_V1.2.pdf' },
     messagePourCoop:(coop)=>"Merci de nous transmettre le code de conduite signé par "+signatairesPourCoop(coop)+"." },
@@ -6275,7 +6277,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-17-969';
+const APP_VERSION = '2026-12-17-970';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -11291,6 +11293,8 @@ function renderFinImpots(){
 // Onglet « Primes » de Finance : primes de la campagne choisie, par coopérative (due, payée, reste). Même calcul que « Paiements coopératives » (finSituationCoop).
 function finPrimesFiltrer(v){ const q = String(v||'').toLowerCase(); document.querySelectorAll('#fin-primes-tbl tbody tr[data-q]').forEach(tr=>{ tr.style.display = (!q || tr.getAttribute('data-q').indexOf(q)>=0) ? '' : 'none'; }); }
 function renderFinPrimes(){
+  // Les camions issus d'un traçage A→B comptent dans les primes de la coopérative B : leur détection exige les transferts chargés.
+  if (state.transferts===undefined){ if (!state.transfertsEnCours) ocTransfertsCharger().then(()=>render()); return '<div class="panel"><div class="hint" style="padding:18px">Chargement des primes…</div></div>'; }
   if (!state.finPaCharge){ finChargerPaiementsAnnexes().then(()=>render()); return '<div class="panel"><div class="hint" style="padding:18px">Chargement des primes…</div></div>'; }
   const camp = (state.campagnes||[]).find(x=>x.id===finCampagneId());
   const L = Array.from(new Set(finAchatsCampagne().map(a=>a.cooperative_id))).map(id=>({ coop:coopById(id), id, s:finSituationCoop(id) })).filter(x=>x.coop && (x.s.primeDue>0 || x.s.primePayee>0))
@@ -11308,7 +11312,7 @@ function renderFinPrimes(){
     + '<div class="achats-defile"><table class="tbl-fiches" id="fin-primes-tbl"><thead><tr><th>Coopérative</th><th class="num">Poids net payé (kg)</th><th class="num">Prime due</th><th class="num">Prime payée</th><th class="num">Reste</th><th></th></tr></thead><tbody>';
   L.forEach(x=>{ const s = x.s;
     h += '<tr data-q="'+esc(String(x.coop.nom).toLowerCase())+'"><td><b>'+esc(x.coop.nom)+'</b></td><td class="num">'+fmtNum(s.primeKg)+'</td><td class="num">'+fmtNum(s.primeDue)+'</td><td class="num">'+(s.primePayee?fmtNum(s.primePayee):'—')+'</td>'
-      + '<td class="num"><b class="'+(s.primeReste>0?'txt-danger':'')+'">'+fmtNum(s.primeReste)+'</b></td><td style="white-space:nowrap"><button class="btn-ghost btn-compact" onclick="finPrimeOuvrir(\''+esc(x.id)+'\')">Prime payée</button></td></tr>';
+      + '<td class="num"><b class="'+(s.primeReste>0?'txt-danger':'')+'">'+fmtNum(s.primeReste)+'</b></td><td style="white-space:nowrap"><button class="btn-ghost btn-compact" onclick="finPrimeOuvrir(\''+esc(x.id)+'\')">Prime payée</button> '+(s.primePayee>0 ? '<button class="btn-ghost btn-compact" title="Attestation de paiement de prime, envoyée à la coopérative pour signature" onclick="genererAttestationPrime(\''+esc(x.id)+'\')">Attestation</button>' : '')+'</td></tr>';
   });
   h += '<tr style="font-weight:600;background:var(--bg-soft,#f6f6f4)"><td>Total</td><td class="num">'+fmtNum(T.primeKg||0)+'</td><td class="num">'+fmtNum(T.primeDue||0)+'</td><td class="num">'+fmtNum(T.primePayee||0)+'</td><td class="num">'+fmtNum(T.primeReste||0)+'</td><td></td></tr>';
   return h + '</tbody></table></div><div class="hint" style="margin-top:8px">Montants en FCFA.</div></div></div>';
@@ -11717,6 +11721,7 @@ async function finEtatPaiementExporter(){
   showToast('État de paiement téléchargé : '+A.length+' connaissement(s), '+coops.length+' coopérative(s).', 'success');
 }
 function renderFinCoops(){
+  if (state.transferts===undefined){ if (!state.transfertsEnCours) ocTransfertsCharger().then(()=>render()); return '<div class="panel"><div class="hint" style="padding:18px">Chargement des paiements…</div></div>'; }   // les camions tracés A→B comptent dans les primes
   if (!state.finPaCharge){ finChargerPaiementsAnnexes().then(()=>render()); return '<div class="panel"><div class="hint" style="padding:18px">Chargement des paiements…</div></div>'; }
   if (!state.prefCharge) chargerPrefinancements().then(()=>render());
   const camp = (state.campagnes||[]).find(x=>x.id===finCampagneId());
@@ -39636,6 +39641,71 @@ function construireAttestationDocx(lib, d){
     sections:[{ properties:{ page:{ size:{ width:11906, height:16838 }, margin:{ top:1417, right:1274, bottom:1417, left:1417, header:708, footer:708 } } },
       headers:{ default:new Header({ children:[ new Paragraph({ children:[ new TextRun({ text:'Papier en tête coopérative', font:'Candara' }) ] }) ] }) }, children:enfants }] });
 }
+// Attestation de paiement de PRIME : une ligne par paiement de prime enregistré (table paiements_primes), même mise en page et même circuit de signature que l'attestation des livraisons.
+function construireAttestationPrimeDocx(lib, d){
+  const { Document, Paragraph, TextRun, Table, TableRow, TableCell, WidthType, AlignmentType, BorderStyle, VerticalAlign, Header, HeightRule, ShadingType } = lib;
+  const FONT = 'Century Gothic', coop = d.coop || {};
+  const run = (t, o)=>new TextRun(Object.assign({ text:t, font:FONT }, o||{}));
+  const ph = (t)=>run(t, { shading:{ type:ShadingType.CLEAR, fill:'FFFF00', color:'auto' } });
+  const rouge = (t)=>run(t, { bold:true, color:'FF0000' });
+  const para = (children, o)=>new Paragraph(Object.assign({ children, alignment:AlignmentType.JUSTIFIED }, o||{}));
+  const trait = { style:BorderStyle.SINGLE, size:6, color:'000000' }, aucun = { style:BorderStyle.NONE, size:0, color:'FFFFFF' };
+  const bordures = { top:trait, bottom:trait, left:trait, right:trait };
+  const totalPaye = d.lignes.reduce((t,l)=>t+(Number(l.montant)||0),0), du = Number(d.primeDue)||0, solde = Math.max(0, du-totalPaye), complet = du>0 && totalPaye>=du;
+  const cadre = { style:BorderStyle.SINGLE, size:8, color:'092A38' };
+  const ligneTitre = (texte)=>new Paragraph({ alignment:AlignmentType.CENTER, spacing:{ before:0, after:0, line:360 }, children:[ run(texte, { bold:true }) ] });
+  const cadreTitre = new Table({ width:{ size:7800, type:WidthType.DXA }, columnWidths:[7800], alignment:AlignmentType.CENTER,
+    borders:{ top:cadre, bottom:cadre, left:cadre, right:cadre, insideHorizontal:{ style:BorderStyle.NONE, size:0, color:'FFFFFF' }, insideVertical:{ style:BorderStyle.NONE, size:0, color:'FFFFFF' } },
+    rows:[ new TableRow({ cantSplit:true, children:[ new TableCell({ width:{ size:7800, type:WidthType.DXA }, verticalAlign:VerticalAlign.CENTER, margins:{ top:200, bottom:200, left:150, right:150 },
+      children:[ ligneTitre('ATTESTATION DE PAIEMENT DE LA PRIME DE CERTIFICATION'), ligneTitre('AU TITRE DE LA CAMPAGNE '+(d.campagne||'')) ] }) ] }) ] });
+  const L = [2000, 3600, 2000, 2000];
+  const C = AlignmentType.CENTER, R = AlignmentType.RIGHT;
+  const cellule = (texte, largeur, o)=>{ o = o||{}; return new TableCell({ width:{ size:largeur, type:WidthType.DXA }, columnSpan:o.span, verticalAlign:VerticalAlign.CENTER, borders:o.borders||bordures, margins:{ top:30, bottom:30, left:60, right:60 },
+    children:[ new Paragraph({ alignment:o.align||C, spacing:{ before:0, after:0, line:240 }, children: (texte===''||texte===null||texte===undefined) ? [] : [ new TextRun({ text:String(texte), font:'Arial', size:18, bold:!!o.gras, color:o.couleur }) ] }) ] }); };
+  const rows = [ new TableRow({ cantSplit:true, tableHeader:true, height:{ value:560, rule:HeightRule.ATLEAST }, children:['Date du paiement','Référence (chèque, virement…)','Observations','Montant payé FCFA'].map((t,i)=>cellule(t, L[i], { gras:true })) }) ];
+  d.lignes.forEach(l=>rows.push(new TableRow({ cantSplit:true, height:{ value:400, rule:HeightRule.ATLEAST }, children:[ cellule(dateFr(l.date)||'', L[0]), cellule(l.ref||'', L[1]), cellule(l.notes||'', L[2]), cellule(montantAttestation(l.montant), L[3], { align:R }) ] })));
+  rows.push(new TableRow({ cantSplit:true, height:{ value:380, rule:HeightRule.ATLEAST }, children:[ cellule('TOTAL', L[0]+L[1]+L[2], { span:3 }), cellule(montantAttestation(totalPaye), L[3], { align:R, gras:true, couleur:'FF0000' }) ] }));
+  const tableau = new Table({ width:{ size:9600, type:WidthType.DXA }, columnWidths:L, alignment:AlignmentType.CENTER, rows });
+  const LS = [2440, 2328, 2102, 2075, 2075];
+  const cs = (t, i)=>new TableCell({ width:{ size:LS[i], type:WidthType.DXA }, verticalAlign:VerticalAlign.CENTER, borders:bordures, children:[ new Paragraph({ alignment:C, spacing:{ before:0, after:0 }, children: t ? [ run(t, { size:18, bold:true }) ] : [] }) ] });
+  const tableauSignatures = new Table({ width:{ size:11020, type:WidthType.DXA }, columnWidths:LS, indent:{ size:-977, type:WidthType.DXA }, rows:[
+    new TableRow({ cantSplit:true, height:{ value:1012, rule:HeightRule.ATLEAST }, children:['Nom et Prénom (s)','Fonction','N° CNI','Contact','Signature'].map((t,i)=>cs(t,i)) }),
+    ...[0,1,2].map(()=>new TableRow({ cantSplit:true, height:{ value:505, rule:HeightRule.ATLEAST }, children: LS.map((_,i)=>cs('',i)) })) ] });
+  const certification = complet
+    ? para([ run('Nous certifions que la prime due, soit '), rouge(montantAttestation(du)+' Fcfa'), run(', a été réglée en totalité par '), run('Ecorigine', { bold:true }), run('. En conséquence, aucune réclamation ou poursuite judiciaire ne peut être engagée contre notre client Ecorigine pour la prime de ces livraisons.') ], { spacing:{ before:360, after:240 } })
+    : para([ run('Nous certifions que la prime due, soit '), rouge(montantAttestation(du)+' Fcfa'), run(', a été réglée en partie à hauteur de '), rouge(montantAttestation(totalPaye)+' Fcfa'), run(' par '), run('Ecorigine', { bold:true }), run('. Il reste '), rouge(montantAttestation(solde)+' Fcfa'), run(' à régler.') ], { spacing:{ before:360, after:240 } });
+  const enfants = [
+    new Paragraph({ spacing:{ before:0, after:120 }, children:[] }), cadreTitre,
+    para([ run('Nous soussigné(e)s '), run(coop.nom||'', { bold:true }), run(', certifions par la présente avoir reçu d’'), run('Ecorigine', { bold:true }), run(' le paiement de la prime de certification'+(d.certif ? ' '+d.certif : '')+' relative aux livraisons de cacao effectuées pour son compte au titre de la campagne '+(d.campagne||'')+', sur un poids net payé de '+montantAttestation(d.kg)+' kg.') ], { spacing:{ before:360, after:240 } }),
+    para([ run('Vous trouverez ci-dessous le récapitulatif des paiements de prime reçus :') ]),
+    tableau, certification,
+    para([ ph('[Nom de la Coopérative]') ]), para([ ph('[Adresse de la Coopérative]') ]), para([ ph('[Numéro de téléphone]') ]), para([ ph('[Adresse e-mail]') ]),
+    para([ run('Fait à '), ph('[Ville]'), run(', le '), ph('[Date]'), run('.') ]),
+    para([ run('Signatures des membres du Comité de Gestion :', { bold:true }) ], { spacing:{ before:240, after:160 }, keepNext:true }),
+    tableauSignatures, new Paragraph({ children:[] }) ];
+  return new Document({ creator:'ECORIGINE', title:'Attestation de paiement de prime — campagne '+(d.campagne||''),
+    styles:{ default:{ document:{ run:{ font:FONT, size:22 }, paragraph:{ spacing:{ after:160, line:259 } } } } },
+    sections:[{ properties:{ page:{ size:{ width:11906, height:16838 }, margin:{ top:1417, right:1274, bottom:1417, left:1417, header:708, footer:708 } } },
+      headers:{ default:new Header({ children:[ new Paragraph({ children:[ new TextRun({ text:'Papier en tête coopérative', font:'Candara' }) ] }) ] }) }, children:enfants }] });
+}
+async function genererAttestationPrime(coopId){
+  const coop = coopById(coopId), campId = finCampagneId(), camp = (state.campagnes||[]).find(c=>c.id===campId);
+  if (!coop) return;
+  if (!camp){ showToast('Choisis d\'abord une campagne dans le tableau de bord.'); return; }
+  const pays = (state.paiementsPrimes||[]).filter(p=>p.cooperative_id===coopId && (p.campagne_id||'')===campId).sort((a,b)=>String(a.date_paiement||'').localeCompare(String(b.date_paiement||'')));
+  if (!pays.length){ showToast('Aucune prime payée enregistrée : clique d\'abord sur « Prime payée ».'); return; }
+  const s = finSituationCoop(coopId);
+  const types = Array.from(new Set(s.achats.filter(a=>calcPrime(a)>0).map(a=>a.type_cacao).filter(Boolean)));
+  const certif = types.length ? types.map(t=>t==='RA'?'Rainforest Alliance':t).join(' / ') : '';
+  let lib; try{ lib = await chargerBibliothequeDocx(); }catch(e){ showToast(e.message); return; }
+  try{
+    const lignes = pays.map(p=>({ date:p.date_paiement, ref:p.reference||'', notes:p.notes||'', montant:Number(p.montant_fcfa)||0 }));
+    const doc = construireAttestationPrimeDocx(lib, { coop, campagne:libelleCampagneCourt(camp.nom), kg:s.primeKg, primeDue:s.primeDue, certif, lignes });
+    const blob = await lib.Packer.toBlob(doc);
+    const nomFichier = 'Attestation_paiement_prime_'+nomFichierSur(coop.nom)+'_campagne_'+nomFichierSur(libelleCampagneCourt(camp.nom))+'.docx';
+    await envoyerAttestationPourSignature(coop, camp, blob, nomFichier, { nbCheques:lignes.length, nbLivraisons:0, totalPaye:lignes.reduce((t,l)=>t+l.montant,0) }, 'attestation_prime');
+  }catch(e){ showToast('Échec de la génération de l\'attestation de prime : '+(e && e.message ? e.message : e)); }
+}
 function nomFichierSur(t){ return String(t||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^A-Za-z0-9]+/g,'_').replace(/^_+|_+$/g,'') || 'cooperative'; }
 async function genererAttestation(achatId){
   const a0 = state.achats.find(x=>x.id===achatId); if (!a0) return;
@@ -39658,15 +39728,15 @@ async function genererAttestation(achatId){
 }
 // Demande « attestation de paiement » encore ouverte pour cette cooperative et cette campagne (l'attestation est
 // cumulative : tant que la cooperative ne l'a pas renvoyee signee, on remplace le fichier plutot que d'empiler les demandes).
-function demandeAttestationOuverte(coopId, campagneId){
-  return (state.demandesCoop||[]).find(d=>d.cooperative_id===coopId && d.document_modele==='attestation_paiement'
+function demandeAttestationOuverte(coopId, campagneId, modele){
+  return (state.demandesCoop||[]).find(d=>d.cooperative_id===coopId && d.document_modele===(modele||'attestation_paiement')
     && String((d.modele_params||{}).campagne_id||'')===String(campagneId||'') && (d.statut==='demandee' || d.statut==='en_validation')) || null;
 }
-async function envoyerAttestationPourSignature(coop, camp, blob, nomFichier, infos){
-  const doc = documentDemandable('attestation_paiement');
+async function envoyerAttestationPourSignature(coop, camp, blob, nomFichier, infos, modele){
+  const doc = documentDemandable(modele || 'attestation_paiement');
   const campagneCourt = libelleCampagneCourt(camp.nom);
   const params = { campagne_id: camp.id, campagne_label: campagneCourt, nb_cheques: infos.nbCheques, nb_livraisons: infos.nbLivraisons, total_paye: infos.totalPaye, genere_le: new Date().toISOString() };
-  const existante = demandeAttestationOuverte(coop.id, camp.id);
+  const existante = demandeAttestationOuverte(coop.id, camp.id, modele);
   try{
     if (existante){
       const path = coop.id+'/demandes/'+existante.id+'/source/'+assainirNomFichier(nomFichier);
