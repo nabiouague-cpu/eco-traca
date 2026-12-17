@@ -6279,7 +6279,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-17-973';
+const APP_VERSION = '2026-12-17-974';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -11294,65 +11294,112 @@ function renderFinImpots(){
 }
 // Onglet « Primes » de Finance : primes de la campagne choisie, par coopérative (due, payée, reste). Même calcul que « Paiements coopératives » (finSituationCoop).
 function finPrimesFiltrer(v){ const q = String(v||'').toLowerCase(); document.querySelectorAll('#fin-primes-tbl tbody tr[data-q]').forEach(tr=>{ tr.style.display = (!q || tr.getAttribute('data-q').indexOf(q)>=0) ? '' : 'none'; }); }
-// État des primes côté ECORIGINE (Excel) : par coopérative la prime due sur le poids net payé, ce qui a été payé, le reste, + le détail des paiements. Demande de Nabi 17/12/2026.
+// État des primes côté ECORIGINE (Excel), comme l'état de paiement : on choisit d'abord le traitant (ou l'usine), ou toutes. Demande de Nabi 17/12/2026.
+// Prime due = sur les camions de la sélection ; la prime payée est enregistrée par coopérative (pas par usine) : elle est donnée telle quelle, avec le reste de la coopérative.
+function finSiteDeAchat(a){
+  const u = String(a.usine_dechargement||'').trim().toUpperCase(); if (!u) return null;
+  return (state.sitesUsinage||[]).find(x=>x.code && u.indexOf(String(x.code).toUpperCase())===0) || null;
+}
+function finTraitantDeAchat(a){ const site = finSiteDeAchat(a); return site ? String(site.traitant||'').trim() : ''; }
+function finPrimesEtatOuvrir(){
+  const A = finAchatsCampagne();
+  const usines = Array.from(new Set(A.map(a=>String(a.usine_dechargement||'').trim().toUpperCase()).filter(Boolean))).sort();
+  const traitants = Array.from(new Set(A.map(finTraitantDeAchat).filter(Boolean))).sort((a,b)=>a.localeCompare(b,'fr'));
+  if (!A.length){ showToast('Aucune livraison sur cette campagne.'); return; }
+  state.modal = { type:'finPrimesEtat', payload:{ usines, traitants, choix:'' } }; render();
+}
+function renderFinPrimesEtatModal(m){
+  const pl = m.payload;
+  return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal"><h3>État des primes (ECORIGINE)</h3><div id="modal-fields">'
+    + '<div class="hint" style="margin-bottom:8px">Campagne'+(finCampagneId() ? ' <b>'+esc(lotsCampagneNom(finCampagneId()))+'</b>' : ' : toutes')+'. Une ligne par coopérative : poids net payé, prime due, prime payée, reste. Choisis le traitant (ou une usine) pour limiter la prime due à ses camions. Une 2e feuille liste les paiements.</div>'
+    + '<label class="field">Traitant / usine<select onchange="state.modal.payload.choix=this.value"><option value="">Tous les traitants</option>'
+    + (pl.traitants.length ? '<optgroup label="Par traitant">'+pl.traitants.map(t=>'<option value="T:'+esc(t)+'" '+(pl.choix==='T:'+t?'selected':'')+'>'+esc(t)+'</option>').join('')+'</optgroup>' : '')
+    + '<optgroup label="Par usine de déchargement">'+pl.usines.map(u=>'<option value="U:'+esc(u)+'" '+(pl.choix==='U:'+u?'selected':'')+'>'+esc(finEtatUsineLibelle(u))+'</option>').join('')+'</optgroup></select></label>'
+    + '</div><div class="actions"><button class="btn" onclick="closeModal()">Annuler</button><button class="btn btn-primary" onclick="finPrimesEtatExporter()">⬇ Télécharger (Excel)</button></div></div></div>';
+}
 async function finPrimesEtatExporter(){
-  if (state.transferts===undefined || !state.finPaCharge){ showToast('Les primes se chargent, réessaie dans un instant.'); render(); return; }
+  const pl = state.modal && state.modal.type==='finPrimesEtat' ? state.modal.payload : null; if (!pl) return;
+  const choix = pl.choix||''; closeModal();
   let ExcelJS; try{ ExcelJS = await qcChargerExcelJS(); }catch(e){ showToast('Impossible de préparer le classeur : '+e.message, 'error'); return; }
   const campId = finCampagneId(), camp = (state.campagnes||[]).find(x=>x.id===campId);
-  const L = Array.from(new Set(finAchatsCampagne().map(a=>a.cooperative_id))).map(id=>({ coop:coopById(id), id, s:finSituationCoop(id) })).filter(x=>x.coop && (x.s.primeDue>0 || x.s.primePayee>0))
-    .sort((a,b)=>String(a.coop.nom).localeCompare(String(b.coop.nom),'fr',{sensitivity:'base'}));
-  if (!L.length){ showToast('Aucune prime due sur cette campagne.'); return; }
+  const filtre = !!choix, lib = !choix ? 'tous les traitants' : choix.slice(2);
+  const garde = a=>{ if (!choix) return true; if (choix.charAt(0)==='T') return finTraitantDeAchat(a)===choix.slice(2); return String(a.usine_dechargement||'').trim().toUpperCase()===choix.slice(2); };
+  const libCertif = t=>t==='RA' ? 'Rainforest Alliance' : t==='RA+FT' ? 'RA + Fairtrade' : t;
+  const pays = (state.paiementsPrimes||[]).filter(p=>!campId || (p.campagne_id||'')===campId);
+  const L = [];
+  Array.from(new Set(finAchatsCampagne().map(a=>a.cooperative_id))).forEach(id=>{
+    const coop = coopById(id); if (!coop) return;
+    const sGlobal = finSituationCoop(id);
+    let kg = 0, due = 0; const types = new Set();
+    sGlobal.achats.filter(garde).forEach(a=>{
+      const q = Number(a.poids_net_produit)||0; if (q<=0) return;
+      const pr = calcPrime(a); if (pr>0){ due += pr; kg += q; const t = typePrimeAchat(a); if (t) types.add(t); }
+    });
+    if (filtre ? due<=0 : (sGlobal.primeDue<=0 && sGlobal.primePayee<=0)) return;
+    L.push({ id, coop, kg, due, dueTot:sGlobal.primeDue, payee:sGlobal.primePayee, types:Array.from(types) });
+  });
+  L.sort((a,b)=>String(a.coop.nom).localeCompare(String(b.coop.nom),'fr',{sensitivity:'base'}));
+  if (!L.length){ showToast('Aucune prime due pour cette sélection.'); return; }
   const wb = new ExcelJS.Workbook(); wb.creator = 'ORIGEN · ECORIGINE'; wb.created = new Date();
   const F = { name:'Arial', size:10 }, FB = { name:'Arial', size:10, bold:true };
   const ws = wb.addWorksheet('État des primes', { views:[{ state:'frozen', ySplit:4 }] });
   ws.getCell('A1').value = 'ÉTAT DES PRIMES DE CERTIFICATION — ECORIGINE'; ws.getCell('A1').font = { name:'Arial', size:13, bold:true };
-  ws.getCell('A2').value = 'Campagne '+(camp ? camp.nom : '(toutes)')+' · établi le '+dateFr(aujourdhuiIso())+' · montants en FCFA'; ws.getCell('A2').font = F;
-  const entetes = ['Coopérative','Certification','Poids net payé (kg)','Poids (t)','Taux (F/kg)','Prime due','Prime payée','Reste à payer','Situation','Dernier paiement'];
+  ws.getCell('A2').value = 'Campagne '+(camp ? camp.nom : '(toutes)')+' · '+(filtre ? 'Traitant / usine : '+lib : 'Tous les traitants')+' · établi le '+dateFr(aujourdhuiIso())+' · montants en FCFA'; ws.getCell('A2').font = F;
+  // colonnes : A coop, B certif, C kg, D t, E taux, F prime due (sélection), [G prime due totale coop si filtre], puis payée, reste, situation, dernier paiement
+  const cPay = filtre ? 'H' : 'G', cRes = filtre ? 'I' : 'H', cSit = filtre ? 'J' : 'I', cDer = filtre ? 'K' : 'J';
+  const entetes = ['Coopérative','Certification','Poids net payé (kg)','Poids (t)','Taux (F/kg)', filtre ? 'Prime due (sélection)' : 'Prime due'].concat(filtre ? ['Prime due totale (toutes usines)'] : [], [filtre ? 'Prime payée (coopérative)' : 'Prime payée', filtre ? 'Reste à payer (coopérative)' : 'Reste à payer','Situation','Dernier paiement']);
   ws.getRow(4).values = entetes;
   ws.getRow(4).eachCell(c=>{ c.font = { name:'Arial', size:10, bold:true, color:{ argb:'FFFFFFFF' } }; c.fill = { type:'pattern', pattern:'solid', fgColor:{ argb:'FF2F4F3A' } }; c.alignment = { vertical:'middle', horizontal:'center', wrapText:true }; });
-  ws.getRow(4).height = 30;
-  const pays = (state.paiementsPrimes||[]).filter(p=>!campId || (p.campagne_id||'')===campId);
-  const libCertif = t=>t==='RA' ? 'Rainforest Alliance' : t==='RA+FT' ? 'RA + Fairtrade' : t;
+  ws.getRow(4).height = 32;
+  const base = filtre ? 'G' : 'F';   // colonne servant au calcul du reste : prime due totale de la coopérative
   let r = 5;
   L.forEach(x=>{
-    const types = Array.from(new Set(x.s.achats.filter(a=>calcPrime(a)>0).map(a=>typePrimeAchat(a)).filter(Boolean)));
+    const row = ws.getRow(r), reste = Math.max(0, Math.round(x.dueTot)-Math.round(x.payee));
     const dp = pays.filter(p=>p.cooperative_id===x.id).sort((a,b)=>String(b.date_paiement||'').localeCompare(String(a.date_paiement||'')))[0];
-    const row = ws.getRow(r);
-    row.getCell(1).value = x.coop.nom; row.getCell(2).value = types.map(libCertif).join(' + ');
-    row.getCell(3).value = Math.round(x.s.primeKg);
-    row.getCell(4).value = { formula:'C'+r+'/1000', result:Math.round(x.s.primeKg)/1000 };
-    row.getCell(5).value = { formula:'IF(C'+r+'>0,F'+r+'/C'+r+',0)', result:x.s.primeKg>0 ? x.s.primeDue/x.s.primeKg : 0 };
-    row.getCell(6).value = Math.round(x.s.primeDue); row.getCell(7).value = Math.round(x.s.primePayee);
-    row.getCell(8).value = { formula:'MAX(0,F'+r+'-G'+r+')', result:Math.max(0, Math.round(x.s.primeDue)-Math.round(x.s.primePayee)) };
-    const reste = Math.max(0, Math.round(x.s.primeDue)-Math.round(x.s.primePayee));
-    row.getCell(9).value = { formula:'IF(G'+r+'=0,"Non payée",IF(H'+r+'=0,"Soldée","Partielle"))', result: x.s.primePayee===0 ? 'Non payée' : reste===0 ? 'Soldée' : 'Partielle' };
-    row.getCell(10).value = dp ? dateFr(dp.date_paiement)+(dp.reference ? ' · '+dp.reference : '') : '';
-    for (let c=1;c<=10;c++){ const cell = row.getCell(c); cell.font = F; cell.border = { bottom:{ style:'hair', color:{ argb:'FFBBBBBB' } } }; }
-    row.getCell(3).numFmt = '#,##0'; row.getCell(4).numFmt = '#,##0.000'; row.getCell(5).numFmt = '#,##0.00'; [6,7,8].forEach(c=>row.getCell(c).numFmt = '#,##0');
+    row.getCell(1).value = x.coop.nom; row.getCell(2).value = x.types.map(libCertif).join(' + ');
+    row.getCell(3).value = Math.round(x.kg);
+    row.getCell(4).value = { formula:'C'+r+'/1000', result:Math.round(x.kg)/1000 };
+    row.getCell(5).value = { formula:'IF(C'+r+'>0,F'+r+'/C'+r+',0)', result:x.kg>0 ? x.due/x.kg : 0 };
+    row.getCell(6).value = Math.round(x.due);
+    if (filtre) row.getCell(7).value = Math.round(x.dueTot);
+    row.getCell(cPay).value = Math.round(x.payee);
+    row.getCell(cRes).value = { formula:'MAX(0,'+base+r+'-'+cPay+r+')', result:reste };
+    row.getCell(cSit).value = { formula:'IF('+cPay+r+'=0,"Non payée",IF('+cRes+r+'=0,"Soldée","Partielle"))', result: Math.round(x.payee)===0 ? 'Non payée' : reste===0 ? 'Soldée' : 'Partielle' };
+    row.getCell(cDer).value = dp ? dateFr(dp.date_paiement)+(dp.reference ? ' · '+dp.reference : '') : '';
+    for (let c=1;c<=entetes.length;c++){ const cell = row.getCell(c); cell.font = F; cell.border = { bottom:{ style:'hair', color:{ argb:'FFBBBBBB' } } }; }
+    row.getCell(3).numFmt = '#,##0'; row.getCell(4).numFmt = '#,##0.000'; row.getCell(5).numFmt = '#,##0.00';
+    ['F'].concat(filtre ? ['G'] : [], [cPay, cRes]).forEach(c=>row.getCell(c).numFmt = '#,##0');
     r++;
   });
-  const fin = r-1, tr = ws.getRow(r);
-  tr.getCell(1).value = 'TOTAL'; tr.getCell(3).value = { formula:'SUM(C5:C'+fin+')', result:L.reduce((t,x)=>t+Math.round(x.s.primeKg),0) };
-  tr.getCell(4).value = { formula:'C'+r+'/1000', result:L.reduce((t,x)=>t+Math.round(x.s.primeKg),0)/1000 };
-  ['F','G','H'].forEach((col,i)=>{ const k = ['primeDue','primePayee','primeReste'][i]; tr.getCell(col).value = { formula:'SUM('+col+'5:'+col+fin+')', result:L.reduce((t,x)=>t+Math.round(x.s[k]),0) }; });
-  for (let c=1;c<=10;c++){ const cell = tr.getCell(c); cell.font = FB; cell.border = { top:{ style:'thin' } }; cell.fill = { type:'pattern', pattern:'solid', fgColor:{ argb:'FFEFEFE9' } }; }
-  tr.getCell(3).numFmt = '#,##0'; tr.getCell(4).numFmt = '#,##0.000'; ['F','G','H'].forEach(c=>tr.getCell(c).numFmt = '#,##0');
-  [34,22,16,11,11,15,15,15,13,30].forEach((w,i)=>ws.getColumn(i+1).width = w);
-  // feuille 2 : une ligne par paiement de prime
+  const fin = r-1, tr = ws.getRow(r), som = k=>L.reduce((t,x)=>t+Math.round(x[k]),0);
+  tr.getCell(1).value = 'TOTAL';
+  tr.getCell(3).value = { formula:'SUM(C5:C'+fin+')', result:som('kg') };
+  tr.getCell(4).value = { formula:'C'+r+'/1000', result:som('kg')/1000 };
+  tr.getCell(6).value = { formula:'SUM(F5:F'+fin+')', result:som('due') };
+  if (filtre) tr.getCell(7).value = { formula:'SUM(G5:G'+fin+')', result:som('dueTot') };
+  tr.getCell(cPay).value = { formula:'SUM('+cPay+'5:'+cPay+fin+')', result:som('payee') };
+  tr.getCell(cRes).value = { formula:'SUM('+cRes+'5:'+cRes+fin+')', result:L.reduce((t,x)=>t+Math.max(0,Math.round(x.dueTot)-Math.round(x.payee)),0) };
+  for (let c=1;c<=entetes.length;c++){ const cell = tr.getCell(c); cell.font = FB; cell.border = { top:{ style:'thin' } }; cell.fill = { type:'pattern', pattern:'solid', fgColor:{ argb:'FFEFEFE9' } }; }
+  tr.getCell(3).numFmt = '#,##0'; tr.getCell(4).numFmt = '#,##0.000'; ['F'].concat(filtre ? ['G'] : [], [cPay, cRes]).forEach(c=>tr.getCell(c).numFmt = '#,##0');
+  if (filtre){ ws.getCell('A'+(r+2)).value = 'La prime payée est enregistrée par coopérative (toutes usines confondues) : le reste est donc calculé sur la prime due totale de la coopérative, pas sur la seule sélection.'; ws.getCell('A'+(r+2)).font = { name:'Arial', size:9, italic:true }; }
+  (filtre ? [34,22,16,11,11,17,19,17,17,13,30] : [34,22,16,11,11,15,15,15,13,30]).forEach((w,i)=>ws.getColumn(i+1).width = w);
+  // feuille 2 : une ligne par paiement de prime (des coopératives de l'état)
+  const ids = new Set(L.map(x=>x.id)), P = pays.filter(p=>ids.has(p.cooperative_id));
   const w2 = wb.addWorksheet('Paiements', { views:[{ state:'frozen', ySplit:1 }] });
   w2.getRow(1).values = ['Coopérative','Date','Montant (FCFA)','Banque','Référence / n° chèque'];
   w2.getRow(1).eachCell(c=>{ c.font = { name:'Arial', size:10, bold:true, color:{ argb:'FFFFFFFF' } }; c.fill = { type:'pattern', pattern:'solid', fgColor:{ argb:'FF2F4F3A' } }; c.alignment = { horizontal:'center' }; });
   let r2 = 2;
-  pays.slice().sort((a,b)=>String((coopById(a.cooperative_id)||{}).nom||'').localeCompare(String((coopById(b.cooperative_id)||{}).nom||''),'fr',{sensitivity:'base'}) || String(a.date_paiement||'').localeCompare(String(b.date_paiement||''))).forEach(p=>{
+  P.slice().sort((a,b)=>String((coopById(a.cooperative_id)||{}).nom||'').localeCompare(String((coopById(b.cooperative_id)||{}).nom||''),'fr',{sensitivity:'base'}) || String(a.date_paiement||'').localeCompare(String(b.date_paiement||''))).forEach(p=>{
     const c = coopById(p.cooperative_id); if (!c) return;
     const row = w2.getRow(r2++); row.getCell(1).value = c.nom; row.getCell(2).value = dateFr(p.date_paiement); row.getCell(3).value = Math.round(Number(p.montant_fcfa)||0); row.getCell(3).numFmt = '#,##0';
     row.getCell(4).value = p.notes||''; row.getCell(5).value = p.reference||''; for (let k=1;k<=5;k++) row.getCell(k).font = F;
   });
   if (r2===2){ w2.getCell('A2').value = 'Aucun paiement de prime enregistré.'; w2.getCell('A2').font = F; }
-  else { const t = w2.getRow(r2); t.getCell(1).value = 'TOTAL'; t.getCell(3).value = { formula:'SUM(C2:C'+(r2-1)+')', result:pays.reduce((s2,p)=>s2+Math.round(Number(p.montant_fcfa)||0),0) }; t.getCell(3).numFmt = '#,##0'; [1,3].forEach(k=>t.getCell(k).font = FB); }
+  else { const t = w2.getRow(r2); t.getCell(1).value = 'TOTAL'; t.getCell(3).value = { formula:'SUM(C2:C'+(r2-1)+')', result:P.reduce((s2,p)=>s2+Math.round(Number(p.montant_fcfa)||0),0) }; t.getCell(3).numFmt = '#,##0'; [1,3].forEach(k=>t.getCell(k).font = FB); }
   [34,13,16,22,24].forEach((w,i)=>w2.getColumn(i+1).width = w);
   const buf = await wb.xlsx.writeBuffer();
-  telechargerBlob(new Blob([buf], { type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), 'Etat_des_primes_'+(camp ? String(camp.nom).replace(/[^A-Za-z0-9]+/g,'-') : 'toutes')+'_'+aujourdhuiIso()+'.xlsx');
+  const suf = filtre ? '_'+String(lib).replace(/[^A-Za-z0-9]+/g,'-') : '';
+  telechargerBlob(new Blob([buf], { type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), 'Etat_des_primes_'+(camp ? String(camp.nom).replace(/[^A-Za-z0-9]+/g,'-') : 'toutes')+suf+'_'+aujourdhuiIso()+'.xlsx');
   showToast('État des primes téléchargé ('+L.length+' coopérative'+(L.length>1?'s':'')+').', 'success');
 }
 function renderFinPrimes(){
@@ -11365,7 +11412,7 @@ function renderFinPrimes(){
   const T = L.reduce((t,x)=>{ ['primeKg','primeDue','primePayee','primeReste'].forEach(k=>t[k]=(t[k]||0)+(x.s[k]||0)); return t; }, {});
   const pct = T.primeDue>0 ? Math.round(T.primePayee/T.primeDue*100) : 0;
   let h = '<div class="panel"><div class="panel-head"><div><h2>Primes</h2><p class="hint" style="margin:4px 0 0">Primes de la campagne'+(camp?' <b>'+esc(camp.nom)+'</b>':' (toutes campagnes)')+' : prime due sur le poids net payé de chaque coopérative, ce qui est payé, ce qui reste.</p></div></div>'
-    + '<div style="padding:0 18px 18px"><div class="controls" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px"><button class="btn" onclick="openModal(\'primes\')">Taux des primes</button><button class="btn" onclick="finPrimesEtatExporter()" title="Classeur Excel : prime due, payée et reste par coopérative, avec le détail des paiements">État des primes (Excel)</button>'
+    + '<div style="padding:0 18px 18px"><div class="controls" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px"><button class="btn" onclick="openModal(\'primes\')">Taux des primes</button><button class="btn" onclick="finPrimesEtatOuvrir()" title="Classeur Excel : prime due, payée et reste par coopérative, par traitant ou pour tous">État des primes (Excel)</button>'
     + '<span class="hint" style="margin:0 0 0 auto">'+(state.campagneFilter==='all' ? 'Choisis une campagne dans le tableau de bord pour voir les primes d\'une seule campagne.' : '')+'</span></div>';
   if (!L.length) return h + '<div class="hint">Aucune prime due sur cette campagne.</div></div></div>';
   h += '<div class="kpis"><div class="kpi"><div class="v">'+fmtNum(T.primeDue||0)+'</div><div class="l">Prime due, FCFA</div><div class="bar"><i style="width:'+pct+'%"></i></div></div>'
@@ -18393,6 +18440,7 @@ function lotsModalsHtml(){
   if (m.type==='otInfos') return renderOtInfosModal(m);
   if (m.type==='dtDetail') return renderDtDetailModal(m);
   if (m.type==='finEtatPaiement') return renderFinEtatPaiementModal(m);
+  if (m.type==='finPrimesEtat') return renderFinPrimesEtatModal(m);
   if (m.type==='finBic') return renderFinBicModal(m);
   if (m.type==='finDech') return renderFinDechModal(m);
   if (m.type==='finLtd') return renderFinLtdModal(m);
@@ -20807,10 +20855,12 @@ async function exportMultiToutonLancer(){
   }catch(e){ showToast('Classeur Touton impossible : '+(e && e.message ? e.message : e), 'error'); }
   if (btn){ btn.disabled = false; btn.textContent = '📗 Classeur Touton ('+pl.sel.length+')'; }
 }
-function rdueDemanderFormatFiche(client){ state.modal = { type:'rdueFormatFiche', payload:{ client } }; render(); }
+// ACT (17/12/2026, Nabi) : le client final des volumes ACT est CARGILL, on leur transmet donc la fiche au modèle Cargill (EUDR Delivery Template), sans demander le format.
+function rdueFormatParDefaut(client){ return /^act\b/i.test(String(client||'').trim()) ? 'cargill' : 'normal'; }
+function rdueDemanderFormatFiche(client){ if (/^act\b/i.test(String(client||'').trim())){ rdueTelechargerTout(client, 'cargill'); return; } state.modal = { type:'rdueFormatFiche', payload:{ client } }; render(); }
 function rdueFormatFicheChoisir(choix){ const pl = state.modal && state.modal.type==='rdueFormatFiche' ? state.modal.payload : null; closeModal(); if (pl) rdueTelechargerTout(pl.client, choix); }
 async function rdueTelechargerTout(client, formatFiche){
-  formatFiche = formatFiche || 'normal';
+  formatFiche = formatFiche || rdueFormatParDefaut(client);
   if (typeof JSZip === 'undefined'){ showToast("La bibliothèque de compression n'a pas pu se charger (connexion internet requise). Réessaie dans un instant."); return; }
   const apercu = (client!==rdueEtat().client) ? rdueApercuCalcul(client) : null;
   if (client!==rdueEtat().client && !apercu){ showToast('Aperçu pas encore prêt : réessaie dans un instant.'); return; }
