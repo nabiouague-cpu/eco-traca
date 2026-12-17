@@ -6275,7 +6275,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-17-968';
+const APP_VERSION = '2026-12-17-969';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -34801,6 +34801,32 @@ async function defoSyncBaseCooperatives(){
     majs.push(supabaseClient.from('cooperatives').update(champs).eq('id', coopId));
   });
   if (majs.length) await Promise.all(majs);
+  await defoVersDossierCoop(parCoop);
+}
+// Base finale terminée = géolocalisation + registre placés tout seuls dans le dossier de la coopérative (« Base de données » / Masterdata), sans téléversement à la main.
+// Seulement si la base finale est plus récente que le fichier déjà dans le dossier (ou s'il n'y en a pas) : un fichier du dossier corrigé ou remplacé après n'est jamais écrasé par une base plus ancienne.
+async function defoVersDossierCoop(parCoop){
+  if (!Array.isArray(state.coopDatabaseFiles) || state._defoDossierEnCours) return;
+  state._defoDossierEnCours = true;
+  try{
+    for (const coopId of Object.keys(parCoop)){
+      const x = parCoop[coopId], c = coopById(coopId); if (!c) continue;
+      for (const [typeBase, typeDossier] of [['base_geojson','geolocalisation'],['base_registre','registre']]){
+        const f = (x.fichiers||[]).find(q=>q.type===typeBase); if (!f || !f.path) continue;
+        const exist = (state.coopDatabaseFiles||[]).find(q=>q.cooperative_id===coopId && q.type===typeDossier);
+        if (exist && String(exist.uploaded_at||'') >= String(x.created_at||'')) continue;
+        const nom = f.nom || f.path.split('/').pop();
+        const dest = coopId + '/database/' + typeDossier + '_' + assainirNomFichier(nom);
+        const cp = await supabaseClient.storage.from('documents-coop').copy(f.path, dest);
+        if (cp.error && !/exist|duplicate/i.test(cp.error.message||'')){ console.error('dossier coop : copie impossible', coopId, typeDossier, cp.error.message); continue; }
+        const ligne = { id:'bdd_'+coopId+'_'+typeDossier, cooperative_id:coopId, type:typeDossier, path:dest, nom, campagne:'2026-2027', uploaded_at:new Date().toISOString() };
+        const up = await supabaseClient.from('coop_database_files').upsert(ligne);
+        if (up.error){ console.error('dossier coop : enregistrement impossible', coopId, typeDossier, up.error.message); continue; }
+        state.coopDatabaseFiles = (state.coopDatabaseFiles||[]).filter(q=>q.id!==ligne.id).concat([ligne]);
+      }
+    }
+  } catch(e){ console.error('defoVersDossierCoop', e); }
+  state._defoDossierEnCours = false;
 }
 async function defoNoter(prepId, analyseId, action, nom){
   if (!prepId) return;
