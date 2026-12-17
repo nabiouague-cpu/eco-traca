@@ -6279,7 +6279,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-17-971';
+const APP_VERSION = '2026-12-17-972';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -11877,7 +11877,7 @@ async function finEtatTraitantDonnees(traitant, silencieux){
   return { traitant, f, prix, campNom, codes, lots };
 }
 // Prime RA due sur UN déchargement (poids net payé à l'usine), jamais sur un lot ; 0 si le cacao n'est pas RA ou si le camion est refoulé.
-function finPrimeDue(a, tauxRA){ return (a.type_cacao==='RA' && !a.refoulee) ? Math.round((Number(a.poids_net_produit)||0)*tauxRA) : 0; }
+function finPrimeDue(a, tauxRA){ return (typePrimeAchat(a)==='RA' && !a.refoulee) ? Math.round((Number(a.poids_net_produit)||0)*tauxRA) : 0; }
 // Prix du cacao payé à la coopérative sur UN déchargement (poids net payé), jamais sur un lot ; 0 si le camion est refoulé.
 // Même règle que « Paiements par connaissement » : (prix entrée usine + TKM RÉEL du connaissement + commission) × poids net payé − retenue BIC. Jamais de TKM moyen ni de forfait.
 function finCacaoDu(a){ if (a.refoulee || obcIssuDeTracage(a)) return 0; const m = calcMontantPaiement(a); return (m && m.montant!==null) ? m.montant : 0; }
@@ -11917,7 +11917,7 @@ function finEtatTraitantFeuilles(wb, d){
     R.lots.forEach(l=>{ const w = vagueDe.get(l.id), P = R.parLot[l.id]; if (!w || !P) return;
       (reconLot[l.id] = reconLot[l.id] || { kg:0, conn:[] });
       P.comp.forEach(x=>{ const id = x.c.a.id; (reconAch[id] = reconAch[id] || []).push({ w, kg:x.kg, lot:String(l.numero) }); reconLot[l.id].kg += x.kg; const cn = x.c.a.connaissement || ''; if (cn && reconLot[l.id].conn.indexOf(cn)<0) reconLot[l.id].conn.push(cn); }); }); });
-  const primeVague = {}; achatsT.forEach(a=>{ if (a.type_cacao!=='RA' || a.refoulee) return; (reconAch[a.id]||[]).forEach(x=>{ primeVague[x.w] = (primeVague[x.w]||0) + Math.round(x.kg*tauxRA); }); });
+  const primeVague = {}; achatsT.forEach(a=>{ if (typePrimeAchat(a)!=='RA' || a.refoulee) return; (reconAch[a.id]||[]).forEach(x=>{ primeVague[x.w] = (primeVague[x.w]||0) + Math.round(x.kg*tauxRA); }); });
   // Bloc B : lots (entrée usine, commission, usinage, frais divers — jamais la prime RA : voir Bloc C)
   r += 1;
   const H = ['N°','N° LOT','TYPE','CLIENT','POIDS SORTI USINE (kg)','ENTRÉE USINE (FCFA)','COMMISSION TRAITANT (FCFA)','PAYABLE AU TRAITANT (FCFA)','USINAGE (FCFA)','FRAIS DIVERS (FCFA)','TOTAL LOT (FCFA)','DATE TRANSFERT','ÉCHÉANCE (J+7 ouvrés)'];
@@ -39171,10 +39171,19 @@ function renderCooperativesTab(){
 function poidsBaseForPrime(a){
   return Number(a.poids_net_produit)>0 ? Number(a.poids_net_produit) : 0;
 }
+// Type de cacao retenu pour la prime. Un camion issu d'un traçage A→B n'a pas de type saisi (le camion A est « Ordinaire ») : la prime suit alors la
+// certification de la coopérative sur laquelle le volume a été tracé (ex. BINKADI = Rainforest Alliance). Demande de Nabi 17/12/2026.
+function typePrimeAchat(a){
+  if (a && a.type_cacao) return a.type_cacao;
+  if (!a || a.producteur_id || !a.connaissement || !obcIssuDeTracage(a)) return '';
+  const c = coopById(a.cooperative_id), certs = String((c && c.certifications) || '').toLowerCase();
+  const ra = /rainforest/.test(certs), ft = /fair\s*trade|fairtrade/.test(certs);
+  return ra && ft ? 'RA+FT' : ra ? 'RA' : ft ? 'Fairtrade' : '';
+}
 function tauxPrimeAchat(a){
   const tauxRA = Number(state.settings.prime_ra)||0;
   const tauxFT = Number(state.settings.prime_ft)||0;
-  const t = a.type_cacao || '';
+  const t = typePrimeAchat(a);
   if (t==='RA') return tauxRA;
   if (t==='Fairtrade') return tauxFT;
   if (t==='RA+FT' || t==='RA+Fairtrade') return tauxRA+tauxFT;
@@ -39739,8 +39748,8 @@ async function genererAttestationPrime(coopId){
   const pays = (state.paiementsPrimes||[]).filter(p=>p.cooperative_id===coopId && (p.campagne_id||'')===campId).sort((a,b)=>String(a.date_paiement||'').localeCompare(String(b.date_paiement||'')));
   if (!pays.length){ showToast('Aucune prime payée enregistrée pour cette coopérative : clique d\'abord sur « Prime payée ».'); return; }
   const s = finSituationCoop(coopId);
-  const types = Array.from(new Set(s.achats.filter(a=>calcPrime(a)>0).map(a=>a.type_cacao).filter(Boolean)));
-  const certif = types.length===1 ? (types[0]==='RA' ? 'Rainforest Alliance' : types[0]) : (types.length ? types.map(t=>t==='RA'?'Rainforest Alliance':t).join(' et ') : 'Rainforest Alliance');
+  const types = Array.from(new Set(s.achats.filter(a=>calcPrime(a)>0).map(a=>typePrimeAchat(a)).filter(Boolean)));
+  const certif = types.length===1 ? (types[0]==='RA' ? 'Rainforest Alliance' : types[0]==='RA+FT' ? 'Rainforest Alliance et Fairtrade' : types[0]) : (types.length ? types.map(t=>t==='RA'?'Rainforest Alliance':t).join(' et ') : 'Rainforest Alliance');
   const nombre = (n)=>String(Math.round(Number(n)||0)).replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
   const totalPaye = pays.reduce((t,p)=>t+(Number(p.montant_fcfa)||0),0), reste = Math.max(0, s.primeDue-totalPaye);
   const taux = s.primeKg>0 ? Math.round(s.primeDue/s.primeKg*100)/100 : 0;
