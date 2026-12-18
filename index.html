@@ -2929,6 +2929,10 @@ html[data-theme="sombre"] .dfa .b-ok{background:rgba(95,208,138,.16);color:#8FE0
   .sobc-groupe{background:var(--surface-2);border:1px solid var(--border);border-radius:12px;margin:0 20px 12px!important;padding:12px 16px!important;}
   .sobc-groupe b{font-size:13px;}
   .dbp-row.dbp-clic{cursor:pointer;border-radius:8px;transition:background .12s;} .dbp-row.dbp-clic:hover{background:var(--surface-2);}
+  .bic-bdo{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin:0 0 14px;padding:12px 16px;border-radius:12px;border:1px solid var(--warn);background:color-mix(in srgb,var(--warn) 10%,var(--surface));}
+  .bic-bdo .ic{font-size:20px;line-height:1;} .bic-bdo .tx{flex:1;min-width:240px;display:grid;gap:2px;font-size:13px;color:var(--ink-soft);} .bic-bdo .tx b{font-size:14px;color:var(--ink);}
+  .bic-st{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:600;white-space:nowrap;} .bic-st.manque{background:var(--danger-bg);color:var(--danger);} .bic-st.restituer{background:var(--warn-bg);color:var(--warn);} .bic-st.ok{background:color-mix(in srgb,var(--ok) 12%,var(--surface));color:var(--ok);}
+  .bic-act{display:flex;gap:6px;flex-wrap:wrap;} .bic-act label.btn{cursor:pointer;margin:0;}
   .ls-k.sel{background:var(--surface-2);box-shadow:var(--shadow);}
   /* Détail des cases du tableau de bord (dt-) */
   .dbp-k.clic{cursor:pointer;transition:transform .12s,box-shadow .12s,border-color .12s;} .dbp-k.clic:hover{transform:translateY(-1px);box-shadow:var(--shadow);border-color:var(--accent);}
@@ -6279,7 +6283,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-18-977';
+const APP_VERSION = '2026-12-18-978';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -11523,7 +11527,7 @@ function renderFinancementTab(){
   const actif = finSousOnglet();
   let html = '<div class="oc-subtabs" style="margin:0 0 12px">'
     + [['coops','Paiements coopératives'],['partenaires','Paiements partenaires'],['usinage','Frais d\'usinage'],['prefi','Préfinancements'],['ltd','LTD & nantissement'],['primes','Primes'],['impots','Impôts']].map(([k,l])=>'<button class="'+(actif===k?'active':'')+'" onclick="finSetSous(\''+k+'\')">'+l+'</button>').join('')+'</div>';
-  return html + (actif==='primes' ? renderFinPrimes() : actif==='impots' ? renderFinImpots() : actif==='ltd' ? renderFinLtd() : actif==='coops' ? renderFinCoops() : actif==='partenaires' ? renderFinPartenaires() : actif==='usinage' ? renderFinUsinage() : renderPrefinancementsTab());
+  return html + ((actif==='coops' || actif==='partenaires') ? bicBandeauHtml() : '') + (actif==='primes' ? renderFinPrimes() : actif==='impots' ? renderFinImpots() : actif==='ltd' ? renderFinLtd() : actif==='coops' ? renderFinCoops() : actif==='partenaires' ? renderFinPartenaires() : actif==='usinage' ? renderFinUsinage() : renderPrefinancementsTab());
 }
 function renderFinLtd(){
   if (!state.lotsCharges) chargerLots().then(()=>render());
@@ -18444,6 +18448,7 @@ function lotsModalsHtml(){
   if (m.type==='shipSuivi') return renderShipSuiviModal(m);
   if (m.type==='otInfos') return renderOtInfosModal(m);
   if (m.type==='dtDetail') return renderDtDetailModal(m);
+  if (m.type==='bicVerif') return renderBicVerifModal(m);
   if (m.type==='dbpVagues') return renderDbpVaguesModal(m);
   if (m.type==='finEtatPaiement') return renderFinEtatPaiementModal(m);
   if (m.type==='finPrimesEtat') return renderFinPrimesEtatModal(m);
@@ -41482,6 +41487,104 @@ async function bicExporter(){
   }catch(e){ showToast('Échec de l\'export des BIC : '+(e&&e.message?e.message:e), 'error'); }
   finally{ occupe(false); }
 }
+// ---------- BIC à vérifier : bannière + fenêtre « Vérifier » (Nabi 18/12/2026) ----------
+// Pour chaque coopérative qui attend son règlement (camions pas entièrement payés, payés par ECORIGINE), ORIGEN regarde si le BIC est vraiment dans sa base
+// (document « BIC (si disponible) » du dossier ET fichier présent dans le stockage) et dit quoi faire : ajouter le BIC, restituer le BIC déjà retenu, ou éditer les bordereaux.
+function bicVerifDonnees(){
+  const camp = finCampagneId(), parCoop = new Map();
+  (state.achats||[]).forEach(a=>{
+    if (a.producteur_id || !a.connaissement || a.refoulee || a.bic_restitue || !(Number(a.poids_net_produit)>0)) return;
+    if (camp && (a.campagne_id||'')!==camp) return;
+    if (clientPayeCoop(a)) return;
+    const sd = soldeAchat(a); if (sd && sd.complet) return;
+    const m = calcMontantPaiement(a); if (!m || !(m.tauxBicInitial>0)) return;
+    const bs = bicStatut(a), st = (!bs.exempte && !bs.present) ? 'manque' : (bs.dejaRetenu ? 'restituer' : 'ok');
+    let C = parCoop.get(a.cooperative_id);
+    if (!C){ const c = coopById(a.cooperative_id); C = { id:a.cooperative_id, nom: c ? c.nom : bdCoopNom(a), traitant: bdTraitant(a), camions:[], nManque:0, nRest:0, nOk:0, retenue:0, kg:0 }; parCoop.set(a.cooperative_id, C); }
+    const ret = st==='ok' ? 0 : (Number(m.retenueBic)||0);
+    C.camions.push({ a, st, ret }); C.kg += Number(a.poids_net_produit)||0; C.retenue += ret;
+    if (st==='manque') C.nManque++; else if (st==='restituer') C.nRest++; else C.nOk++;
+  });
+  const coops = Array.from(parCoop.values()).map(C=>Object.assign(C, { etat: C.nRest>0 ? 'restituer' : (C.nManque>0 ? 'manque' : 'ok'), rec: bicDocCoop(C.id) }));
+  coops.sort((x,y)=>String(x.traitant).localeCompare(String(y.traitant),'fr') || ({manque:0,restituer:1,ok:2}[x.etat]-{manque:0,restituer:1,ok:2}[y.etat]) || String(x.nom).localeCompare(String(y.nom),'fr',{sensitivity:'base'}));
+  const act = coops.filter(C=>C.etat!=='ok');
+  return { coops, nCoopsAction:act.length, nCamAction:act.reduce((t,C)=>t+C.nManque+C.nRest,0), nManque:act.filter(C=>C.etat==='manque').length, nRest:act.filter(C=>C.etat==='restituer').length, retenueAction:act.reduce((t,C)=>t+C.retenue,0) };
+}
+function bicBandeauHtml(){
+  let D = null;
+  try{ const nDocs = (state.docCheck||[]).filter(d=>d.doc===BIC_VERIF_DOC && d.disponible).length;
+    D = memoRendu('bicverif|'+state.campagneFilter+'|'+(state.achats||[]).length+'|'+(state.paiements||[]).length+'|'+nDocs+'|'+(state.parametresPaiement||[]).length, ()=>bicVerifDonnees()); }catch(e){ return ''; }
+  if (!D || !D.nCoopsAction) return '';
+  const morceaux = [];
+  if (D.nManque) morceaux.push(fmtNum(D.nManque)+' coopérative'+(D.nManque>1?'s':'')+' sans BIC dans ORIGEN');
+  if (D.nRest) morceaux.push(fmtNum(D.nRest)+' avec BIC déjà retenu à restituer');
+  return '<div class="bic-bdo" role="status"><span class="ic">⚠</span><div class="tx"><b>BIC à vérifier avant le règlement</b><span>'+fmtNum(D.nCamAction)+' camion'+(D.nCamAction>1?'s':'')+' en attente de paiement · '+morceaux.join(' · ')+' · retenue concernée : '+fmtNum(D.retenueAction)+' FCFA</span></div><button class="btn btn-primary" onclick="bicVerifOuvrir()">Vérifier</button></div>';
+}
+const BIC_VERIF_DOC = 'BIC (si disponible)';
+async function bicVerifOuvrir(){
+  state.modal = { type:'bicVerif', payload:{ q:'', trait:'' } }; state.bicFichiers = state.bicFichiers || {}; render();
+  // Contrôle réel du stockage : le fichier BIC de chaque coopérative est-il vraiment là ?
+  try{
+    const D = bicVerifDonnees(), chemins = Array.from(new Set(D.coops.map(C=>C.rec && C.rec.fichier_path).filter(Boolean)));
+    for (const ch of chemins){
+      const i = ch.lastIndexOf('/'), dir = i>=0 ? ch.slice(0,i) : '', nom = i>=0 ? ch.slice(i+1) : ch;
+      let ok = null;
+      try{ const r = await supabaseClient.storage.from('documents-coop').list(dir, { search: nom, limit: 20 }); ok = !r.error && Array.isArray(r.data) && r.data.some(f=>f.name===nom); }catch(e){ ok = null; }
+      state.bicFichiers[ch] = ok;
+    }
+  }catch(e){}
+  if (state.modal && state.modal.type==='bicVerif') render();
+}
+function bicVerifFiltre(champ, v){ const pl = state.modal && state.modal.payload; if (!pl) return; pl[champ] = v; const el = document.getElementById('bicv-corps'); if (el) el.innerHTML = bicVerifCorpsHtml(); }
+function bicVerifRestituer(coopId){
+  const c = coopById(coopId); state.modal = { type:'bicCorrection', payload:{ q: c ? c.nom : '', sel:[], toutes:true } }; render();
+  obcFileCharger().then(()=>{ if (state.modal && state.modal.type==='bicCorrection') bicMajListe(); });
+}
+function bicVerifBordereaux(coopId){ const c = coopById(coopId); state.modal = { type:'bordereauParticulier', payload:{ q: c ? c.nom : '', sel:[] } }; render(); }
+function bicVerifFichierHtml(C){
+  const r = C.rec; if (!r) return '<span class="bic-st manque">✗ aucun BIC dans ORIGEN</span>';
+  if (!r.fichier_path) return '<span class="bic-st restituer">⚠ marqué disponible, sans fichier</span>';
+  const ok = (state.bicFichiers||{})[r.fichier_path];
+  const quand = r.soumis_le ? ' · ajouté le '+esc(dateFr(String(r.soumis_le).slice(0,10))) : '';
+  if (ok===true) return '<span class="bic-st ok">✓ fichier présent</span><div class="dt-sub">'+esc(r.fichier_nom||'')+quand+'</div>';
+  if (ok===false) return '<span class="bic-st manque">✗ fichier introuvable dans le stockage</span><div class="dt-sub">'+esc(r.fichier_nom||'')+quand+'</div>';
+  return '<span class="bic-st restituer">… vérification du fichier</span><div class="dt-sub">'+esc(r.fichier_nom||'')+quand+'</div>';
+}
+function bicVerifCorpsHtml(){
+  const pl = (state.modal && state.modal.payload) || {}, D = bicVerifDonnees(), q = bdNorm(pl.q||'').trim();
+  let coops = D.coops; if (pl.trait) coops = coops.filter(C=>C.traitant===pl.trait); if (q) coops = coops.filter(C=>bdNorm(C.nom).includes(q));
+  if (!coops.length) return '<div class="dt-vide">'+(D.coops.length ? 'Aucune coopérative pour ce filtre.' : 'Aucune coopérative en attente de règlement avec une retenue BIC.')+'</div>';
+  const idx = finBicIndex(), lib = { manque:'BIC à ajouter', restituer:'BIC à restituer', ok:'BIC prêt' };
+  const situ = C=> C.etat==='manque' ? 'La retenue BIC est appliquée sur '+C.nManque+' camion'+(C.nManque>1?'s':'')+' : ajoute le BIC pour l\'annuler.'
+    : C.etat==='restituer' ? C.nRest+' camion'+(C.nRest>1?'s':'')+' déjà retenu'+(C.nRest>1?'s':'')+' dans OBC : restitue le BIC (Noah refait les bordereaux).' : 'Retenue non appliquée : les bordereaux peuvent être édités.';
+  return '<section class="dt-grp"><div class="dt-scroll"><table class="dt-tb"><thead><tr><th>Coopérative</th><th>Traitant</th><th class="n">Camions</th><th>BIC dans ORIGEN</th><th class="n">Retenue BIC (FCFA)</th><th>À faire</th><th>Actions</th></tr></thead><tbody>'
+    + coops.map(C=>{
+      const cn = C.camions.map(x=>esc(x.a.connaissement)).join(', ');
+      const act = (C.etat==='manque' ? '<label class="btn btn-compact btn-primary" title="Dépose le fichier BIC de la coopérative dans son dossier ORIGEN">Ajouter le BIC<input type="file" accept=".pdf,image/*" style="display:none" onchange="ocAdminDeposerDocCoop(\''+esc(C.id)+'\','+idx+',this)"></label>' : '')
+        + (C.etat==='restituer' ? '<button class="btn btn-compact btn-primary" onclick="bicVerifRestituer(\''+esc(C.id)+'\')">Restituer le BIC</button>' : '')
+        + '<button class="btn btn-compact" onclick="bicVerifBordereaux(\''+esc(C.id)+'\')" title="Ouvre l\'édition des bordereaux de cette coopérative">Bordereaux</button>';
+      return '<tr><td><b>'+esc(C.nom)+'</b><div class="dt-sub" title="'+cn+'">'+fmtNum(C.kg)+' kg net payé</div></td><td>'+esc(C.traitant)+'</td><td class="n">'+fmtNum(C.camions.length)+'</td><td>'+bicVerifFichierHtml(C)+'</td>'
+        + '<td class="n">'+(C.retenue>0?fmtNum(C.retenue):'—')+'</td><td><span class="bic-st '+C.etat+'">'+lib[C.etat]+'</span><div class="dt-sub">'+esc(situ(C))+'</div></td><td><div class="bic-act">'+act+'</div></td></tr>'; }).join('')
+    + '</tbody></table></div></section>';
+}
+function renderBicVerifModal(m){
+  const pl = m.payload || {}; let D = null, corps = '';
+  try{
+    D = bicVerifDonnees();
+    const traits = Array.from(new Set(D.coops.map(C=>C.traitant))).sort((a,b)=>String(a).localeCompare(String(b),'fr'));
+    const nOk = D.coops.length - D.nCoopsAction;
+    corps = '<div class="dt-kpis">'
+      + dtKpi(D.nManque?'warn':'ok','BIC absents', fmtNum(D.nManque), 'coopératives sans BIC dans ORIGEN')
+      + dtKpi(D.nRest?'warn':'ok','BIC à restituer', fmtNum(D.nRest), 'retenue déjà appliquée dans OBC')
+      + dtKpi('ok','BIC prêts', fmtNum(nOk), 'bordereaux sans retenue')
+      + dtKpi('','Retenue concernée', fmtNum(D.retenueAction)+' <small>FCFA</small>', fmtNum(D.nCamAction)+' camion'+(D.nCamAction>1?'s':'')+' à traiter')
+      + '</div><p class="dt-note">ORIGEN regarde, pour chaque coopérative qui attend son règlement, si le BIC est dans son dossier et si le fichier est vraiment stocké. Quand le BIC arrive : camions pas encore saisis dans OBC = plus de retenue ; camions déjà saisis = « Restituer le BIC », puis nouveaux bordereaux.</p>'
+      + '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;margin-bottom:10px"><label class="field" style="margin:0;flex:1;min-width:200px">Rechercher<input type="search" value="'+esc(pl.q||'')+'" placeholder="Coopérative…" oninput="bicVerifFiltre(\'q\',this.value)" autocomplete="off"></label>'
+      + '<label class="field" style="margin:0;min-width:200px">Traitant<select onchange="bicVerifFiltre(\'trait\',this.value)"><option value="">Tous</option>'+traits.map(t=>'<option value="'+esc(t)+'"'+(pl.trait===t?' selected':'')+'>'+esc(t)+'</option>').join('')+'</select></label></div>'
+      + '<div id="bicv-corps">'+bicVerifCorpsHtml()+'</div>';
+  }catch(e){ console.error('bicVerif', e); corps = '<div class="dt-vide">Impossible d\'afficher la vérification : '+esc(e.message)+'</div>'; }
+  return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal dt-modal"><div class="dt-top"><div><h3>Vérification des BIC</h3><div class="hint">Coopératives en attente de règlement · calculé dans ORIGEN à l\'instant</div></div><button class="btn" onclick="closeModal()">Fermer</button></div>'+corps+'</div></div>';
+}
 function bicOuvrir(){ state.modal = { type:'bicCorrection', payload:{ q:'', sel:[], toutes:true } }; render(); if (!state.obcFileLance){ state.obcFileLance = true; } obcFileCharger().then(()=>{ if (state.modal && state.modal.type==='bicCorrection') bicMajListe(); }); }
 let bicAffiches = [];
 function bicListeHtml(){
@@ -44088,7 +44191,7 @@ function dbpHtml(o){
   const fcfa = v=> v>=1e9 ? (v/1e9).toFixed(2).replace('.',',')+' <small>Mds FCFA</small>' : v>=1e6 ? (v/1e6).toFixed(1).replace('.',',')+' <small>M FCFA</small>' : fmtNum(Math.round(v))+' <small>FCFA</small>';
   const couv = pct(o.achTotal, o.potTotal);
   const tuile = (cls, k, v, s, extra, act)=>'<div class="dbp-k '+cls+(act?' clic':'')+'"'+(act?' onclick="'+act+'" title="Clique pour voir le détail"':'')+'><div class="k">'+k+'</div><div class="v">'+v+'</div><div class="s">'+s+'</div>'+(extra||'')+(act?'<span class="dbp-voir">Voir le détail ›</span>':'')+'</div>';
-  let html = '<div class="dbp">';
+  let html = '<div class="dbp">'+bicBandeauHtml();
   html += '<div class="dbp-kpis">'
     + tuile('large','Volume acheté · net payé', fmtNum(Math.round(o.volumeAchete/1000))+' <small>tonnes</small>',
         (tend!==null ? '<span class="'+(tend>=0?'up':'dn')+'">'+(tend>=0?'▲':'▼')+' '+Math.abs(tend)+' %</span> vs '+nomMois(mPrev)+' · ' : '')+fmtNum(conn.length)+' connaissements'+(o.volumeEnAttente>0 ? ' · '+fmtNum(o.volumeEnAttente)+' en attente de pesée' : ''),
