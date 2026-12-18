@@ -6283,7 +6283,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-18-978';
+const APP_VERSION = '2026-12-18-979';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -21076,6 +21076,7 @@ async function rdueTelechargerTout(client, formatFiche){
           F.fichiers.forEach(f=>{ zip.file(dossierBl+f.nom, f.blob, optionsCompressionZip(f.nom)); nFic++; lignesNote.push('BL '+f.bl+(f.ot ? ' (OT '+f.ot+')' : '')+' : '+f.nLignes+' lignes, '+Math.round(f.kg)+' kg, lots '+f.lots.join(', ')+(f.parties>1 ? ' — partie '+f.partie+'/'+f.parties : '')+(f.sansDate ? ' — DATE DU BL NON RENSEIGNÉE (cellule vide)' : '')); });
           if (F.sansBl.length) lignesNote.push('Lots sans OT/BL, absents de ces fichiers : '+F.sansBl.join(', '));
           if (F.sansTracage.length) lignesNote.push('Camions pas encore tracés (aucune ligne producteur), absents : '+F.sansTracage.map(x=>x.code+' (BL '+x.bl+')').join(', '));
+          F.reattribs.forEach(x=>lignesNote.push('BL '+x.bl+' : '+ocReattribNote(x.r)));
           if (F.partages.length) lignesNote.push('Camions à cheval sur deux BL, répartis au prorata du poids de chaque BL : '+F.partages.map(x=>x.code+' ('+Math.round(x.part*100)+' % dans BL '+x.bl+')').join(', '));
           notesBl = { n:F.fichiers.length, sansBl:F.sansBl.length, sansTr:F.sansTracage.length, sansDate:F.fichiers.filter(f=>f.sansDate).length };
         } else {
@@ -24681,7 +24682,7 @@ function ocCargillCampagne(iso){
 function ocCargillLignesCamion(coopId, code){
   const lig = (state.achats||[]).filter(a=>a.cooperative_id===coopId && a.producteur_id && String(a.connaissement)===String(code));
   const prods = new Map(); (state.producteurs||[]).filter(p=>p.cooperative_id===coopId).forEach(p=>{ if (p.farm_id) prods.set(p.farm_id, p); prods.set(p.id, p); });
-  return lig.map(a=>{ const p = prods.get(a.producteur_id); return { date:String(a.date).slice(0,10), farmer:(p && (p.code||p.farm_id)) || a.producteur_id, farm:(p && p.farm_id) || a.producteur_id, kg:Math.round(Number(a.quantite_kg)||0) }; })
+  return lig.map(a=>{ const p = prods.get(a.producteur_id); return { date:String(a.date).slice(0,10), farmer:(p && (p.code||p.farm_id)) || a.producteur_id, farm:(p && p.farm_id) || a.producteur_id, kg:Math.round(Number(a.quantite_kg)||0), coopId, cn:String(code) }; })
     .sort((x,y)=>x.date.localeCompare(y.date) || String(x.farmer).localeCompare(String(y.farmer)));
 }
 // Remplit le modèle Cargill (EUDR Delivery Template) : o.lignes = [{date, farmer, farm, kg}], o.bl = n° de Bill of Lading / Way Bill (connaissement du camion ou BL maritime),
@@ -24726,16 +24727,121 @@ async function ocCargillClasseur(o){
   const blob = await zip.generateAsync({ type:'blob', mimeType:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', compression:'DEFLATE', compressionOptions:{ level:6 } });
   return { blob, nLignes:lignes.length, kg:lignes.reduce((t,l)=>t+l.kg,0) };
 }
+// ---- Producteurs écartés par Cargill (18/12/2026) : règle appliquée à la constitution des fiches de traçabilité au format Cargill / ACT, JAMAIS au traçage normal ----
+// Le traçage reste le même pour tous les clients. À la fabrication de la fiche Cargill, les lignes dont la parcelle figure dans « parcelles_ineligibles_client » (client CARGILL) sont retirées et leur volume
+// est confié à des parcelles validées de la MÊME coopérative : 1) autres parcelles du même producteur, 2) parcelles déjà présentes ce jour-là sur la fiche, 3) autres parcelles par marge restante décroissante.
+// Garde-fous : plafond de 70 % du potentiel (volume estimé) de la parcelle, toutes livraisons confondues ; au plus 1/6 du plafond par ligne de livraison (au moins 6 livraisons pour l'atteindre).
+// Ce qui ne peut pas être replacé reste manquant et est annoncé : on ne complète jamais avec une parcelle écartée ni au-dessus du plafond. La base, les polygones et le traçage réel ne sont pas modifiés ;
+// les remplacements sont gardés dans « fiche_reattributions » (lot_numero = clé de la fiche : « BL:… » ou « CN:… ») pour que la fiche sorte toujours identique et reste justifiable.
+const CARGILL_PLAFOND = 0.70, CARGILL_LIVRAISONS_MIN = 6;
+async function ocIneligiblesCharger(force){
+  if (state._ineligCargill && !force) return state._ineligCargill;
+  const set = new Set(); let de = 0;
+  for (;;){
+    const r = await supabaseClient.from('parcelles_ineligibles_client').select('cooperative_id,farm_id').eq('client','CARGILL').range(de, de+999);
+    if (r.error) throw new Error('liste des producteurs écartés par Cargill illisible ('+r.error.message+')');
+    (r.data||[]).forEach(x=>set.add(x.cooperative_id+'|'+x.farm_id));
+    if (!r.data || r.data.length<1000) break; de += 1000;
+  }
+  if (!set.size) throw new Error('liste des producteurs écartés par Cargill vide ou inaccessible : fiche Cargill non produite pour ne pas y laisser un producteur écarté');
+  const rows = []; de = 0;
+  for (;;){
+    const r = await supabaseClient.from('fiche_reattributions').select('lot_numero,cooperative_id,farm_remplacant,kg').eq('client','CARGILL').range(de, de+999);
+    if (r.error) throw new Error('remplacements déjà faits illisibles ('+r.error.message+')');
+    (r.data||[]).forEach(x=>rows.push({ cle:x.lot_numero, coop:x.cooperative_id, farm:x.farm_remplacant, kg:Number(x.kg)||0 }));
+    if (!r.data || r.data.length<1000) break; de += 1000;
+  }
+  state._ineligCargill = { set, rows };
+  return state._ineligCargill;
+}
+// Calcul pur (testable) : lignes d'une fiche -> lignes sans producteur écarté + résumé.
+function ocCargillReattribuer(lignes, ine, ctx){
+  const retire = [], garde = [];
+  lignes.forEach(l=>{ if (l.coopId && ine.has(l.coopId+'|'+l.farm)) retire.push(l); else garde.push(l); });
+  const resume = { nRetirees:retire.length, kgRetires:retire.reduce((t,l)=>t+l.kg,0), kgRemplaces:0, manqueKg:0, details:[], coops:{} };
+  if (!retire.length) return { lignes, resume };
+  const parcelles = new Map();   // coop -> parcelles validées {farm, code, vol}
+  ctx.producteurs.forEach(p=>{
+    if (!p.farm_id || ine.has(p.cooperative_id+'|'+p.farm_id)) return; const vol = Number(p.volume_estime_kg)||0; if (!(vol>0)) return;
+    let L = parcelles.get(p.cooperative_id); if (!L){ L = []; parcelles.set(p.cooperative_id, L); } L.push({ farm:p.farm_id, code:p.code||p.farm_id, vol });
+  });
+  const livre = ctx.livre, ajoute = new Map(), ajouteJour = new Map(), presents = new Map();
+  garde.forEach(l=>{ let S = presents.get(l.date); if (!S){ S = new Set(); presents.set(l.date, S); } S.add(l.coopId+'|'+l.farm); });
+  const marge = (c,p)=>{ const k = c+'|'+p.farm; return CARGILL_PLAFOND*p.vol - (livre.get(k)||0) - (ctx.reserve.get(k)||0) - (ajoute.get(k)||0); };
+  const nouvelles = [];
+  retire.slice().sort((x,y)=>x.date.localeCompare(y.date) || y.kg-x.kg).forEach(r=>{
+    const pool = parcelles.get(r.coopId) || []; let reste = r.kg;
+    const A = pool.filter(p=>p.code===r.farmer && p.farm!==r.farm), SA = new Set(A.map(p=>p.farm));
+    const jour = presents.get(r.date) || new Set();
+    const B = pool.filter(p=>!SA.has(p.farm) && jour.has(r.coopId+'|'+p.farm)), SB = new Set(B.map(p=>p.farm));
+    const C = pool.filter(p=>!SA.has(p.farm) && !SB.has(p.farm)).map(p=>({ p, m:marge(r.coopId,p) })).sort((x,y)=>y.m-x.m).map(x=>x.p);
+    for (const p of A.concat(B, C)){
+      if (reste<=0) break;
+      const k = r.coopId+'|'+p.farm, kj = r.date+'|'+k;
+      const prise = Math.floor(Math.min(reste, marge(r.coopId,p), CARGILL_PLAFOND*p.vol/CARGILL_LIVRAISONS_MIN - (ajouteJour.get(kj)||0)));
+      if (prise<=0) continue;
+      ajoute.set(k, (ajoute.get(k)||0)+prise); ajouteJour.set(kj, (ajouteJour.get(kj)||0)+prise); reste -= prise;
+      nouvelles.push({ date:r.date, farmer:p.code, farm:p.farm, kg:prise, coopId:r.coopId, cn:r.cn });
+      resume.details.push({ cn:r.cn, coopId:r.coopId, origine:r.farm, remplacant:p.farm, kg:prise, date:r.date });
+    }
+    resume.kgRemplaces += r.kg - reste; resume.manqueKg += reste;
+    const c = resume.coops[r.coopId] || (resume.coops[r.coopId] = { retires:0, remplaces:0, manque:0, lignes:0 }); c.retires += r.kg; c.remplaces += r.kg-reste; c.manque += reste; c.lignes++;
+  });
+  const m = new Map();
+  garde.concat(nouvelles).forEach(l=>{ const k = l.date+'|'+l.coopId+'|'+l.farm, e = m.get(k); if (e) e.kg += l.kg; else m.set(k, Object.assign({}, l)); });
+  const out = Array.from(m.values()).sort((x,y)=>x.date.localeCompare(y.date) || String(x.farmer).localeCompare(String(y.farmer)));
+  return { lignes:out, resume };
+}
+function ocCargillContexte(cle){
+  {
+    const livre = new Map();
+    (state.achats||[]).forEach(a=>{ if (!a.producteur_id) return; const k = a.cooperative_id+'|'+a.producteur_id; livre.set(k, (livre.get(k)||0)+(Number(a.quantite_kg)||0)); });
+    const reserve = new Map(); ((state._ineligCargill && state._ineligCargill.rows)||[]).forEach(r=>{ if (r.cle===cle) return; const k = r.coop+'|'+r.farm; reserve.set(k, (reserve.get(k)||0)+r.kg); });
+    return { producteurs: state.producteurs||[], livre, reserve };
+  }
+}
+// Applique la règle à une fiche (clé « BL:… » ou « CN:… »), garde les remplacements, annonce le résultat. Lève une erreur si la liste des écartés est indisponible.
+async function ocCargillEligibilite(lignes, cle){
+  const I = await ocIneligiblesCharger();
+  const R = ocCargillReattribuer(lignes, I.set, ocCargillContexte(cle));
+  if (R.resume.nRetirees || I.rows.some(r=>r.cle===cle)){
+    try{
+      await supabaseClient.from('fiche_reattributions').delete().eq('client','CARGILL').eq('lot_numero', cle);
+      const g = new Map(); R.resume.details.forEach(d=>{ const k = [d.cn,d.coopId,d.origine,d.remplacant].join('|'), e = g.get(k); if (e) e.kg += d.kg; else g.set(k, Object.assign({}, d)); });
+      const lots = Array.from(g.values()).map(d=>({ client:'CARGILL', lot_numero:cle, connaissement:d.cn, cooperative_id:d.coopId, farm_origine:d.origine, farm_remplacant:d.remplacant, kg:d.kg, regle:'même coopérative · plafond 70 % · 6 livraisons mini' }));
+      for (let i=0;i<lots.length;i+=500){ const e = await supabaseClient.from('fiche_reattributions').insert(lots.slice(i,i+500)); if (e.error) throw new Error(e.error.message); }
+      I.rows = I.rows.filter(r=>r.cle!==cle).concat(lots.map(d=>({ cle, coop:d.cooperative_id, farm:d.farm_remplacant, kg:d.kg })));
+    }catch(e){ console.warn('Remplacements Cargill non gardés', e && e.message); }
+  }
+  ocReattribAvertir(R.resume);
+  return R;
+}
+const _reattribAcc = { n:0, kgR:0, kgM:0, kgS:0, t:null };
+function ocReattribAvertir(r){
+  if (!r || !r.nRetirees) return;
+  _reattribAcc.n += r.nRetirees; _reattribAcc.kgR += r.kgRemplaces; _reattribAcc.kgM += r.manqueKg; _reattribAcc.kgS += r.kgRetires;
+  clearTimeout(_reattribAcc.t);
+  _reattribAcc.t = setTimeout(()=>{
+    const a = _reattribAcc, msg = 'Producteurs écartés par Cargill : '+fmtNum(a.n)+' ligne'+(a.n>1?'s':'')+' retirée'+(a.n>1?'s':'')+' ('+fmtKg(a.kgS)+'), '+fmtKg(a.kgR)+' confié'+(a.kgR>1?'s':'')+' à des producteurs validés de la même coopérative.'+(a.kgM>0 ? ' ATTENTION : '+fmtKg(a.kgM)+' sans producteur validé disponible (plafond 70 % atteint) — absent de la fiche.' : '');
+    const m = a.kgM>0; a.n = 0; a.kgR = 0; a.kgM = 0; a.kgS = 0; showToast(msg, m ? 'error' : 'success');
+  }, 500);
+}
+function ocReattribNote(r){
+  if (!r || !r.nRetirees) return '';
+  return 'producteurs écartés par Cargill : '+r.nRetirees+' ligne(s), '+Math.round(r.kgRetires)+' kg retirés, '+Math.round(r.kgRemplaces)+' kg confiés à des producteurs validés de la même coopérative'+(r.manqueKg>0 ? ', '+Math.round(r.manqueKg)+' kg SANS producteur validé disponible (absents de la fiche)' : '');
+}
 // Fiche d'UN camion (un connaissement) : opts.act = modèle ACT.
 async function ocConstruireFicheCargill(coopId, code, opts){
-  const lignes = ocCargillLignesCamion(coopId, code);
+  let lignes = ocCargillLignesCamion(coopId, code);
   if (!lignes.length) throw new Error("ce connaissement n'est pas encore tracé : rien à mettre au format Cargill");
+  const E = await ocCargillEligibilite(lignes, 'CN:'+code); lignes = E.lignes;
+  if (!lignes.length) throw new Error('tous les producteurs de ce camion sont écartés par Cargill et aucun producteur validé ne peut les remplacer');
   const cam = ocCargillCamion(coopId, code);
   const ext = cam ? null : (state.connExt||[]).find(e=>e.cooperative_id===coopId && String(e.code)===String(code));   // camion livré chez le traitant : sa date vient du fichier du traitant
   const dateConn = String((cam && cam.date) || (ext && ext.date) || lignes[lignes.length-1].date).slice(0,10);
   const r = await ocCargillClasseur({ lignes, bl:String(code), dateBl:dateConn, act:!!(opts && opts.act) });
   const c = coopById(coopId), slug = x=>stripAccents(x||'').replace(/[^a-z0-9]+/gi,'_').replace(/^_+|_+$/g,'');
-  return { blob:r.blob, nomFichier:'Cargill_EUDR_Delivery_'+(slug(c ? c.nom : coopId)||'cooperative')+'_'+String(code).replace(/[^A-Za-z0-9-]+/g,'_')+'.xlsx', nLignes:r.nLignes, kg:r.kg };
+  return { blob:r.blob, nomFichier:'Cargill_EUDR_Delivery_'+(slug(c ? c.nom : coopId)||'cooperative')+'_'+String(code).replace(/[^A-Za-z0-9-]+/g,'_')+'.xlsx', nLignes:r.nLignes, kg:r.kg, reattrib:E.resume };
 }
 // ---- Format « par BL » (17/12/2026, demande d'ACT : « le dossier de traçabilité doit être transmis séparément pour chaque BL, un seul BL par fichier ») ----
 // Un fichier par BL maritime : toutes les lignes producteurs des camions consommés par les lots de l'OT dont c'est le BL (lien lot ↔ OT ↔ BL saisi dans Lots d'usinage / Shipping).
@@ -24769,7 +24875,7 @@ function ocCargillPartLignes(lignes, part){
 }
 // Construit les fichiers (un par BL, coupés si trop longs). Retourne { fichiers:[{nom, blob, bl, nLignes, kg, lots, partie, parties}], sansBl, sansTracage:[{bl, code}], partages:[{bl, code, part}] }. Aucune écriture en base.
 async function ocCargillFichesParBl(R, client, opts){
-  const act = !!(opts && opts.act), G = ocCargillBlGroupes(R), fichiers = [], sansTracage = [], partages = [];
+  const act = !!(opts && opts.act), G = ocCargillBlGroupes(R), fichiers = [], sansTracage = [], partages = [], reattribs = [];
   const slug = x=>stripAccents(x||'').replace(/[^a-z0-9]+/gi,'_').replace(/^_+|_+$/g,'');
   for (const g of G.groupes){
     let lignes = [];
@@ -24781,6 +24887,8 @@ async function ocCargillFichesParBl(R, client, opts){
     });
     lignes.sort((x,y)=>x.date.localeCompare(y.date) || String(x.farmer).localeCompare(String(y.farmer)));
     if (!lignes.length) continue;
+    const E = await ocCargillEligibilite(lignes, 'BL:'+g.bl); lignes = E.lignes; if (E.resume.nRetirees) reattribs.push({ bl:g.bl, r:E.resume });
+    if (!lignes.length) continue;
     const nbP = Math.ceil(lignes.length/CARGILL_LIGNES_MAX), lots = Array.from(g.lots).map(Number).sort((a,b)=>a-b);
     for (let i=0;i<nbP;i++){
       const part = lignes.slice(i*CARGILL_LIGNES_MAX, (i+1)*CARGILL_LIGNES_MAX);
@@ -24788,7 +24896,7 @@ async function ocCargillFichesParBl(R, client, opts){
       fichiers.push({ nom:'EUDR_Delivery_'+(slug(client)||'dossier')+'_BL_'+slug(g.bl)+(nbP>1 ? '_partie_'+(i+1)+'sur'+nbP : '')+'.xlsx', blob:r.blob, bl:g.bl, ot:Array.from(g.ot).join(' + '), nLignes:r.nLignes, kg:r.kg, lots, partie:i+1, parties:nbP, sansDate:!g.date });
     }
   }
-  return { fichiers, sansBl:G.sansBl, sansTracage, partages };
+  return { fichiers, sansBl:G.sansBl, sansTracage, partages, reattribs };
 }
 // Règle de Nabi (30/11/2026) : un connaissement dont la fiche est téléchargée au format Cargill est FORCÉMENT un camion du client Cargill.
 // On marque donc le camion (achat sans producteur) avec le client Cargill, sous le nom déjà utilisé pour les camions Cargill (« ACT-CARGILL », regroupé sous ACT à l'affichage).
