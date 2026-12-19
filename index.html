@@ -6299,7 +6299,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-19-989';
+const APP_VERSION = '2026-12-19-990';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -18487,6 +18487,7 @@ function lotsModalsHtml(){
   if (m.type==='potentielCoops') return renderPotentielCoopsModal(m);
   if (m.type==='controleTracage') return renderControleTracageModal(m);
   if (m.type==='tracageLot') return renderTracageLotModal(m);
+  if (m.type==='reglementReponse') return rgFenetreHtml();
   if (m.type==='bordereauParticulier') return renderBordereauParticulierModal(m);
   if (m.type==='declEtat') return renderDeclEtatModal(m);
   if (m.type==='declAlias') return renderDeclAliasModal(m);
@@ -23589,6 +23590,7 @@ function jrCoopsDuMail(m){
 }
 // Catalogue des TYPES d'alerte (un type = une façon d'agir dans ORIGEN). Un mail peut relever de plusieurs types. Chaque type liste les endroits d'ORIGEN où le régler.
 const JR_RES = {
+  regl:    { ic:'✅', lib:'Vérifier le règlement et préparer la réponse', aide:'BIC et montants des camions du mail, tableau Excel corrigé, texte du mail de réponse.', k:'reglement' },
   bic:     { ic:'🧾', lib:'Vérifier les BIC', aide:'BIC dans ORIGEN ou non, fichier réellement stocké, ajout ou restitution du BIC.' },
   bord:    { ic:'📄', lib:'Bordereaux', aide:'Éditer les bordereaux de paiement.' },
   fincoops:{ ic:'💰', lib:'Paiements coopératives', aide:'Montants, retenues et soldes par coopérative.', k:'fin', a:'coops' },
@@ -23618,7 +23620,7 @@ const JR_RES = {
 };
 const JR_TYPES = [
   { cle:'obc', titre:'OBC, saisie comptable, liasses', test:t=>/ obc | liasses? /.test(t), res:['obcsaisie','liasses','fincoops'] },
-  { cle:'reglement_bic', titre:'Règlement / BIC des coopératives', test:(t,pay,nC)=>/ bic | bordereaux? /.test(t) || (pay && nC>0 && / reglement | paiements? | cheques? /.test(t)), res:['bic','bord','fincoops','achats'] },
+  { cle:'reglement_bic', titre:'Règlement / BIC des coopératives', test:(t,pay,nC)=>/ bic | bordereaux? /.test(t) || (pay && nC>0 && / reglement | paiements? | cheques? /.test(t)), res:['regl','bic','bord','fincoops','achats'] },
   { cle:'paiement', titre:'Paiement, facture, chèque, nantissement', test:(t,pay)=>pay || / factures? | invoice | nantissement | cheques? | virement | prepaiement /.test(t), res:['fincoops','finpart','finusi','finltd','obcsaisie'] },
   { cle:'prime', titre:'Prime de certification, attestation', test:t=>/ primes? | attestations? de (prime|paiement) | fairtrade | flocert /.test(t), res:['finprime','finimpot','fincoops'] },
   { cle:'declaration', titre:'Déclarations de volumes RA / pesées', test:t=>/ declarations? | multitrace | racp | saigic | pesees? | achats brousse /.test(t), res:['decl','pesees','achats'] },
@@ -23645,6 +23647,7 @@ function jrActionsMail(m){
   const coops = jrCoopsDuMail(m), nC = coops.length, id = escJs(m.id), vus = new Set(), A = [];
   jrTypesDuMail(m).forEach(ty=>ty.res.forEach(k=>{
     if (vus.has(k)) return; vus.add(k); const r = JR_RES[k]; if (!r) return;
+    if (k==='regl' && !rgConnaissementsDuMail(m).length) return;
     const kind = r.k || k, arg = r.a || '';
     let lib = r.lib, aide = r.aide;
     if (k==='bic') lib += nC ? ' · '+nC+' coopérative'+(nC>1?'s':'') : '';
@@ -23658,6 +23661,7 @@ function jrAgir(type, id, arg){
   const m = (state.mailsSuivi||[]).find(x=>x.id===id); if (!m) return;
   state.jrModal = null; state.jrExpl = null;
   const coops = jrCoopsDuMail(m);
+  if (type==='reglement'){ rgOuvrir(id); return; }
   if (type==='bic'){ bicVerifOuvrir(coops); return; }
   if (type==='bord'){ const c = coops.length===1 ? coopById(coops[0]) : null; state.modal = { type:'bordereauParticulier', payload:{ q: c ? c.nom : '', sel:[] } }; render(); return; }
   if (type==='fin'){ state.finSous = arg||'coops'; setTab('prefinancements'); return; }
@@ -23670,6 +23674,120 @@ function jrAgir(type, id, arg){
   if (type==='demandes'){ setTab('demandes'); return; }
   if (type==='tache'){ state.tab = 'courriels'; state.jrModal = { type:'tache' }; render(); return; }
   if (type==='coop' && arg){ rdueAllerBD(arg); return; }
+}
+// ---- Règlement des coopératives (v990) : vérification BIC + montants, tableau Excel corrigé, mail de réponse. Aucun envoi : Nabi télécharge, joint et envoie. ----
+const RG_RE_CN = /SC\d+-\d{4}-\d+-\d+/g;
+function rgConnaissementsDuMail(m){ return Array.from(new Set(String((m&&m.lots)||'').match(RG_RE_CN) || [])); }
+function rgLignes(m){
+  return rgConnaissementsDuMail(m).map(cn=>{
+    const a = (state.achats||[]).find(x=>!x.producteur_id && x.connaissement===cn && !x.refoulee);
+    if (!a) return { cn, absent:true };
+    const c = coopById(a.cooperative_id), pm = calcMontantPaiement(a), bs = bicStatut(a);
+    const exempte = !!bs.exempte, restitue = !!a.bic_restitue;
+    let statut = 'BIC absent : retenue maintenue';
+    if (restitue) statut = 'BIC restitué : retenue annulée';
+    else if (bs.dejaRetenu) statut = 'BIC présent : retenue déjà appliquée, à restituer';
+    else if (exempte) statut = 'BIC présent : pas de retenue';
+    const camp = (state.campagnes||[]).find(x=>x.id===a.campagne_id);
+    const typ = String(a.type_cacao||'');
+    return { a, cn, coopId:a.cooperative_id, coop: c ? c.nom : cn, date:a.date, campagne: camp ? camp.nom : '', type: /ordinaire|conv/i.test(typ) ? 'CONVENTIONNEL' : typ.toUpperCase(),
+      sacs: achatSacsRetenus(a), poids: pm ? pm.poids : Number(a.poids_net_produit)||0, prix: pm ? pm.prixEntreeUsine : 0, tkm: pm ? pm.tkm : 0, com: pm ? pm.commission : 0,
+      retenue: pm ? pm.retenueBic : 0, retenueInitiale: pm ? pm.retenueBicInitiale : 0, montant: pm && pm.montant!=null ? pm.montant : null, manque: pm ? pm.manque : 'poids',
+      avecBic: restitue || exempte || bs.dejaRetenu, restitue, aRestituer: !!bs.dejaRetenu && !restitue, statut };
+  });
+}
+// Autres camions des mêmes coopératives dont la retenue BIC reste à restituer (hors tableau du mail)
+function rgAutresARestituer(L){
+  const cns = new Set(L.map(l=>l.cn)), coops = new Set(L.filter(l=>l.coopId).map(l=>l.coopId)), R = [];
+  (state.achats||[]).forEach(a=>{
+    if (!coops.has(a.cooperative_id) || a.producteur_id || !a.connaissement || a.refoulee || a.bic_restitue || cns.has(a.connaissement) || !(Number(a.poids_net_produit)>0)) return;
+    if (!a.obc_saisi_le) return;
+    const bs = bicStatut(a); if (!bs.dejaRetenu) return;
+    const sd = soldeAchat(a); if (sd && sd.complet) return;
+    const m = calcMontantPaiement(a), c = coopById(a.cooperative_id);
+    R.push({ coop: c ? c.nom : a.cooperative_id, cn:a.connaissement, poids:Number(a.poids_net_produit), retenue: m ? m.retenueBic : 0 });
+  });
+  return R;
+}
+function rgTexteMail(m, L, R){
+  const ok = L.filter(l=>!l.absent && l.montant!=null), avec = ok.filter(l=>l.avecBic), sans = ok.filter(l=>!l.avecBic);
+  const taux = ok.length && ok[0].a ? (calcMontantPaiement(ok[0].a)||{}).tauxBicInitial : 0;
+  const total = ok.reduce((t,l)=>t+l.montant,0), s = n=>n>1?'s':'';
+  const t = [];
+  t.push('Bonjour Marie Yvonne, bonjour Souleymane,','');
+  t.push('J\'ai vérifié les codes BIC et les montants dus aux '+L.length+' coopératives du tableau « '+(m.objet||'Règlement')+' »'+(ok[0]&&ok[0].campagne ? ' (campagne '+String(ok[0].campagne).replace(/^campagne\s*/i,'')+')' : '')+'.','');
+  t.push('BIC');
+  if (avec.length) t.push('• '+(avec.length>1?avec.length+' coopératives ont':'Une seule coopérative a')+' son BIC : '+avec.map(l=>l.coop+(l.restitue ? ' (BIC restitué, retenue de '+fmtNum(l.retenueInitiale)+' FCFA annulée)' : l.aRestituer ? ' (retenue de '+fmtNum(l.retenueInitiale)+' FCFA à restituer)' : ' (pas de retenue)')).join(' ; ')+'.');
+  if (sans.length) t.push('• '+sans.length+' coopérative'+s(sans.length)+' n\'ont pas de BIC : '+sans.map(l=>l.coop).join(', ')+'. La retenue'+(taux ? ' de '+String(taux).replace('.',',')+' F/kg' : '')+' est maintenue.');
+  t.push('','Montants à payer (FCFA)');
+  ok.forEach(l=>t.push('• '+l.coop+' ('+l.cn+') : '+fmtNum(l.poids)+' kg → '+fmtNum(l.montant)+(l.avecBic ? ' (sans retenue BIC)' : ' (retenue BIC de '+fmtNum(l.retenue)+' déduite)')));
+  t.push('Total : '+fmtNum(total)+' FCFA','');
+  if (avec.length) t.push('Le tableau joint est corrigé : '+avec.map(l=>l.coop).join(', ')+' ('+(avec.length>1?'leur BIC est restitué':'son BIC est restitué')+', la retenue ne doit pas être déduite). Les montants des autres coopératives sont ceux du tableau (à 1 FCFA d\'arrondi près).','');
+  if (R && R.length) t.push('À part : '+R.map(r=>r.coop+' a un autre camion, '+r.cn+' ('+fmtNum(r.poids)+' kg), dont la retenue de '+fmtNum(r.retenue)+' FCFA reste à restituer').join(' ; ')+'.','');
+  t.push('Vous trouverez en pièces jointes le tableau corrigé et les bordereaux.','','Cordialement,','Nabi OUAGUE');
+  return t.join('\n');
+}
+function rgOuvrir(mailId){ state.modal = { type:'reglementReponse', payload:{ mailId } }; render(); }
+function rgDonnees(){ const pl = state.modal && state.modal.payload; const m = pl ? (state.mailsSuivi||[]).find(x=>x.id===pl.mailId) : null; if (!m) return null; const L = rgLignes(m), R = rgAutresARestituer(L); return { m, L, R }; }
+function rgFenetreHtml(){
+  const D = rgDonnees(); if (!D) return '';
+  const { m, L, R } = D, ok = L.filter(l=>!l.absent && l.montant!=null), total = ok.reduce((t,l)=>t+l.montant,0);
+  const nAvec = L.filter(l=>l.avecBic).length, nSans = L.filter(l=>!l.absent && !l.avecBic).length;
+  const lignes = L.map(l=>{
+    if (l.absent) return '<tr><td colspan="7" style="color:#B3261E">'+esc(l.cn)+' : introuvable dans ORIGEN.</td></tr>';
+    const bic = l.avecBic ? '<span class="badge ok">BIC</span> '+esc(l.statut.replace(/^BIC (restitué|présent) : /,'')) : '<span class="badge warn">Sans BIC</span> retenue maintenue';
+    return '<tr><td data-l="Coopérative"><b>'+esc(l.coop)+'</b></td><td data-l="Connaissement">'+esc(l.cn)+'</td><td data-l="Poids net payé (kg)" style="text-align:right">'+fmtNum(l.poids)+'</td><td data-l="BIC">'+bic+'</td><td data-l="Retenue" style="text-align:right">'+(l.retenue?fmtNum(l.retenue):'0')+'</td>'
+      + '<td data-l="Montant à payer" style="text-align:right"><b>'+(l.montant==null ? '<span style="color:#B3261E">prix/TKM manquant</span>' : fmtNum(l.montant))+'</b></td>'
+      + '<td data-l=""><button class="btn" style="padding:3px 8px;font-size:12px;white-space:nowrap" onclick="rgBordereaux(\''+escJs(l.coopId)+'\')">📄 Bordereaux</button></td></tr>';
+  }).join('');
+  const autres = R.length ? '<div class="hint" style="margin:10px 0;border-left:3px solid #B8720A;padding-left:10px"><b>À restituer en plus (hors tableau) :</b> '+R.map(r=>esc(r.coop)+' · '+esc(r.cn)+' · '+fmtNum(r.poids)+' kg · retenue '+fmtNum(r.retenue)+' FCFA').join(' ; ')+'</div>' : '';
+  const txt = rgTexteMail(m, L, R);
+  return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal" style="width:min(1000px,96vw);max-width:96vw"><h3>Règlement des coopératives : vérification et réponse</h3>'
+    + '<div class="hint" style="margin-bottom:8px">'+esc(m.objet||'')+' · '+L.length+' camions · <b>'+nAvec+' avec BIC</b> · <b>'+nSans+' sans BIC</b> · total à payer <b>'+fmtNum(total)+' FCFA</b></div>'
+    + '<style>.rg-tab{width:100%;font-size:12.5px}.rg-tab td,.rg-tab th{padding:6px 8px}@media (max-width:720px){.rg-tab thead{display:none}.rg-tab,.rg-tab tbody,.rg-tab tr,.rg-tab td{display:block;width:100%}.rg-tab tr{border:1px solid var(--border);border-radius:8px;margin-bottom:8px;padding:4px 0}.rg-tab td{display:flex;justify-content:space-between;gap:10px;border:0;padding:3px 10px;text-align:right}.rg-tab td::before{content:attr(data-l);font-weight:600;color:var(--ink-soft);text-align:left}.rg-tab td[data-l=""]::before{content:none}}</style><table class="data-table rg-tab">'
+    + '<thead><tr><th>Coopérative</th><th>Connaissement</th><th style="text-align:right">Poids net payé (kg)</th><th>BIC</th><th style="text-align:right">Retenue</th><th style="text-align:right">Montant à payer</th><th></th></tr></thead><tbody>'+lignes+'</tbody></table>'
+    + autres
+    + '<div class="actions" style="flex-wrap:wrap;gap:8px;justify-content:flex-start;margin:10px 0"><button class="btn btn-primary" onclick="rgTelechargerTableau()">📥 Télécharger le tableau corrigé (Excel)</button>'
+    + '<button class="btn" onclick="rgBordereaux(\'\')">📄 Préparer les bordereaux (OBC)</button></div>'
+    + '<label class="field" style="margin:6px 0 0">Mail de réponse (tu peux le modifier)<textarea id="rg-texte" rows="13" style="width:100%;font-family:inherit;font-size:13px">'+esc(txt)+'</textarea></label>'
+    + '<div class="actions" style="flex-wrap:wrap;gap:8px;justify-content:flex-start;margin-top:8px"><button class="btn btn-primary" onclick="rgCopierMail()">📋 Copier le mail</button><button class="btn" onclick="rgOuvrirOutlook()">✉️ Ouvrir un mail Outlook</button><button class="btn-ghost" onclick="closeModal()">Fermer</button></div>'
+    + '<div class="hint" style="margin-top:6px">ORIGEN n\'envoie rien : télécharge le tableau, joins-le avec les bordereaux, puis envoie toi-même.</div></div></div>';
+}
+function rgBordereaux(coopId){ const c = coopId ? coopById(coopId) : null; state.modal = { type:'bordereauParticulier', payload:{ q: c ? c.nom : '', sel:[] } }; render(); }
+function rgTexteCourant(){ const el = document.getElementById('rg-texte'); return el ? el.value : ''; }
+async function rgCopierMail(){ const t = rgTexteCourant(); try{ await navigator.clipboard.writeText(t); showToast('Mail copié : colle-le dans ta réponse Outlook.', 'success'); }catch(e){ const el = document.getElementById('rg-texte'); if (el){ el.select(); } showToast('Copie impossible ici : le texte est sélectionné, fais Ctrl+C.'); } }
+function rgOuvrirOutlook(){
+  const D = rgDonnees(); if (!D) return; const t = rgTexteCourant(), obj = 'RE: '+String(D.m.objet||'').replace(/^(re|tr|fw)\s*:\s*/i,'');
+  if (t.length>1500){ try{ navigator.clipboard.writeText(t); }catch(e){} showToast('Le texte est long : il est copié, colle-le dans le mail qui s\'ouvre.'); window.location.href = 'mailto:?subject='+encodeURIComponent(obj); return; }
+  window.location.href = 'mailto:?subject='+encodeURIComponent(obj)+'&body='+encodeURIComponent(t);
+}
+async function rgTelechargerTableau(){
+  const D = rgDonnees(); if (!D) return; const L = D.L.filter(l=>!l.absent);
+  if (!L.length){ showToast('Aucun camion trouvé dans ORIGEN.'); return; }
+  let ExcelJS; try{ ExcelJS = await qcChargerExcelJS(); }catch(e){ showToast('Impossible de préparer le classeur : '+e.message, 'error'); return; }
+  const wb = new ExcelJS.Workbook(); wb.creator = 'ORIGEN · ECORIGINE'; wb.created = new Date();
+  const ws = wb.addWorksheet('Règlement'), F = { name:'Arial', size:10 }, bord = { style:'thin', color:{ argb:'FF000000' } }, cadre = { top:bord, bottom:bord, left:bord, right:bord };
+  const cols = [['ENTITE',12],['CAMPAGNE',14],['DATE',12],['TYPE_COMMODITE',16],['NUMERO_CONNAISSEMENT',24],['FOURNISSEUR',26],['SACS_ACCEPTES',14],['POIDS_NET_PAYE',16],['Prix F/KG',11],['TKM',9],['BIC (retenue)',14],['MONTANT_NET',16],['STATUT',12],['OBSERVATION BIC',48]];
+  ws.columns = cols.map(c=>({ width:c[1] }));
+  const h = ws.getRow(1); h.height = 28;
+  cols.forEach((c,i)=>{ const x = h.getCell(i+1); x.value = c[0]; x.font = Object.assign({}, F, { bold:true, color:{ argb:'FFFFFFFF' } }); x.fill = { type:'pattern', pattern:'solid', fgColor:{ argb:'FF1F6E5C' } }; x.alignment = { horizontal:'center', vertical:'middle', wrapText:true }; x.border = cadre; });
+  const dateXl = iso=>{ const q = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(iso||'')); return q ? new Date(Date.UTC(+q[1], +q[2]-1, +q[3])) : null; };
+  L.forEach((l,i)=>{
+    const r = 2+i, row = ws.getRow(r), nf = '#,##0';
+    const v = ['ECORIGINE', l.campagne, dateXl(l.date), l.type, l.cn, l.coop, l.sacs, l.poids, l.prix, (Number(l.tkm)||0)+(Number(l.com)||0), l.retenue, { formula:'ROUND((I'+r+'+J'+r+')*H'+r+'-K'+r+',0)', result: l.montant }, 'En attente', l.statut+((Number(l.com)||0)>0 ? ' · TKM inclut une commission de '+l.com : '')];
+    v.forEach((val,k)=>{ const x = row.getCell(k+1); x.value = val; x.font = F; x.border = cadre;
+      if (k===2) x.numFmt = 'dd/mm/yyyy'; if (k===6||k===7||k===10||k===11) x.numFmt = nf; if (k===9) x.numFmt = '0.00';
+      x.alignment = { horizontal: (k>=6&&k<=11) ? 'right' : 'left', vertical:'middle' };
+      if (l.avecBic && (k===10||k===11||k===13)) x.fill = { type:'pattern', pattern:'solid', fgColor:{ argb:'FFCCFFCC' } };
+    });
+  });
+  const rt = 2+L.length, t = ws.getRow(rt);
+  t.getCell(6).value = 'TOTAL'; t.getCell(8).value = { formula:'SUM(H2:H'+(rt-1)+')' }; t.getCell(11).value = { formula:'SUM(K2:K'+(rt-1)+')' }; t.getCell(12).value = { formula:'SUM(L2:L'+(rt-1)+')' };
+  for (let c = 1; c<=cols.length; c++){ const x = t.getCell(c); x.font = Object.assign({}, F, { bold:true }); x.border = cadre; x.fill = { type:'pattern', pattern:'solid', fgColor:{ argb:'FFF2F2F2' } }; if (c===8||c===11||c===12) x.numFmt = '#,##0'; }
+  ws.views = [{ state:'frozen', ySplit:1 }];
+  const buf = await wb.xlsx.writeBuffer();
+  telechargerBlob(new Blob([buf], { type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), 'Reglement_coops_corrige_'+aujourdhuiIso()+'.xlsx');
+  showToast('Tableau corrigé téléchargé.', 'success');
 }
 // Qui s'en occupe ? « Je m'en occupe » garde l'alerte et ouvre les ressources ; « Pas moi » la range (pour info) avec une note.
 async function jrPrise(id, qui){
