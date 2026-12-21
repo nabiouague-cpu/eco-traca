@@ -6495,7 +6495,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-21-1013';
+const APP_VERSION = '2026-12-21-1014';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -23975,12 +23975,15 @@ function rgLignes(m){
     if (restitue) statut = 'BIC restitué : retenue annulée';
     else if (bs.dejaRetenu) statut = 'BIC présent : retenue déjà appliquée, à restituer';
     else if (exempte) statut = 'BIC présent : pas de retenue';
+    // Nabi (21/12) : sans document BIC, la retenue s'applique (consigne de Luce). Une restitution enregistrée sans document n'est pas retenue pour ce règlement : le camion n'est pas payé, la retenue est maintenue. Rien n'est modifié en base.
+    const restitueDoute = restitue && !bicDocCoop(a.cooperative_id);
+    if (restitueDoute) statut = 'BIC absent : retenue maintenue (restitution enregistrée'+(a.bic_restitue_le ? ' le '+dateFr(String(a.bic_restitue_le).slice(0,10)) : '')+', sans document : à confirmer)';
     const camp = (state.campagnes||[]).find(x=>x.id===a.campagne_id);
     const typ = String(a.type_cacao||'');
-    return { a, cn, coopId:a.cooperative_id, coop: c ? c.nom : cn, date:a.date, campagne: camp ? camp.nom : '', type: /ordinaire|conv/i.test(typ) ? 'CONVENTIONNEL' : typ.toUpperCase(),
+    return { a, cn, restitueDoute, coopId:a.cooperative_id, coop: c ? c.nom : cn, date:a.date, campagne: camp ? camp.nom : '', type: /ordinaire|conv/i.test(typ) ? 'CONVENTIONNEL' : typ.toUpperCase(),
       sacs: achatSacsRetenus(a), poids: pm ? pm.poids : Number(a.poids_net_produit)||0, prix: pm ? pm.prixEntreeUsine : 0, tkm: pm ? pm.tkm : 0, com: pm ? pm.commission : 0,
-      retenue: pm ? pm.retenueBic : 0, retenueInitiale: pm ? pm.retenueBicInitiale : 0, montant: pm && pm.montant!=null ? pm.montant : null, manque: pm ? pm.manque : 'poids',
-      avecBic: restitue || exempte || bs.dejaRetenu, restitue, restitueLe: a.bic_restitue_le ? String(a.bic_restitue_le).slice(0,10) : '', restitueMontant: Number(a.bic_restitue_montant)||0, aRestituer: !!bs.dejaRetenu && !restitue, statut };
+      retenue: pm ? (restitueDoute ? pm.retenueBicInitiale : pm.retenueBic) : 0, retenueInitiale: pm ? pm.retenueBicInitiale : 0, montant: pm && pm.montant!=null ? (restitueDoute ? pm.montant - pm.retenueBicInitiale : pm.montant) : null, manque: pm ? pm.manque : 'poids',
+      avecBic: !restitueDoute && (restitue || exempte || bs.dejaRetenu), restitue: restitue && !restitueDoute, restitueLe: a.bic_restitue_le ? String(a.bic_restitue_le).slice(0,10) : '', restitueMontant: Number(a.bic_restitue_montant)||0, aRestituer: !!bs.dejaRetenu && !restitue, statut };
   });
 }
 // Autres camions des mêmes coopératives dont la retenue BIC reste à restituer (hors tableau du mail)
@@ -23992,7 +23995,7 @@ function rgAutresARestituer(L){
     const bs = bicStatut(a); if (!bs.dejaRetenu) return;
     const sd = soldeAchat(a); if (sd && sd.complet) return;
     const m = calcMontantPaiement(a), c = coopById(a.cooperative_id);
-    R.push({ coop: c ? c.nom : a.cooperative_id, cn:a.connaissement, poids:Number(a.poids_net_produit), retenue: m ? m.retenueBic : 0 });
+    R.push({ coop: c ? c.nom : a.cooperative_id, cn:a.connaissement, poids:Number(a.poids_net_produit), retenue: m ? m.retenueBic : 0, sansDoc: !bicDocCoop(a.cooperative_id) });
   });
   return R;
 }
@@ -24017,8 +24020,9 @@ function rgMailDonnees(m, L, R){
   const totalLigne = sans.length>1 ? ['Total','','',fmtNum(totalSans+totalRet),fmtNum(totalRet),fmtNum(totalSans)] : null;
   const fin = 'Total à payer : '+fmtNum(total)+' FCFA. Le tableau corrigé et les bordereaux sont joints.';
   const corr = '';
-  const autres = (R||[]).filter(r=>!utilises.has(r)).map(r=>[r.coop, r.cn, fmtNum(r.poids), fmtNum(r.retenue)]);
-  return { intro, notes, lead, lignes, totalLigne, fin, corr, autres };
+  const verif = (R||[]).filter(r=>r.sansDoc && !utilises.has(r)).map(r=>'Autre camion de '+r.coop+' : '+r.cn+' ('+fmtNum(r.poids)+' kg). À vérifier : a-t-il été payé, et avec la retenue BIC de '+fmtNum(r.retenue)+' FCFA ?');
+  const autres = (R||[]).filter(r=>!r.sansDoc && !utilises.has(r)).map(r=>[r.coop, r.cn, fmtNum(r.poids), fmtNum(r.retenue)]);
+  return { intro, notes, lead, lignes, totalLigne, fin, corr, autres, verif };
 }
 const RG_ENT = ['Coopérative','Connaissement','Poids net payé (kg)','Montant normal (FCFA)','Retenue BIC (FCFA)','Reste à payer (FCFA)'];
 function rgTexteMail(m, L, R){
@@ -24026,6 +24030,7 @@ function rgTexteMail(m, L, R){
   t.push('Bonjour Marie Yvonne, bonjour Souleymane,','', d.intro,'');
   d.notes.forEach(n=>t.push(n,''));
   if (d.lignes.length){ t.push(d.lead,'', RG_ENT.join(' | ')); d.lignes.forEach(r=>t.push(r.join(' | '))); if (d.totalLigne) t.push(d.totalLigne.join(' | ')); t.push(''); }
+  d.verif.forEach(v=>t.push(v,''));
   t.push(d.fin,'');
   if (d.corr) t.push(d.corr,'');
   if (d.autres.length){ t.push('À part, '+(d.autres.length>1?'d\'autres camions ont':'un autre camion a')+' été saisi avant la restitution : sa retenue reste à restituer :'); d.autres.forEach(r=>t.push(r.join(' | '))); t.push(''); }
@@ -24042,7 +24047,7 @@ function rgMailHtml(m, L, R){
   return '<div style="font-family:Arial,sans-serif;font-size:13px;line-height:1.5;color:#222">'+P('Bonjour Marie Yvonne, bonjour Souleymane,')+P(d.intro)
     + d.notes.map(P).join('')
     + (d.lignes.length ? P(d.lead)+tab(RG_ENT, d.lignes, [2,3,4,5], d.totalLigne) : '')
-    + P(d.fin) + (d.corr ? P(d.corr) : '')
+    + d.verif.map(P).join('') + P(d.fin) + (d.corr ? P(d.corr) : '')
     + (d.autres.length ? P('À part, '+(d.autres.length>1?'d\'autres camions ont':'un autre camion a')+' été saisi avant la restitution : sa retenue reste à restituer.') + tab(['Coopérative','Connaissement','Poids net payé (kg)','Retenue à restituer (FCFA)'], d.autres, [2,3]) : '')
     + P('Cordialement,') + '<p style="margin:0">Nabi OUAGUE</p></div>';
 }
@@ -24059,7 +24064,7 @@ function rgFenetreHtml(){
       + '<td data-l="Montant à payer" style="text-align:right"><b>'+(l.montant==null ? '<span style="color:#B3261E">prix/TKM manquant</span>' : fmtNum(l.montant))+'</b></td>'
       + '<td data-l=""><button class="btn" style="padding:3px 8px;font-size:12px;white-space:nowrap" onclick="rgBordereaux(\''+escJs(l.coopId)+'\')">📄 Bordereaux</button></td></tr>';
   }).join('');
-  const autres = R.length ? '<div class="hint" style="margin:12px 0 4px"><b>À restituer en plus (hors tableau du mail)</b></div><table class="data-table rg-tab"><thead><tr><th>Coopérative</th><th>Connaissement</th><th style="text-align:right">Poids net payé (kg)</th><th style="text-align:right">Retenue à restituer (FCFA)</th></tr></thead><tbody>'+R.map(r=>'<tr><td>'+esc(r.coop)+'</td><td>'+esc(r.cn)+'</td><td style="text-align:right">'+fmtNum(r.poids)+'</td><td style="text-align:right">'+fmtNum(r.retenue)+'</td></tr>').join('')+'</tbody></table>' : '';
+  const autres = R.length ? '<div class="hint" style="margin:12px 0 4px"><b>Autres camions à vérifier (hors tableau du mail)</b></div><table class="data-table rg-tab"><thead><tr><th>Coopérative</th><th>Connaissement</th><th style="text-align:right">Poids net payé (kg)</th><th style="text-align:right">Retenue BIC (FCFA)</th></tr></thead><tbody>'+R.map(r=>'<tr><td>'+esc(r.coop)+'</td><td>'+esc(r.cn)+'</td><td style="text-align:right">'+fmtNum(r.poids)+'</td><td style="text-align:right">'+fmtNum(r.retenue)+'</td></tr>').join('')+'</tbody></table>' : '';
   return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal" style="width:min(1000px,96vw);max-width:96vw"><h3>Règlement des coopératives : vérification et réponse</h3>'
     + '<div class="hint" style="margin-bottom:8px">'+esc(m.objet||'')+' · '+L.length+' camions · <b>'+nAvec+' avec BIC</b> · <b>'+nSans+' sans BIC</b> · total à payer <b>'+fmtNum(total)+' FCFA</b></div>'
     + '<style>.rg-tab{width:100%;font-size:12.5px}.rg-tab td,.rg-tab th{padding:6px 8px}@media (max-width:720px){.rg-tab thead{display:none}.rg-tab,.rg-tab tbody,.rg-tab tr,.rg-tab td{display:block;width:100%}.rg-tab tr{border:1px solid var(--border);border-radius:8px;margin-bottom:8px;padding:4px 0}.rg-tab td{display:flex;justify-content:space-between;gap:10px;border:0;padding:3px 10px;text-align:right}.rg-tab td::before{content:attr(data-l);font-weight:600;color:var(--ink-soft);text-align:left}.rg-tab td[data-l=""]::before{content:none}}</style><table class="data-table rg-tab">'
