@@ -6497,7 +6497,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-21-1022';
+const APP_VERSION = '2026-12-21-1023';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -12011,7 +12011,7 @@ function renderFinBicModal(m){
     + '<div style="display:flex;align-items:center;gap:10px;margin:0 0 10px"><input type="search" id="fin-bic-q" placeholder="🔍 Rechercher une coopérative (nom ou n° CCC)…" value="'+esc((m.payload && m.payload.q)||'')+'" oninput="finBicFiltrer(this.value)" style="flex:1;max-width:420px;margin:0"><span id="fin-bic-n" class="hint" style="margin:0"></span></div>'
     + '<div class="achats-defile" id="fin-bic-liste" style="max-height:55vh;overflow:auto"><table class="tbl-fiches"><thead><tr><th>Coopérative</th><th>Document BIC</th><th class="num">BIC retenu (FCFA)</th><th class="num">BIC non retenu (FCFA)</th><th></th></tr></thead><tbody>'
     + (lignes + lignesInc || '<tr><td colspan="5" class="hint">Aucune livraison sur cette campagne.</td></tr>')+'</tbody></table></div>'
-    + '<div class="actions"><button class="btn" onclick="closeModal()">Fermer</button>'+bicExpChoixHtml()+'<button id="bic-exp" class="btn" onclick="bicExporter()" title="Un dossier (zip) avec le fichier BIC des coopératives choisies, chaque fichier nommé « BIC » + nom de la coopérative">⬇ Exporter les BIC (dossier)</button></div></div></div>';
+    + '<div class="actions"><button class="btn" onclick="closeModal()">Fermer</button>'+bicExpChoixHtml()+'<button id="bic-exp" class="btn" onclick="bicExporter()" title="Un dossier (zip) avec le fichier BIC des coopératives choisies, chaque fichier nommé « BIC » + nom de la coopérative">⬇ Exporter les BIC (dossier)</button><button class="btn" onclick="bicExporterParTraitant(this)" title="Un dossier (zip) avec un sous-dossier par traitant, contenant le BIC des coopératives qui lui ont livré">⬇ BIC par traitant</button></div></div></div>';
 }
 function renderFinEtatPaiementModal(m){
   const pl = m.payload;
@@ -12146,7 +12146,7 @@ function renderFinCoops(){
     + '<div style="padding:0 18px 18px"><div class="controls" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px">'
     + '<button class="btn" onclick="ouvrirParametresPaiement(finCampagneId()||\'\')">Paramètres de paiement</button><button class="btn" onclick="openModal(\'primes\')">Taux des primes</button>'
     + '<button class="btn" onclick="finBicOuvrir()" title="Déposer le document BIC de chaque coopérative : s\'il est présent, la retenue BIC ne s\'applique pas ; sinon elle s\'applique">📎 Documents BIC</button>'
-    + ''+bicExpChoixHtml()+'<button class="btn" onclick="bicExporter()" title="Un dossier (zip) avec le fichier BIC des coopératives choisies, chaque fichier nommé « BIC » + nom de la coopérative">⬇ Exporter les BIC</button>'
+    + ''+bicExpChoixHtml()+'<button class="btn" onclick="bicExporter()" title="Un dossier (zip) avec le fichier BIC des coopératives choisies, chaque fichier nommé « BIC » + nom de la coopérative">⬇ Exporter les BIC</button><button class="btn" onclick="bicExporterParTraitant(this)" title="Un dossier (zip) avec un sous-dossier par traitant, contenant le BIC des coopératives qui lui ont livré">⬇ BIC par traitant</button>'
     + '<button class="btn btn-primary" onclick="finEtatPaiementOuvrir()" title="Classeur Excel pour les finances : une ligne par connaissement (prix, TKM, commission, retenue BIC, montant dû) et un récap par coopérative avec le statut des procurations">⬇ État de paiement (Excel)</button>'
     + '<span class="hint" style="margin:0 0 0 auto">'+(state.campagneFilter==='all' ? 'Choisis une campagne dans le tableau de bord pour une situation par campagne.' : '')+'</span></div>';
   if (!coops.length) return html + '<div class="hint">Aucune livraison enregistrée sur cette campagne.</div></div></div>';
@@ -42336,6 +42336,48 @@ async function bicExporter(){
     telechargerBlob(await zip.generateAsync({ type:'blob', compression:'DEFLATE' }), (toutes ? 'BIC de toutes les coopératives ' : 'BIC des coopératives livrées ')+new Date().toISOString().slice(0,10)+'.zip');
     showToast(nb+' BIC exporté'+(nb>1?'s':'')+' dans un seul dossier'+(sans.length ? ' · '+sans.length+' coopérative'+(sans.length>1?'s':'')+' livrée'+(sans.length>1?'s':'')+' sans BIC (liste dans le dossier)' : '')+(ko.length ? ' · illisible : '+ko.join(', ') : '')+'.', ko.length ? 'error' : 'success');
   }catch(e){ showToast('Échec de l\'export des BIC : '+(e&&e.message?e.message:e), 'error'); }
+  finally{ occupe(false); }
+}
+// Export des BIC PAR TRAITANT (Nabi 21/12/2026) : un dossier (zip) avec un sous-dossier par traitant ; chaque sous-dossier contient « BIC <coopérative> » pour les coopératives
+// qui ont livré à ce traitant (camion déchargé, non refoulé, campagne choisie dans Finance). Une coopérative qui a livré à plusieurs traitants est dans chacun de leurs dossiers.
+async function bicExporterParTraitant(btn){
+  const txt = btn ? btn.textContent : '';
+  const occupe = on=>{ if (btn){ btn.disabled = on; btn.textContent = on ? 'Préparation…' : txt; } };
+  occupe(true);
+  try{
+    const camp = finCampagneId();
+    const parTrait = new Map();   // traitant -> (coopérative -> nb de camions livrés)
+    (state.achats||[]).forEach(a=>{
+      if (a.producteur_id || !a.connaissement || a.refoulee || !a.cooperative_id || !liasseDecharge(a)) return; if (camp && (a.campagne_id||'')!==camp) return;
+      const t = finTraitantDeAchat(a) || 'Sans traitant'; if (!parTrait.has(t)) parTrait.set(t, new Map());
+      const m = parTrait.get(t); m.set(a.cooperative_id, (m.get(a.cooperative_id)||0)+1);
+    });
+    if (!parTrait.size){ showToast('Aucune coopérative n\'a livré sur cette campagne.'); return; }
+    const nomSur = t=>String(t).replace(/[\\\/:*?"<>|]+/g,'-').trim();
+    const cache = new Map();   // coopérative -> fichier BIC lu (une seule lecture par coopérative)
+    const lire = async (rec)=>{ if (cache.has(rec.fichier_path)) return cache.get(rec.fichier_path); let r = null; try{ r = await supabaseClient.storage.from('documents-coop').download(rec.fichier_path); }catch(e){} const d = (r && !r.error && r.data) ? r.data : null; cache.set(rec.fichier_path, d); return d; };
+    const zip = new JSZip(), racine = zip.folder('BIC par traitant'), resume = [], ko = [];
+    let nb = 0;
+    for (const t of Array.from(parTrait.keys()).sort((x,y)=>x.localeCompare(y,'fr',{sensitivity:'base'}))){
+      const dossier = racine.folder(nomSur(t)), pris = new Set(), sans = [];
+      const coops = Array.from(parTrait.get(t).keys()).map(id=>coopById(id)).filter(Boolean).sort((x,y)=>String(x.nom).localeCompare(String(y.nom),'fr',{sensitivity:'base'}));
+      let nbT = 0;
+      for (const c of coops){
+        const n = parTrait.get(t).get(c.id), rec = bicDocCoop(c.id);
+        if (!rec || !rec.fichier_path){ sans.push(c.nom+' ('+n+' camion'+(n>1?'s':'')+')'); continue; }
+        const d = await lire(rec); if (!d){ ko.push(c.nom); continue; }
+        const ext = (String(rec.fichier_nom||rec.fichier_path).match(/\.([A-Za-z0-9]{2,5})$/)||[])[1] || 'pdf';
+        const base = 'BIC '+nomSur(c.nom); let nom = base+'.'+ext, i = 2; while (pris.has(nom.toLowerCase())){ nom = base+' ('+i+').'+ext; i++; }
+        pris.add(nom.toLowerCase()); dossier.file(nom, d); nbT++; nb++;
+      }
+      if (sans.length) dossier.file('Coopératives sans BIC.txt', 'Coopératives qui ont livré à '+t+' mais dont le BIC n\'est pas dans ORIGEN ('+sans.length+') :\r\n\r\n'+sans.join('\r\n')+'\r\n');
+      resume.push(t+' : '+nbT+' BIC'+(sans.length ? ', '+sans.length+' sans BIC' : ''));
+    }
+    if (!nb){ showToast('Aucun BIC à exporter : aucune coopérative livrée n\'a de fichier BIC dans ORIGEN.', 'error'); return; }
+    racine.file('Résumé.txt', resume.join('\r\n')+'\r\n');
+    telechargerBlob(await zip.generateAsync({ type:'blob', compression:'DEFLATE' }), 'BIC par traitant '+new Date().toISOString().slice(0,10)+'.zip');
+    showToast(nb+' BIC exporté'+(nb>1?'s':'')+' dans '+parTrait.size+' dossier'+(parTrait.size>1?'s':'')+' (un par traitant)'+(ko.length ? ' · illisible : '+ko.join(', ') : '')+'.', ko.length ? 'error' : 'success');
+  }catch(e){ showToast('Échec de l\'export des BIC par traitant : '+(e&&e.message?e.message:e), 'error'); }
   finally{ occupe(false); }
 }
 // ---------- BIC à vérifier : bannière + fenêtre « Vérifier » (Nabi 18/12/2026) ----------
