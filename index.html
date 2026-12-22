@@ -6497,7 +6497,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-22-1028';
+const APP_VERSION = '2026-12-22-1029';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -11957,7 +11957,7 @@ function primePieces(p){ return (state.preuvesPrimes||{})[p.id] || []; }
 function primePreuve(p){ const a = primePieces(p); return a.length ? a : null; }
 function primeEffectue(p){ return !!primePreuve(p); }
 function finPrimesEffectifs(){ return (state.paiementsPrimes||[]).filter(primeEffectue); }
-// Un paiement annulé reste dans la base (historique pour le contrôle) mais n'est plus compté : sa note commence par [ANNULÉ jj/mm/aaaa].
+// Un paiement annulé reste dans la base (historique pour le contrôle) mais n'est plus compté : sa note commence par [ANNULÉ aaaa-mm-jj].
 function primeEstAnnule(p){ return /^\[ANNULÉ/.test(String((p && p.notes) || '')); }
 // Ce qu'on peut encore enregistrer en prime pour une coopérative : prime due moins les paiements enregistrés (effectués ou en attente de preuve), sans compter le paiement qu'on corrige.
 function finPrimeResteAEngager(coopId, sauf){
@@ -12327,7 +12327,7 @@ async function finPrimeReinitialiser(coopId){
   if (!confirm('Réinitialiser les primes '+(nomC ? 'de '+nomC : 'de toutes les coopératives')+' ?\n'+cibles.length+' paiement'+(cibles.length>1?'s':'')+' sans preuve ('+fmtNum(total)+' FCFA) seront annulés et ne compteront plus. Les paiements dont la preuve est déposée sont gardés. Les lignes restent dans l\'historique, marquées annulées.')) return;
   state.finPrimeEnCours = true;
   try{
-    const jour = dateFr(aujourdhuiIso());
+    const jour = aujourdhuiIso();
     for (const p of cibles){
       const { error } = await supabaseClient.from('paiements_primes').update({ notes:('[ANNULÉ '+jour+'] '+(p.notes||'')).trim() }).eq('id', p.id);
       if (error){ showToast('Échec : '+error.message); break; }
@@ -12339,7 +12339,7 @@ async function finPrimeReinitialiser(coopId){
 async function finPrimeAnnuler(id){
   const p = (state.paiementsPrimes||[]).find(x=>x.id===id); if (!p) return;
   if (!confirm('Annuler ce paiement de prime de '+fmtNum(p.montant_fcfa)+' FCFA'+(p.reference?' (réf. '+p.reference+')':'')+' ?\nIl ne comptera plus et tu pourras en saisir un nouveau. La ligne reste dans l\'historique, marquée annulée.')) return;
-  const marque = ('[ANNULÉ '+dateFr(aujourdhuiIso())+'] '+(p.notes||'')).trim();
+  const marque = ('[ANNULÉ '+aujourdhuiIso()+'] '+(p.notes||'')).trim();
   const { error } = await supabaseClient.from('paiements_primes').update({ notes:marque }).eq('id', id); if (error){ showToast('Échec : '+error.message); return; }
   await finChargerPaiementsAnnexes(); render(); showToast('Paiement annulé : tu peux en saisir un nouveau.', 'success');
 }
@@ -40769,12 +40769,20 @@ function construireAttestationDocx(lib, d){
       headers:{ default:new Header({ children:[ new Paragraph({ children:[ new TextRun({ text:'Papier en tête coopérative', font:'Candara' }) ] }) ] }) }, children:enfants }] });
 }
 // ===== Attestation de paiement de PRIME en PDF, fidèle au modèle de Nabi (ATTESTATION_DE_PAIEMENT_DE_PRIME_TRANSCAO.docx) : A4, Times, logos, cadre du titre, puces, tableau, pied =====
-function attPrimeNumero(camp, existante){
+// Numéro de l'attestation de prime : ECO_<campagne>_<rang>. Le rang est celui du dernier paiement actif de la coopérative parmi les paiements conservés de la campagne, dans l'ordre de saisie.
+// Sont conservés : les paiements actifs, et les paiements annulés dont la preuve avait été déposée (un numéro réellement émis ne se réutilise pas).
+// Un paiement annulé sans preuve libère son numéro : après une réinitialisation, le premier paiement repart à 001 (Nabi, 22/12/2026).
+function attPrimeNumero(camp, existante, coopId){
   const m = /(\d{4})\D+(\d{4})/.exec(String(camp.nom||'')); const an = m ? m[1].slice(2)+m[2].slice(2) : '0000';
   if (existante && existante.modele_params && existante.modele_params.numero) return existante.modele_params.numero;
-  let max = 0;
-  (state.demandesCoop||[]).filter(x=>x.document_modele==='attestation_prime' && x.modele_params && String(x.modele_params.numero||'').indexOf('ECO_'+an+'_')===0).forEach(x=>{ const n = parseInt(String(x.modele_params.numero).split('_')[2],10); if (n>max) max = n; });
-  return 'ECO_'+an+'_'+String(max+1).padStart(3,'0');
+  const dansCamp = p=>(p.campagne_id||'')===camp.id;
+  const actifs = (state.paiementsPrimes||[]).filter(dansCamp);
+  const gardes = actifs.concat((state.paiementsPrimesAnnules||[]).filter(p=>dansCamp(p) && primePieces(p).length));
+  gardes.sort((a,b)=>String(a.created_at||'').localeCompare(String(b.created_at||'')) || String(a.id).localeCompare(String(b.id)));
+  const miens = actifs.filter(p=>p.cooperative_id===coopId);
+  let rang = 1;
+  if (miens.length){ const dernier = miens.slice().sort((a,b)=>String(a.created_at||'').localeCompare(String(b.created_at||'')) || String(a.id).localeCompare(String(b.id))).pop(); rang = gardes.findIndex(p=>p.id===dernier.id)+1; }
+  return 'ECO_'+an+'_'+String(Math.max(1,rang)).padStart(3,'0');
 }
 async function construireAttestationPrimePdf(d){
   if (!(window.jspdf && window.jspdf.jsPDF)) await chargerScriptExterne(CDN_PDF.jspdf);
@@ -40973,7 +40981,7 @@ function attPrimeDonnees(coopId){
   const totalPaye = pays.reduce((t,p)=>t+(Number(p.montant_fcfa)||0),0), reste = Math.max(0, s.primeDue-totalPaye);
   const taux = s.primeKg>0 ? Math.round(s.primeDue/s.primeKg*100)/100 : 0;
   const existante = demandeAttestationOuverte(coopId, campId, 'attestation_prime');
-  const numero = attPrimeNumero(camp, existante);
+  const numero = attPrimeNumero(camp, existante, coopId);
   const m = /(\d{4})\D+(\d{4})/.exec(String(camp.nom||''));
   return { coop, numero, d:{
     identite:attPrimeIdentite(coop), nomAffiche:nomAfficheContrat(coop.nom), certif, numero, date:dateFr(aujourdhuiIso()), campagneLongue: m ? m[1]+'/'+m[2] : String(camp.nom||''),
@@ -41058,9 +41066,9 @@ async function genererAttestationPrime(coopId){
 }
 function renderAttPrimeApercu(m){
   const a = state.attPrime; if (!a) return '';
-  return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal xl" style="max-width:980px"><h3>Attestation de paiement de prime — aperçu</h3><div id="modal-fields">'
+  return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal xl" style="max-width:min(1400px,96vw);width:96vw"><h3>Attestation de paiement de prime — aperçu</h3><div id="modal-fields">'
     + '<div class="hint" style="margin-bottom:8px">Vérifie le contenu. Word pour y apporter des modifications, PDF pour la version définitive. Rien n\'est envoyé à la coopérative.</div>'
-    + '<iframe src="'+esc(a.url)+'#view=FitH" style="width:100%;height:68vh;border:1px solid #ddd;border-radius:6px;background:#fff" title="Aperçu de l\'attestation"></iframe>'
+    + '<iframe src="'+esc(a.url)+'#view=FitH" style="width:100%;height:78vh;border:1px solid #ddd;border-radius:6px;background:#fff" title="Aperçu de l\'attestation"></iframe>'
     + '</div><div class="actions"><button class="btn" onclick="closeModal()">Fermer</button>'
     + '<button class="btn" onclick="attPrimeTelecharger(\'docx\')">Télécharger en Word (modifiable)</button>'
     + '<button class="btn btn-primary" onclick="attPrimeTelecharger(\'pdf\')">Télécharger en PDF (définitif)</button></div></div></div>';
