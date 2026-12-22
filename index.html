@@ -6497,7 +6497,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-22-1026';
+const APP_VERSION = '2026-12-22-1027';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -11717,6 +11717,7 @@ function renderFinPrimes(){
   const pct = T.primeDue>0 ? Math.round(T.primePayee/T.primeDue*100) : 0;
   let h = '<div class="panel"><div class="panel-head"><div><h2>Primes</h2><p class="hint" style="margin:4px 0 0">Primes de la campagne'+(camp?' <b>'+esc(camp.nom)+'</b>':' (toutes campagnes)')+' : prime due sur le poids net payé de chaque coopérative, ce qui est payé, ce qui reste.</p></div></div>'
     + '<div style="padding:0 18px 18px"><div class="controls" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px"><button class="btn" onclick="openModal(\'primes\')">Taux des primes</button><button class="btn" onclick="finPrimesEtatOuvrir()" title="Classeur Excel : prime due, payée et reste par coopérative, par traitant ou pour tous">État des primes (Excel)</button>'
+    + ((state.paiementsPrimes||[]).some(p=>!primeEffectue(p) && (!finCampagneId() || (p.campagne_id||'')===finCampagneId())) ? '<button class="btn" title="Annule tous les paiements de prime dont la preuve n\'est pas déposée, pour repartir de zéro (les lignes restent dans l\'historique)" onclick="finPrimeReinitialiser()">Réinitialiser les primes</button>' : '')
     + '<span class="hint" style="margin:0 0 0 auto">'+(state.campagneFilter==='all' ? 'Choisis une campagne dans le tableau de bord pour voir les primes d\'une seule campagne.' : '')+'</span></div>';
   if (!L.length) return h + '<div class="hint">Aucune prime due sur cette campagne.</div></div></div>';
   h += '<div class="kpis"><div class="kpi"><div class="v">'+fmtNum(T.primeDue||0)+'</div><div class="l">Prime due, FCFA</div><div class="bar"><i style="width:'+pct+'%"></i></div></div>'
@@ -11938,8 +11939,7 @@ async function finChargerPaiementsAnnexes(){
   } finally { state.finPaChargement = false; state.finPaCharge = true; }
 }
 // Une prime n'est « effectuée » qu'avec sa preuve : l'attestation signée, avec le chèque, déposée en PDF (décision de Nabi, 22/12/2026).
-// Tant que le PDF n'est pas là, le paiement reste « en attente de preuve » et ne compte pas dans la prime payée. Les paiements enregistrés avant cette règle restent effectués.
-const PRIME_PREUVE_DEPUIS = '2026-12-22T11:00:00Z';
+// Tant que la preuve n'est pas là, le paiement reste « en attente de preuve » et ne compte pas dans la prime payée. Aucune exception : les paiements saisis avant cette règle sont aussi en attente (Nabi, 22/12/2026 : la prime n'est complète que si la preuve est déposée).
 async function finChargerPreuvesPrimes(){
   const out = {};
   try{
@@ -11955,8 +11955,7 @@ async function finChargerPreuvesPrimes(){
 // Pièces de preuve d'un paiement : l'attestation signée avec le chèque, la pièce de la personne qui a retiré (PDF ou photo).
 function primePieces(p){ return (state.preuvesPrimes||{})[p.id] || []; }
 function primePreuve(p){ const a = primePieces(p); return a.length ? a : null; }
-function primeAvantRegle(p){ return !!(p.created_at && String(p.created_at) < PRIME_PREUVE_DEPUIS); }
-function primeEffectue(p){ return !!primePreuve(p) || primeAvantRegle(p); }
+function primeEffectue(p){ return !!primePreuve(p); }
 function finPrimesEffectifs(){ return (state.paiementsPrimes||[]).filter(primeEffectue); }
 // Un paiement annulé reste dans la base (historique pour le contrôle) mais n'est plus compté : sa note commence par [ANNULÉ jj/mm/aaaa].
 function primeEstAnnule(p){ return /^\[ANNULÉ/.test(String((p && p.notes) || '')); }
@@ -12223,13 +12222,13 @@ function renderFinCoopDetailModal(m){
     + '<div style="font-weight:600;margin:12px 0 6px">Prime '+(s.primeDue?'due : '+fmtNum(s.primeDue)+' FCFA sur '+fmtNum(s.primeKg)+' kg':'')+'</div>'
     + (prs.length ? '<table class="tbl-fiches tbl-dense"><thead><tr><th>Date</th><th class="num">Montant</th><th>Référence</th><th>Banque</th><th>État</th><th></th></tr></thead><tbody>'+prs.map(p=>{ const eff = primeEffectue(p), pcs = primePieces(p);
       return '<tr><td>'+esc(dateFr(p.date_paiement))+'</td><td class="num">'+fmtNum(p.montant_fcfa)+'</td><td>'+esc(p.reference||'—')+'</td><td>'+esc(p.notes||'')+'</td>'
-        + '<td>'+(eff ? '<span class="badge ok">Effectué</span>'+(pcs.length?'':' <span class="hint" style="margin:0">avant la règle de preuve</span>') : '<span class="badge warn">En attente de preuve</span>')+'</td>'
+        + '<td>'+(eff ? '<span class="badge ok">Effectué</span>' : '<span class="badge warn">En attente de preuve</span>')+'</td>'
         + '<td><div style="display:flex;flex-wrap:wrap;gap:4px">'+(eff ? '' : '<button class="btn-ghost btn-compact" onclick="closeModal();finPrimeOuvrir(\''+esc(coop.id)+'\',\''+esc(p.id)+'\')">Modifier</button>')
         + pcs.map((x,i)=>'<span style="white-space:nowrap"><button class="btn-ghost btn-compact" title="'+esc(x.nom)+'" onclick="finPrimeVoirPreuve(\''+esc(p.id)+'\','+i+')">'+(pcs.length>1?'Pièce '+(i+1):'Voir la preuve')+'</button><button class="btn-danger-text btn-compact" title="Retirer cette pièce" onclick="finPrimeRetirerPiece(\''+esc(p.id)+'\','+i+')">×</button></span>').join('')
         + '<button class="btn-ghost btn-compact" title="Attestation signée avec le chèque, pièce de la personne qui a retiré (PDF ou photo)" onclick="finPrimeDeposer(\''+esc(p.id)+'\')">'+(pcs.length?'Ajouter une pièce':'Ajouter la preuve')+'</button>'
         + '<button class="btn-danger-text btn-compact" title="Le paiement ne compte plus ; tu peux en saisir un nouveau" onclick="finPrimeAnnuler(\''+esc(p.id)+'\')">Annuler le paiement</button></div></td></tr>'; }).join('')+'</tbody></table><div class="hint" style="margin-top:6px">Un paiement n\'est effectué qu\'avec sa preuve : l\'attestation signée avec le chèque, et la pièce de la personne qui a retiré (PDF ou photos).</div>' : '<div class="hint">Aucun paiement de prime enregistré.</div>')
     + (annules.length ? '<div class="hint" style="margin-top:8px">Paiements annulés (gardés dans l\'historique, non comptés) : '+annules.map(p=>esc(dateFr(p.date_paiement))+' · '+fmtNum(p.montant_fcfa)+' FCFA'+(p.reference?' · réf. '+esc(p.reference):'')).join(' — ')+'</div>' : '')
-    + '</div><div class="actions"><button class="btn" onclick="closeModal()">Fermer</button>'+(s.primeDue && resteEng>0?'<button class="btn btn-primary" onclick="finPrimeOuvrir(\''+esc(coop.id)+'\',\'nouveau\')">+ Paiement de prime</button>':'')+'</div></div></div>';
+    + '</div><div class="actions"><button class="btn" onclick="closeModal()">Fermer</button>'+(prs.some(p=>!primeEffectue(p)) ? '<button class="btn" title="Annule les paiements dont la preuve n\'est pas déposée, pour repartir de zéro" onclick="closeModal();finPrimeReinitialiser(\''+esc(coop.id)+'\')">Réinitialiser (paiements sans preuve)</button>' : '')+(s.primeDue && resteEng>0?'<button class="btn btn-primary" onclick="finPrimeOuvrir(\''+esc(coop.id)+'\',\'nouveau\')">+ Paiement de prime</button>':'')+'</div></div></div>';
 }
 function finPrimeOuvrir(coopId, id){
   const c = finCampagneId();
@@ -12317,6 +12316,24 @@ async function finPrimeRetirerPiece(id, i){
   const { error } = await supabaseClient.storage.from('documents-coop').remove([pv.path]); if (error){ showToast('Échec : '+error.message); return; }
   const liste = ((state.preuvesPrimes||{})[id] || []).filter((x,k)=>k!==i);
   state.preuvesPrimes = Object.assign({}, state.preuvesPrimes||{}, { [id]:liste }); render();
+}
+// Réinitialiser : annule d'un coup tous les paiements SANS preuve (d'une coopérative, ou de toutes) pour repartir de zéro. Ceux dont la preuve est déposée sont gardés. Les lignes restent dans l'historique, marquées annulées.
+async function finPrimeReinitialiser(coopId){
+  if (state.finPrimeEnCours) return;
+  const c = finCampagneId();
+  const cibles = (state.paiementsPrimes||[]).filter(p=>(!coopId || p.cooperative_id===coopId) && (!c || (p.campagne_id||'')===c) && !primeEffectue(p));
+  if (!cibles.length){ showToast('Aucun paiement sans preuve à réinitialiser.'); return; }
+  const total = cibles.reduce((t,p)=>t+(Number(p.montant_fcfa)||0),0), nomC = coopId ? (coopById(coopId)||{}).nom : null;
+  if (!confirm('Réinitialiser les primes '+(nomC ? 'de '+nomC : 'de toutes les coopératives')+' ?\n'+cibles.length+' paiement'+(cibles.length>1?'s':'')+' sans preuve ('+fmtNum(total)+' FCFA) seront annulés et ne compteront plus. Les paiements dont la preuve est déposée sont gardés. Les lignes restent dans l\'historique, marquées annulées.')) return;
+  state.finPrimeEnCours = true;
+  try{
+    const jour = dateFr(aujourdhuiIso());
+    for (const p of cibles){
+      const { error } = await supabaseClient.from('paiements_primes').update({ notes:('[ANNULÉ '+jour+'] '+(p.notes||'')).trim() }).eq('id', p.id);
+      if (error){ showToast('Échec : '+error.message); break; }
+    }
+    await finChargerPaiementsAnnexes(); render(); showToast('Primes réinitialisées : tu repars de zéro.', 'success');
+  } finally { state.finPrimeEnCours = false; }
 }
 // Annuler un paiement : il ne compte plus (ni prime payée, ni en attente, ni attestation) et on peut en saisir un nouveau. La ligne et ses pièces restent gardées, marquées annulées.
 async function finPrimeAnnuler(id){
