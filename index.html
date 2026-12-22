@@ -6497,7 +6497,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-22-1029';
+const APP_VERSION = '2026-12-22-1030';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -11727,12 +11727,12 @@ function renderFinPrimes(){
     + '<input type="search" class="bd-q" placeholder="Rechercher une coopérative…" oninput="finPrimesFiltrer(this.value)" autocomplete="off">'
     + '<div class="achats-defile"><table class="tbl-fiches" id="fin-primes-tbl"><thead><tr><th>Coopérative</th><th class="num">Poids net payé (kg)</th><th class="num">Prime due</th><th class="num">Prime payée</th><th class="num">En attente de preuve</th><th class="num">Reste</th><th></th></tr></thead><tbody>';
   L.forEach(x=>{ const s = x.s; const peutPayer = Math.round(s.primeDue)-s.primePayee-s.primeAttente>0;
-    const btns = '<div style="display:flex;flex-wrap:wrap;gap:4px;justify-content:flex-end">'
+    const btns = '<div style="display:flex;flex-wrap:nowrap;align-items:center;gap:4px;justify-content:flex-end;white-space:nowrap">'
       + (peutPayer ? '<button class="btn-ghost btn-compact" title="Enregistre le chèque ou le virement ; le paiement reste en attente tant que la preuve n\'est pas déposée" onclick="finPrimeOuvrir(\''+esc(x.id)+'\',\'nouveau\')">Paiement</button>' : '<button class="btn-ghost btn-compact" disabled title="La prime due est déjà entièrement enregistrée (payée ou en attente de preuve). Pour en refaire un, annule le paiement ou réinitialise les primes.">Paiement</button>')
-      + (s.primeAttente ? '<button class="btn-ghost btn-compact" title="Dépose l\'attestation signée avec le chèque et la pièce de la personne qui a retiré" onclick="finPrimeAjouterPreuve(\''+esc(x.id)+'\')">Ajouter la preuve</button>' : '')
+      + (s.primeAttente ? '<button class="btn-ghost btn-compact" title="Dépose l\'attestation signée avec le chèque et la pièce de la personne qui a retiré" onclick="finPrimeAjouterPreuve(\''+esc(x.id)+'\')">Preuve</button>' : '')
       + '<button class="btn-ghost btn-compact" title="Liste des paiements : ajouter une pièce, annuler un paiement" onclick="finCoopDetail(\''+esc(x.id)+'\')">Paiements</button>'
       + '<button class="btn-ghost btn-compact" title="Télécharge l\'attestation de paiement de prime (rien n\'est envoyé à la coopérative)" onclick="genererAttestationPrime(\''+esc(x.id)+'\')">Attestation</button>'
-      + '<button class="btn-ghost btn-compact" title="Tableau des déchargements et de la déclaration de cette coopérative, en fichier Excel" onclick="attPrimeTableauExcel(\''+esc(x.id)+'\')">Tableau Excel</button></div>';
+      + '<button class="btn-ghost btn-compact" title="Tableau des déchargements et de la déclaration de cette coopérative, en fichier Excel" onclick="attPrimeTableauExcel(\''+esc(x.id)+'\')">Excel</button></div>';
     h += '<tr data-q="'+esc(String(x.coop.nom).toLowerCase())+'"><td><b>'+esc(x.coop.nom)+'</b></td><td class="num">'+fmtNum(s.primeKg)+'</td><td class="num">'+fmtNum(s.primeDue)+'</td><td class="num">'+(s.primePayee?fmtNum(s.primePayee):'—')+'</td><td class="num">'+(s.primeAttente?'<span class="badge warn">'+fmtNum(s.primeAttente)+'</span>':'—')+'</td>'
       + '<td class="num"><b class="'+(s.primeReste>0?'txt-danger':'')+'">'+fmtNum(s.primeReste)+'</b></td><td>'+btns+'</td></tr>';
   });
@@ -11959,6 +11959,33 @@ function primeEffectue(p){ return !!primePreuve(p); }
 function finPrimesEffectifs(){ return (state.paiementsPrimes||[]).filter(primeEffectue); }
 // Un paiement annulé reste dans la base (historique pour le contrôle) mais n'est plus compté : sa note commence par [ANNULÉ aaaa-mm-jj].
 function primeEstAnnule(p){ return /^\[ANNULÉ/.test(String((p && p.notes) || '')); }
+// Un paiement de prime peut porter sur des camions précis (paiement fractionné). Sans changer la base, la liste des camions est gardée dans la note, après la banque : « BICICI ⟦BL:id1;id2⟧ ».
+function primeBanque(p){ return String((p && p.notes) || '').replace(/^\[ANNULÉ[^\]]*\]\s*/,'').replace(/\s*⟦BL:[^⟧]*⟧/,'').trim(); }
+function primeCamionsDe(p){ const m = /⟦BL:([^⟧]*)⟧/.exec(String((p && p.notes) || '')); return m ? m[1].split(';').filter(Boolean) : []; }
+function primeNotes(banque, camions){ return (String(banque||'').trim() + (camions && camions.length ? ' ⟦BL:'+camions.join(';')+'⟧' : '')).trim() || null; }
+// Camions qui portent la prime d'une coopérative (mêmes règles que finSituationCoop : leur total = prime due). Les camions tracés A→B y sont.
+function finPrimeCamions(coopId){
+  return finAchatsCampagne().filter(a=>a.cooperative_id===coopId).map(a=>{
+    const kg = Number(a.poids_net_produit)||0, tr = obcIssuDeTracage(a), pr = calcPrime(a);
+    const compte = tr ? pr>0 : (!clientPayeCoop(a) && kg>0 && pr>0);
+    return compte ? { a, kg, prime:pr, trace:!!tr } : null; }).filter(Boolean)
+    .sort((x,y)=>String(x.a.date||'').localeCompare(String(y.a.date||'')) || String(x.a.connaissement||'').localeCompare(String(y.a.connaissement||''), 'fr', { numeric:true }));
+}
+// État de chaque camion : payé (preuve déposée), en attente de preuve, ou à payer. Les paiements sans liste de camions (montant global) sont répartis dans l'ordre des dates sur les camions restants.
+function finPrimeCamionsEtat(coopId, cam){
+  cam = cam || finPrimeCamions(coopId);
+  const c = finCampagneId(), etat = {};
+  const prs = (state.paiementsPrimes||[]).filter(p=>p.cooperative_id===coopId && (!c || (p.campagne_id||'')===c));
+  let poolE = 0, poolA = 0;
+  prs.forEach(p=>{ const ids = primeCamionsDe(p), eff = primeEffectue(p);
+    if (ids.length) ids.forEach(id=>{ etat[id] = { etat: eff ? 'payee' : 'attente', paiement:p.id }; });
+    else { const m = Number(p.montant_fcfa)||0; if (eff) poolE += m; else poolA += m; } });
+  cam.forEach(x=>{ if (etat[x.a.id]) return; const pr = Math.round(x.prime);
+    if (poolE >= pr-1){ poolE -= pr; etat[x.a.id] = { etat:'payee', paiement:null }; }
+    else if (poolA >= pr-1){ poolA -= pr; etat[x.a.id] = { etat:'attente', paiement:null }; }
+    else etat[x.a.id] = { etat:'a_payer', paiement:null }; });
+  return etat;
+}
 // Ce qu'on peut encore enregistrer en prime pour une coopérative : prime due moins les paiements enregistrés (effectués ou en attente de preuve), sans compter le paiement qu'on corrige.
 function finPrimeResteAEngager(coopId, sauf){
   const c = finCampagneId(), s = finSituationCoop(coopId);
@@ -12211,6 +12238,17 @@ function renderFinCoopDetailModal(m){
   const prs = (state.paiementsPrimes||[]).filter(p=>p.cooperative_id===coop.id && (!finCampagneId() || (p.campagne_id||'')===finCampagneId()));
   const annules = (state.paiementsPrimesAnnules||[]).filter(p=>p.cooperative_id===coop.id && (!finCampagneId() || (p.campagne_id||'')===finCampagneId()));
   const resteEng = Math.max(0, finPrimeResteAEngager(coop.id));
+  const camP = finPrimeCamions(coop.id), camEtat = finPrimeCamionsEtat(coop.id, camP);
+  const cid = esc(coop.id);
+  const htmlCamionsPrime = camP.length
+    ? '<div class="hint" style="margin:0 0 6px">Prime par camion. Coche des camions pour les payer à part, ou paie toute la prime d\'un coup. Les camions tracés A→B comptent aussi.</div>'
+      + '<input type="search" class="bd-q" placeholder="Rechercher un camion (n° de connaissement)…" oninput="finPrimeCamionsFiltrer(this.value)" autocomplete="off">'
+      + '<div class="achats-defile" style="max-height:26vh;overflow-y:auto"><table class="tbl-fiches tbl-dense" id="fin-pc-tbl"><thead><tr><th style="width:30px"><input type="checkbox" title="Cocher tous les camions à payer" onchange="finPrimeCamionsTout(this.checked)"></th><th>Date</th><th>Connaissement</th><th>Origine</th><th class="num">Poids net (kg)</th><th class="num">Prime (FCFA)</th><th>État</th></tr></thead><tbody>'
+      + camP.map(x=>{ const e = camEtat[x.a.id] || { etat:'a_payer' }, lib = x.a.connaissement || '—';
+          return '<tr data-q="'+esc(String(lib).toLowerCase())+'"><td><input type="checkbox" class="fin-pc-chk" value="'+esc(x.a.id)+'" data-prime="'+Math.round(x.prime)+'"'+(e.etat==='a_payer'?'':' disabled')+' onchange="finPrimeCamionsMaj()"></td><td>'+esc(dateFr(x.a.date))+'</td><td><b>'+esc(lib)+'</b></td><td>'+(x.trace ? '<span class="badge neutral">tracé A→B</span>' : esc(x.a.usine_dechargement||'—'))+'</td><td class="num">'+fmtNum(x.kg)+'</td><td class="num">'+fmtNum(Math.round(x.prime))+'</td><td>'+(e.etat==='payee' ? '<span class="badge ok">Payée</span>' : e.etat==='attente' ? '<span class="badge warn">En attente de preuve</span>' : '<span class="badge neutral">À payer</span>')+'</td></tr>'; }).join('')
+      + '</tbody></table></div>'
+      + '<div style="display:flex;gap:8px;align-items:center;margin:8px 0 12px;white-space:nowrap"><button class="btn btn-primary" id="fin-pc-btn" disabled onclick="finPrimePayerCamions(\''+cid+'\')">Payer les camions cochés</button><button class="btn" onclick="finPrimePayerTout(\''+cid+'\')">Payer toute la prime</button></div>'
+    : '';
   return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal xl"><h3>'+esc(coop.nom)+' — livraisons et paiements</h3><div id="modal-fields">'
     + '<div class="achats-defile" style="max-height:46vh;overflow:auto"><table class="tbl-fiches tbl-dense"><thead><tr><th>Date</th><th>Connaissement</th><th>Usine</th><th>Type</th><th class="num">Poids net (kg)</th><th class="num">À payer</th><th class="num">Payé</th><th class="num">Reste</th><th class="num">Prime</th><th></th></tr></thead><tbody>'
     + s.achats.slice().sort((a,b)=>String(a.date).localeCompare(String(b.date))).map(a=>{
@@ -12220,33 +12258,53 @@ function renderFinCoopDetailModal(m){
           + '<td class="num">'+(calcPrime(a)>0?fmtNum(calcPrime(a)):'—')+'</td><td style="white-space:nowrap">'+(!hors && kg>0 && !(sd && sd.complet) ? '<button class="btn-ghost btn-compact" onclick="closeModal();ouvrirPaiement(\''+esc(a.id)+'\')">Paiement</button>' : '')+'</td></tr>'; }).join('')
     + '</tbody></table></div>'
     + '<div style="font-weight:600;margin:12px 0 6px">Prime '+(s.primeDue?'due : '+fmtNum(s.primeDue)+' FCFA sur '+fmtNum(s.primeKg)+' kg':'')+'</div>'
+    + htmlCamionsPrime
     + (prs.length ? '<table class="tbl-fiches tbl-dense"><thead><tr><th>Date</th><th class="num">Montant</th><th>Référence</th><th>Banque</th><th>État</th><th></th></tr></thead><tbody>'+prs.map(p=>{ const eff = primeEffectue(p), pcs = primePieces(p);
-      return '<tr><td>'+esc(dateFr(p.date_paiement))+'</td><td class="num">'+fmtNum(p.montant_fcfa)+'</td><td>'+esc(p.reference||'—')+'</td><td>'+esc(p.notes||'')+'</td>'
+      return '<tr><td>'+esc(dateFr(p.date_paiement))+'</td><td class="num">'+fmtNum(p.montant_fcfa)+(primeCamionsDe(p).length ? '<div class="hint" style="margin:0">'+primeCamionsDe(p).length+' camion'+(primeCamionsDe(p).length>1?'s':'')+'</div>' : '')+'</td><td>'+esc(p.reference||'—')+'</td><td>'+esc(primeBanque(p))+'</td>'
         + '<td>'+(eff ? '<span class="badge ok">Effectué</span>' : '<span class="badge warn">En attente de preuve</span>')+'</td>'
-        + '<td><div style="display:flex;flex-wrap:wrap;gap:4px">'+(eff ? '' : '<button class="btn-ghost btn-compact" onclick="closeModal();finPrimeOuvrir(\''+esc(coop.id)+'\',\''+esc(p.id)+'\')">Modifier</button>')
+        + '<td><div style="display:flex;flex-wrap:nowrap;align-items:center;gap:4px;white-space:nowrap">'+(eff ? '' : '<button class="btn-ghost btn-compact" onclick="closeModal();finPrimeOuvrir(\''+esc(coop.id)+'\',\''+esc(p.id)+'\')">Modifier</button>')
         + pcs.map((x,i)=>'<span style="white-space:nowrap"><button class="btn-ghost btn-compact" title="'+esc(x.nom)+'" onclick="finPrimeVoirPreuve(\''+esc(p.id)+'\','+i+')">'+(pcs.length>1?'Pièce '+(i+1):'Voir la preuve')+'</button><button class="btn-danger-text btn-compact" title="Retirer cette pièce" onclick="finPrimeRetirerPiece(\''+esc(p.id)+'\','+i+')">×</button></span>').join('')
         + '<button class="btn-ghost btn-compact" title="Attestation signée avec le chèque, pièce de la personne qui a retiré (PDF ou photo)" onclick="finPrimeDeposer(\''+esc(p.id)+'\')">'+(pcs.length?'Ajouter une pièce':'Ajouter la preuve')+'</button>'
         + '<button class="btn-danger-text btn-compact" title="Le paiement ne compte plus ; tu peux en saisir un nouveau" onclick="finPrimeAnnuler(\''+esc(p.id)+'\')">Annuler le paiement</button></div></td></tr>'; }).join('')+'</tbody></table><div class="hint" style="margin-top:6px">Un paiement n\'est effectué qu\'avec sa preuve : l\'attestation signée avec le chèque, et la pièce de la personne qui a retiré (PDF ou photos).</div>' : '<div class="hint">Aucun paiement de prime enregistré.</div>')
     + (annules.length ? '<div class="hint" style="margin-top:8px">Paiements annulés (gardés dans l\'historique, non comptés) : '+annules.map(p=>esc(dateFr(p.date_paiement))+' · '+fmtNum(p.montant_fcfa)+' FCFA'+(p.reference?' · réf. '+esc(p.reference):'')).join(' — ')+'</div>' : '')
     + '</div><div class="actions"><button class="btn" onclick="closeModal()">Fermer</button>'+(prs.some(p=>!primeEffectue(p)) ? '<button class="btn" title="Annule les paiements dont la preuve n\'est pas déposée, pour repartir de zéro" onclick="closeModal();finPrimeReinitialiser(\''+esc(coop.id)+'\')">Réinitialiser (paiements sans preuve)</button>' : '')+(s.primeDue ? (resteEng>0 ? '<button class="btn btn-primary" onclick="finPrimeOuvrir(\''+esc(coop.id)+'\',\'nouveau\')">+ Paiement de prime</button>' : '<button class="btn btn-primary" disabled title="La prime due est déjà entièrement enregistrée (payée ou en attente de preuve). Pour en refaire un, annule le paiement ou réinitialise.">+ Paiement de prime</button>') : '')+'</div></div></div>';
 }
-function finPrimeOuvrir(coopId, id){
+function finPrimeCamionsFiltrer(v){ const q = String(v||'').toLowerCase(); document.querySelectorAll('#fin-pc-tbl tbody tr[data-q]').forEach(tr=>{ tr.style.display = (!q || tr.getAttribute('data-q').indexOf(q)>=0) ? '' : 'none'; }); }
+function finPrimeCamionsCoches(){ return Array.from(document.querySelectorAll('.fin-pc-chk:checked')); }
+function finPrimeCamionsMaj(){
+  const cs = finPrimeCamionsCoches(), tot = cs.reduce((t,c)=>t+(Number(c.getAttribute('data-prime'))||0),0), b = document.getElementById('fin-pc-btn');
+  if (b){ b.disabled = !cs.length; b.textContent = cs.length ? 'Payer '+(cs.length>1 ? 'les '+cs.length+' camions cochés' : 'le camion coché')+' ('+fmtNum(tot)+' FCFA)' : 'Payer les camions cochés'; }
+}
+function finPrimeCamionsTout(on){ document.querySelectorAll('.fin-pc-chk:not(:disabled)').forEach(c=>{ const tr = c.closest('tr'); if (!tr || tr.style.display!=='none') c.checked = !!on; }); finPrimeCamionsMaj(); }
+function finPrimePayerCamions(coopId){
+  const ids = finPrimeCamionsCoches().map(c=>c.value); if (!ids.length){ showToast('Coche d\'abord un ou plusieurs camions.'); return; }
+  closeModal(); finPrimeOuvrir(coopId, 'nouveau', ids);
+}
+function finPrimePayerTout(coopId){
+  const cam = finPrimeCamions(coopId), et = finPrimeCamionsEtat(coopId, cam), ids = cam.filter(x=>et[x.a.id].etat==='a_payer').map(x=>x.a.id);
+  if (!ids.length){ showToast('Tous les camions sont déjà payés ou en attente de preuve.'); return; }
+  closeModal(); finPrimeOuvrir(coopId, 'nouveau', ids);
+}
+function finPrimeOuvrir(coopId, id, camions){
   const c = finCampagneId();
   const attente = (state.paiementsPrimes||[]).filter(p=>p.cooperative_id===coopId && (!c || (p.campagne_id||'')===c) && !primeEffectue(p));
   const cible = id && id!=='nouveau' ? (state.paiementsPrimes||[]).find(p=>p.id===id) : (id==='nouveau' ? null : attente[0]);
   if (!cible && finPrimeResteAEngager(coopId) <= 0){ showToast('La prime due est déjà entièrement enregistrée pour cette coopérative. Pour refaire un paiement, annule d\'abord l\'ancien (bouton « Paiements »).'); return; }
-  state.modal = { type:'finPrime', payload:{ coopId, date:(cible && cible.date_paiement) || aujourdhuiIso(), id:cible ? cible.id : null } }; render();
+  state.modal = { type:'finPrime', payload:{ coopId, date:(cible && cible.date_paiement) || aujourdhuiIso(), id:cible ? cible.id : null, camions: cible ? primeCamionsDe(cible) : (camions||[]) } }; render();
 }
 function renderFinPrimeModal(m){
   const coop = coopById(m.payload.coopId); if (!coop) return ''; const s = finSituationCoop(coop.id);
   const p = m.payload.id ? (state.paiementsPrimes||[]).find(x=>x.id===m.payload.id) : null;
   const maxi = Math.max(0, finPrimeResteAEngager(coop.id, p ? p.id : null));
-  const dflt = p ? (Number(p.montant_fcfa)||'') : (maxi || '');
+  const camIds = m.payload.camions || [], camLst = camIds.length ? finPrimeCamions(coop.id).filter(x=>camIds.indexOf(x.a.id)>=0) : [];
+  const somme = camLst.reduce((t,x)=>t+x.prime,0);
+  const dflt = camIds.length ? somme : (p ? (Number(p.montant_fcfa)||'') : (maxi || ''));
   return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal"><h3>'+(p?'Paiement de prime en attente de preuve':'Paiement de prime')+' — '+esc(coop.nom)+'</h3><div id="modal-fields">'
     + '<div class="hint" style="margin-bottom:8px">Prime due '+fmtNum(s.primeDue)+' FCFA · payée (preuve déposée) '+fmtNum(s.primePayee)+' FCFA · en attente de preuve '+fmtNum(s.primeAttente)+' FCFA · reste à enregistrer <b>'+fmtNum(maxi)+'</b> FCFA</div>'
+    + (camIds.length ? '<div class="hint" style="margin-bottom:8px"><b>'+camLst.length+' camion'+(camLst.length>1?'s':'')+'</b> : '+esc(camLst.map(x=>x.a.connaissement||'—').join(', '))+'. Le montant est la somme de leur prime ('+fmtNum(somme)+' FCFA).</div>' : '')
     + '<div class="hint" style="margin-bottom:8px">Le paiement reste <b>non effectué</b> tant que la preuve n\'est pas déposée : l\'attestation signée, avec le chèque et la pièce de la personne qui a retiré. Tu peux corriger le numéro du chèque tant que la preuve manque. Le montant ne peut pas dépasser la prime due.</div>'
-    + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:0 12px"><label class="field">Date<input type="date" name="pp_date" value="'+esc(m.payload.date)+'"></label><label class="field">Montant payé (FCFA, maximum '+fmtNum(maxi)+')<input type="number" name="pp_montant" min="0" max="'+maxi+'" step="1" value="'+esc(String(dflt))+'"></label></div>'
-    + '<label class="field">Référence (n° du chèque, virement…)<input type="text" name="pp_ref" value="'+esc(p?(p.reference||''):'')+'"></label><label class="field">Banque<input type="text" name="pp_notes" value="'+esc(p?(p.notes||''):'')+'"></label>'
+    + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:0 12px"><label class="field">Date<input type="date" name="pp_date" value="'+esc(m.payload.date)+'"></label><label class="field">Montant payé (FCFA, maximum '+fmtNum(maxi)+')<input type="number" name="pp_montant" min="0" max="'+maxi+'" step="1" value="'+esc(String(dflt))+'"'+(camIds.length?' readonly':'')+'></label></div>'
+    + '<label class="field">Référence (n° du chèque, virement…)<input type="text" name="pp_ref" value="'+esc(p?(p.reference||''):'')+'"></label><label class="field">Banque<input type="text" name="pp_notes" value="'+esc(p?primeBanque(p):'')+'"></label>'
     + (p ? '' : '<label class="field">Preuve de paiement (PDF ou photos, facultatif maintenant)<input type="file" name="pp_preuve" accept="application/pdf,.pdf,image/jpeg,image/png,.jpg,.jpeg,.png" multiple></label>')
     + '</div><div class="actions"><button class="btn" onclick="closeModal()">Fermer</button>'+(p ? '<button class="btn" onclick="finPrimeEnregistrer(true)">Enregistrer et ajouter la preuve</button>' : '')+'<button class="btn btn-primary" onclick="finPrimeEnregistrer()">Enregistrer</button></div></div></div>';
 }
@@ -12258,15 +12316,21 @@ async function finPrimeEnregistrer(avecPreuve){
 }
 async function finPrimeEnregistrerCorps(avecPreuve){
   const pl = state.modal && state.modal.type==='finPrime' ? state.modal.payload : null; if (!pl) return;
-  const montant = Math.round(Number(fv('pp_montant'))||0); if (!(montant>0)){ showToast('Indique le montant payé.'); return; }
+  const camIds = pl.camions || [];
+  const camLst = camIds.length ? finPrimeCamions(pl.coopId).filter(x=>camIds.indexOf(x.a.id)>=0) : [];
+  if (camIds.length && camLst.length !== camIds.length){ showToast('Certains camions ne portent plus de prime : refais la sélection.'); return; }
+  const montant = camIds.length ? Math.round(camLst.reduce((t,x)=>t+x.prime,0)) : Math.round(Number(fv('pp_montant'))||0); if (!(montant>0)){ showToast('Indique le montant payé.'); return; }
   // Plafond : on relit les paiements en base juste avant d'enregistrer, pour qu'aucun écran ouvert ailleurs ne puisse faire dépasser la prime due.
   const sit = finSituationCoop(pl.coopId), cmp = finCampagneId();
   let deja = null;
   try{ const { data: ex, error: eEx } = await supabaseClient.from('paiements_primes').select('id,montant_fcfa,notes,campagne_id').eq('cooperative_id', pl.coopId);
-    if (!eEx && ex) deja = ex.filter(x=>!primeEstAnnule(x) && (!cmp || (x.campagne_id||'')===cmp) && x.id!==pl.id).reduce((t,x)=>t+(Number(x.montant_fcfa)||0),0); }catch(e){}
+    if (!eEx && ex){ const autres = ex.filter(x=>!primeEstAnnule(x) && (!cmp || (x.campagne_id||'')===cmp) && x.id!==pl.id);
+      deja = autres.reduce((t,x)=>t+(Number(x.montant_fcfa)||0),0);
+      const pris = new Set(); autres.forEach(x=>primeCamionsDe(x).forEach(i=>pris.add(i)));
+      if (camIds.some(i=>pris.has(i))){ showToast('Un de ces camions est déjà payé ou en attente de preuve.'); return; } } }catch(e){}
   const maxi = deja===null ? finPrimeResteAEngager(pl.coopId, pl.id||null) : Math.round(sit.primeDue) - deja;
   if (montant > maxi){ showToast(maxi>0 ? 'Montant trop élevé : il ne reste que '+fmtNum(maxi)+' FCFA à enregistrer sur la prime due.' : 'La prime due est déjà entièrement enregistrée. Pour refaire un paiement, annule d\'abord l\'ancien.'); return; }
-  const champs = { date_paiement:fv('pp_date')||null, montant_fcfa:montant, reference:fv('pp_ref').trim()||null, notes:fv('pp_notes').trim()||null };
+  const champs = { date_paiement:fv('pp_date')||null, montant_fcfa:montant, reference:fv('pp_ref').trim()||null, notes:primeNotes(fv('pp_notes'), camIds) };
   const fich = (document.querySelector('[name="pp_preuve"]')||{}).files; const fs = fich ? Array.from(fich) : [];
   if (fs.some(f=>!PRIME_PIECE_OK.test(f.name))){ showToast('Les pièces doivent être des PDF ou des photos (JPG, PNG).'); return; }
   let id = pl.id;
@@ -40835,24 +40899,27 @@ async function construireAttestationPrimePdf(d){
   });
   y -= 5.2;
   // tableau : en-tête sur les 3 dernières colonnes, une ligne par paiement (un nom long passe à la ligne et agrandit la ligne)
-  const cols = [24.8, 73.0, 109.0, 139.2, 179.8], H = 8.7;
+  const cols = [24.8, 84.0, 113.0, 142.0, 179.8], H = 8.7;
   let yT = y + 14.6;
   pdf.setDrawColor(0,0,0); pdf.setLineWidth(0.2);
-  const mesure = (i, texte)=>{ const lg = cols[i+1]-cols[i]-2.4; let pt = 11; police(false, pt); let lignes = pdf.splitTextToSize(net(texte||''), lg); if (lignes.length>1){ pt = 9.5; police(false, pt); lignes = pdf.splitTextToSize(net(texte), lg); } return { lignes, pt }; };
-  const cellule = (i, yy, h, texte, bordure)=>{
+  // Chaque ligne tient sur UNE ligne : on réduit le corps (11 pt jusqu'à 8 pt) pour que tout le contenu de la ligne soit au même niveau, avec le même corps dans toutes les cellules. Au-delà, retour à la ligne à 9,5 pt.
+  const ptUnique = (i, texte)=>{ const lg = cols[i+1]-cols[i]-2.4; for (let pt=11; pt>=8; pt-=0.5){ police(false, pt); if (pdf.splitTextToSize(net(texte||''), lg).length<=1) return pt; } return null; };
+  const ptLigne = (vals)=>{ const v = vals.map((t,i)=>t ? ptUnique(i,t) : 11); return v.some(x=>x===null) ? null : Math.min(...v); };
+  const mesure = (i, texte, ptF)=>{ const lg = cols[i+1]-cols[i]-2.4, pt = ptF || 9.5; police(false, pt); return { lignes:pdf.splitTextToSize(net(texte||''), lg), pt }; };
+  const cellule = (i, yy, h, texte, bordure, ptF)=>{
     if (bordure) pdf.rect(cols[i], yy, cols[i+1]-cols[i], h);
     if (!texte) return;
-    const { lignes, pt } = mesure(i, texte); police(false, pt);
+    const { lignes, pt } = mesure(i, texte, ptF); police(false, pt);
     const pas = pt*0.1235*2.45, haut = (lignes.length-1)*pas;
     lignes.forEach((l,k)=>pdf.text(l, (cols[i]+cols[i+1])/2, yy + h/2 + pt*0.1235 - haut/2 + k*pas, { align:'center' }));
   };
-  const hauteurLigne = (vals)=>Math.max(H, ...vals.map((t,i)=>{ const m = mesure(i, t); return m.lignes.length>1 ? m.lignes.length*m.pt*0.1235*2.45 + 5 : H; }));
-  ['', 'Montant', 'Banque', 'N° Chèque'].forEach((t,i)=>cellule(i, yT, H, t, i>0));
+  const hauteurLigne = (vals, ptF)=>ptF ? H : Math.max(H, ...vals.map((t,i)=>{ const m = mesure(i, t, null); return m.lignes.length>1 ? m.lignes.length*m.pt*0.1235*2.45 + 5 : H; }));
+  ['', 'Montant', 'Banque', 'N° Chèque'].forEach((t,i)=>cellule(i, yT, H, t, i>0, 11));
   yT += H;
   (d.paiements.length ? d.paiements : [{ montant:'', banque:'', cheque:'' }]).forEach(pm=>{
-    const vals = [d.nomAffiche, pm.montant, pm.banque, pm.cheque], h = hauteurLigne(vals);
+    const vals = [d.nomAffiche, pm.montant, pm.banque, pm.cheque], ptF = ptLigne(vals), h = hauteurLigne(vals, ptF);
     if (yT + h > 262){ pdf.addPage(); yT = 25; }
-    vals.forEach((t,i)=>cellule(i, yT, h, t, true));
+    vals.forEach((t,i)=>cellule(i, yT, h, t, true, ptF));
     yT += h;
   });
   police(false, 12);
@@ -40986,7 +41053,7 @@ function attPrimeDonnees(coopId){
   return { coop, numero, d:{
     identite:attPrimeIdentite(coop), nomAffiche:nomAfficheContrat(coop.nom), certif, numero, date:dateFr(aujourdhuiIso()), campagneLongue: m ? m[1]+'/'+m[2] : String(camp.nom||''),
     tonnes:(Math.round(s.primeKg)/1000).toLocaleString('fr-FR',{ minimumFractionDigits:0, maximumFractionDigits:3, useGrouping:false }), taux:String(taux).replace('.',','), valeur:nombre(s.primeDue), reste:nombre(reste),
-    paiements: pays.map(p=>({ montant:nombre(p.montant_fcfa), banque:p.notes||'', cheque:p.reference ? (/^n[°o]/i.test(p.reference) ? p.reference : 'N° '+p.reference) : '' })),
+    paiements: pays.map(p=>({ montant:nombre(p.montant_fcfa), banque:primeBanque(p), cheque:p.reference ? (/^n[°o]/i.test(p.reference) ? p.reference : 'N° '+p.reference) : '' })),
     annexe: attPrimeAnnexeDonnees(coopId, s) } };
 }
 // Version Word (modifiable) : même contenu et même mise en page que le PDF.
@@ -41010,9 +41077,9 @@ async function construireAttestationPrimeDocx(d){
   const lignesPuces = puces.map(([lib_, val, gras])=>new Paragraph({ spacing:{ before:0, after:60 }, tabStops:[{ type:TabStopType.LEFT, position:317 }, { type:TabStopType.LEFT, position:714 }, { type:TabStopType.LEFT, position:4133 }, { type:TabStopType.LEFT, position:4258 }],
     children:[ new TextRun({ font:FONT, size:24, children: val==null ? [ new Tab(), '\u2022', new Tab(), lib_ ] : [ new Tab(), '\u2022', new Tab(), lib_, new Tab(), ':', new Tab() ] }), ...(val==null ? [] : [ run(val, { bold:gras }) ]) ] }));
   // tableau des paiements : colonne 1 = coopérative, puis Montant, Banque, N° Chèque
-  const W = [2733, 2041, 1712, 2302];
+  const W = [3900, 1700, 1400, 1788];
   const cel = (t, i, bord, o)=>new TableCell({ width:{ size:W[i], type:WidthType.DXA }, verticalAlign:VerticalAlign.CENTER, borders:bord ? cadre : aucune, margins:{ top:90, bottom:90, left:60, right:60 },
-    children:[ new Paragraph({ alignment:AlignmentType.CENTER, spacing:{ before:0, after:0 }, children: t ? [ run(t, { size:22 }) ] : [] }) ] });
+    children:[ new Paragraph({ alignment:AlignmentType.CENTER, spacing:{ before:0, after:0 }, children: t ? [ run(t, { size:(i===0 && String(t).length>20) ? 19 : 22 }) ] : [] }) ] });
   const lignesPaie = [ new TableRow({ children:['', 'Montant', 'Banque', 'N° Chèque'].map((t,i)=>cel(t, i, i>0)) }) ];
   (d.paiements.length ? d.paiements : [{ montant:'', banque:'', cheque:'' }]).forEach(pm=>lignesPaie.push(new TableRow({ cantSplit:true, children:[d.nomAffiche, pm.montant, pm.banque, pm.cheque].map((t,i)=>cel(t, i, true)) })));
   const tabPaie = new Table({ width:{ size:W.reduce((a,b)=>a+b,0), type:WidthType.DXA }, columnWidths:W, rows:lignesPaie });
