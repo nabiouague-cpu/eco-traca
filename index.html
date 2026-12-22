@@ -6497,7 +6497,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-22-1031';
+const APP_VERSION = '2026-12-22-1032';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -10379,7 +10379,7 @@ function liasseBordObsolete(a, bord){
     if (bord.empreinte) return bord.empreinte!==liasseBordEmpreinte(b);
     // Ajouté avant le suivi par empreinte : on ne sait comparer que pour le BIC (présent ou restitué après l'ajout du bordereau)
     const bs = bicStatut(a); if (!(bs.exempte || bs.restitue) || !bord.ajoute_le) return false;
-    const rec = bicDocCoop(a.cooperative_id, a.campagne_id), depuis = [BIC_REGLE_DEPUIS, String((rec && rec.soumis_le)||'').slice(0,19)].sort().pop();
+    const rec = bicDocCoop(a.cooperative_id, bicAnneeAchat(a)), depuis = [BIC_REGLE_DEPUIS, String((rec && rec.soumis_le)||'').slice(0,19)].sort().pop();
     return String(bord.ajoute_le).slice(0,19) < depuis;
   }catch(e){ return false; }
 }
@@ -12046,16 +12046,6 @@ async function finBicTelecharger(coopId){
   if (error || !data){ showToast('Fichier introuvable.'); return; }
   const a = document.createElement('a'); a.href = data.signedUrl; a.download = rec.fichier_nom || ''; document.body.appendChild(a); a.click(); a.remove();
 }
-async function finBicConfirmer(coopId){
-  const rec = bicDocFichier(coopId), camp = bicCampDefaut();
-  if (!rec || !camp){ showToast('Aucun BIC à confirmer.'); return; }
-  askConfirm('Confirmer que « '+(rec.fichier_nom||'ce document')+' » est bien le BIC de la campagne '+lotsCampagneNom(camp)+' ?\n\nLa retenue BIC ne s\'appliquera plus aux camions de cette campagne pour cette coopérative.', async ()=>{
-    const avant = rec.campagne_bic; rec.campagne_bic = camp;
-    const error = await majDocCheck(rec, ['campagne_bic'], false);
-    if (error){ rec.campagne_bic = avant; showToast('Échec : '+error.message); return; }
-    _bicExoCache = null; showToast('BIC confirmé pour la campagne '+lotsCampagneNom(camp)+'.', 'success'); render();
-  });
-}
 function renderFinBicModal(m){
   const A = finAchatsCampagne();
   const parCoop = new Map(), inconnues = new Map();
@@ -12073,18 +12063,17 @@ function renderFinBicModal(m){
     const evite = ls.reduce((t,a)=>{ const r = calcMontantPaiement(a); return t + (r && !r.bicRestitue && r.bicStatut && r.bicStatut.exempte ? r.retenueBicInitiale : 0); }, 0);
     const retenu = ls.reduce((t,a)=>{ const r = calcMontantPaiement(a); return t + (r ? r.retenueBic : 0); }, 0);
     return '<tr data-q="'+esc(nrmAchat(c.nom+' '+(c.ccc_num||'')))+'"'+rowHide(c.nom+' '+(c.ccc_num||''))+'><td><b>'+esc(c.nom)+'</b></td>'
-      + '<td>'+(rec ? (et.etat==='incertain' ? '<span class="badge warn">BIC présent, année non précisée</span> <small>retenue non appliquée — à confirmer</small>' : '<span class="badge ok">BIC présent</span> <small>retenue non appliquée</small>')
-        : anc ? '<span class="badge warn">BIC d\'une autre campagne</span> <small>retenue appliquée</small>' : '<span class="badge warn">BIC absent</span> <small>retenue appliquée</small>')
+      + '<td>'+(rec ? (et.etat==='incertain' ? '<span class="badge warn">BIC présent, année absente du nom</span> <small>retenue non appliquée — renomme le fichier avec l\'année puis « Remplacer »</small>' : '<span class="badge ok">BIC '+esc(et.annees.join(' / '))+'</span> <small>retenue non appliquée</small>')
+        : anc ? '<span class="badge warn">BIC d\'une autre année ('+esc(bicAnneesDuNom(anc.fichier_nom).join(' / '))+')</span> <small>retenue appliquée</small>' : '<span class="badge warn">BIC absent</span> <small>retenue appliquée</small>')
         + (fich && fich.fichier_nom ? '<div class="hint" style="margin:2px 0 0">'+esc(fich.fichier_nom)+'</div>' : '')+'</td>'
       + '<td class="num">'+(retenu>0 ? fmtNum(retenu) : '—')+'</td><td class="num">'+(evite>0 ? fmtNum(evite) : '—')+'</td>'
       + '<td style="white-space:nowrap">'+(fich && fich.fichier_path ? '<button type="button" class="btn-ghost btn-compact" onclick="finBicTelecharger(\''+escJs(c.id)+'\')" title="'+esc(fich.fichier_nom||'')+'">Voir</button> ' : (fich ? '<span class="hint" style="margin:0 6px 0 0" title="Marqué disponible dans Conformité, sans fichier">sans fichier</span>' : ''))
-      + (rec && et.etat==='incertain' ? '<button type="button" class="btn btn-compact" onclick="finBicConfirmer(\''+escJs(c.id)+'\')" title="Confirmer que ce document est le BIC de la campagne choisie">Confirmer '+esc(lotsCampagneNom(bicCampDefaut())||'la campagne')+'</button> ' : '')
-      + '<label class="btn btn-compact'+(rec?'':' btn-primary')+'" style="cursor:pointer;margin:0">'+(rec ? 'Remplacer' : '📎 Déposer le BIC '+esc(lotsCampagneNom(bicCampDefaut())||''))+'<input type="file" accept=".pdf,.png,.jpg,.jpeg,.doc,.docx" style="display:none" onchange="ocAdminDeposerDocCoop(\''+escJs(c.id)+'\','+idx+',this)"></label></td></tr>';
+      + '<label class="btn btn-compact'+(rec?'':' btn-primary')+'" style="cursor:pointer;margin:0">'+(rec ? 'Remplacer' : '📎 Déposer le BIC')+'<input type="file" accept=".pdf,.png,.jpg,.jpeg,.doc,.docx" style="display:none" onchange="ocAdminDeposerDocCoop(\''+escJs(c.id)+'\','+idx+',this)"></label></td></tr>';
   }).join('');
   const lignesInc = Array.from(inconnues.entries()).map(([k,a])=>'<tr data-q="'+esc(nrmAchat(k))+'"'+rowHide(k)+'><td><b>'+esc(k)+'</b></td><td><span class="badge neutral">Coopérative non enregistrée</span> <small>retenue appliquée</small></td><td class="num">—</td><td class="num">—</td>'
     + '<td><button type="button" class="btn btn-compact" onclick="identifierCoopSaigic(\''+escJs(a.id)+'\')" title="Enregistre d\'abord la coopérative : son dossier pourra alors recevoir le BIC">Identifier</button></td></tr>').join('');
   return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal xl"><h3>📎 Documents BIC des coopératives</h3>'
-    + '<div class="hint" style="margin-bottom:10px">Le document BIC déposé ici va directement dans le <b>dossier de la coopérative</b> (même place que dans Conformité). <b>Document présent → la retenue BIC n\'est pas appliquée</b> ; <b>absent → retenue appliquée</b>. <b>Un BIC n\'est valable que pour la campagne qu\'il couvre</b> : le BIC d\'une autre année ne compte pas (« Confirmer » quand l\'année n\'est pas lisible dans le nom du fichier). L\'état de paiement (Excel) l\'indique pour chaque coopérative. Un camion déjà saisi dans OBC avec retenue avant le dépôt reste retenu : il se rend par « Corriger le BIC ». '
+    + '<div class="hint" style="margin-bottom:10px">Le document BIC déposé ici va directement dans le <b>dossier de la coopérative</b> (même place que dans Conformité). <b>Document présent → la retenue BIC n\'est pas appliquée</b> ; <b>absent → retenue appliquée</b>. <b>Un BIC vaut pour l\'année écrite dans le nom de son fichier</b> (ex. « BIC NOM 2026 ») : il exonère les camions pesés cette année-là, mais pas ceux de l\'année suivante. Sans année dans le nom, il est signalé. L\'état de paiement (Excel) l\'indique pour chaque coopérative. Un camion déjà saisi dans OBC avec retenue avant le dépôt reste retenu : il se rend par « Corriger le BIC ». '
     + 'Campagne'+(finCampagneId() ? ' <b>'+esc(lotsCampagneNom(finCampagneId()))+'</b>' : ' : toutes')+' · '+nPresent+' coopérative(s) sur '+coops.length+' avec le BIC.</div>'
     + '<div style="display:flex;align-items:center;gap:10px;margin:0 0 10px"><input type="search" id="fin-bic-q" placeholder="🔍 Rechercher une coopérative (nom ou n° CCC)…" value="'+esc((m.payload && m.payload.q)||'')+'" oninput="finBicFiltrer(this.value)" style="flex:1;max-width:420px;margin:0"><span id="fin-bic-n" class="hint" style="margin:0"></span></div>'
     + '<div class="achats-defile" id="fin-bic-liste" style="max-height:55vh;overflow:auto"><table class="tbl-fiches"><thead><tr><th>Coopérative</th><th>Document BIC</th><th class="num">BIC retenu (FCFA)</th><th class="num">BIC non retenu (FCFA)</th><th></th></tr></thead><tbody>'
@@ -12191,7 +12180,7 @@ async function finEtatPaiementExporter(){
     row.getCell('I').value={ formula:`SUMIFS(${rg('du')},${rg('coop')},C${r2})` };
     row.getCell('J').value = p.recue ? 'Reçue' : 'En attente'; row.getCell('K').value = p.date || ''; row.getCell('L').value = p.detail;
     row.getCell('M').value={ formula:`IF(AND(J${r2}="Reçue",E${r2}=0),"OUI",IF(J${r2}<>"Reçue","NON — procuration","NON — pesée"))` };
-    { const bp = bicDocCoop(c.id, camp||undefined); row.getCell('N').value = bp ? 'PRÉSENT — retenue non appliquée' : (bicDocAncien(c.id, camp||undefined) ? 'AUTRE CAMPAGNE — retenue appliquée' : 'ABSENT — retenue appliquée'); row.getCell('N').fill={type:'pattern',pattern:'solid',fgColor:{argb:bp?VERT:JAUNE}}; }
+    { const bp = bicDocCoop(c.id); row.getCell('N').value = bp ? 'PRÉSENT — retenue non appliquée' : (bicDocAncien(c.id) ? 'AUTRE ANNÉE — retenue appliquée' : 'ABSENT — retenue appliquée'); row.getCell('N').fill={type:'pattern',pattern:'solid',fgColor:{argb:bp?VERT:JAUNE}}; }
     h2.forEach((h,j)=>{ const x=row.getCell(j+2); x.border=cadre; x.font=F(); x.alignment={horizontal:[1,8,9,10,11,12].includes(j)?'left':'right',vertical:'middle',wrapText:(j===10)}; });
     row.getCell('J').fill={type:'pattern',pattern:'solid',fgColor:{argb:p.recue?VERT:ROUGE}};
     ['F','G','H','I'].forEach(k=>row.getCell(k).numFmt=NB); row.height=30; r2++;
@@ -24195,7 +24184,7 @@ function rgLignes(m){
     else if (bs.dejaRetenu) statut = 'BIC présent : retenue déjà appliquée, à restituer';
     else if (exempte) statut = 'BIC présent : pas de retenue';
     // Nabi (21/12) : sans document BIC, la retenue s'applique (consigne de Luce). Une restitution enregistrée sans document n'est pas retenue pour ce règlement : le camion n'est pas payé, la retenue est maintenue. Rien n'est modifié en base.
-    const restitueDoute = restitue && !bicDocCoop(a.cooperative_id, a.campagne_id);
+    const restitueDoute = restitue && !bicDocCoop(a.cooperative_id, bicAnneeAchat(a));
     if (restitueDoute) statut = 'BIC absent : retenue maintenue (restitution enregistrée'+(a.bic_restitue_le ? ' le '+dateFr(String(a.bic_restitue_le).slice(0,10)) : '')+', sans document : à confirmer)';
     const camp = (state.campagnes||[]).find(x=>x.id===a.campagne_id);
     const typ = String(a.type_cacao||'');
@@ -24214,7 +24203,7 @@ function rgAutresARestituer(L){
     const bs = bicStatut(a); if (!bs.dejaRetenu) return;
     const sd = soldeAchat(a); if (sd && sd.complet) return;
     const m = calcMontantPaiement(a), c = coopById(a.cooperative_id);
-    R.push({ coop: c ? c.nom : a.cooperative_id, cn:a.connaissement, poids:Number(a.poids_net_produit), retenue: m ? m.retenueBic : 0, sansDoc: !bicDocCoop(a.cooperative_id, a.campagne_id) });
+    R.push({ coop: c ? c.nom : a.cooperative_id, cn:a.connaissement, poids:Number(a.poids_net_produit), retenue: m ? m.retenueBic : 0, sansDoc: !bicDocCoop(a.cooperative_id, bicAnneeAchat(a)) });
   });
   return R;
 }
@@ -34335,12 +34324,13 @@ async function ocAdminDeposerDocCoop(coopId, idx, input){
       disponible:true, fichier_path:path, fichier_nom:file.name,
       soumis_par: state.session.user.id, soumis_le: new Date().toISOString(),
     };
-    // Regle du 22/12/2026 : le BIC depose couvre la campagne en cours de choix (sinon la plus recente).
-    if (doc==='BIC (si disponible)'){ const cb = bicCampDefaut(); rec.campagne_bic = cb; ligneDoc.campagne_bic = cb; _bicExoCache = null; }
+    // Regle du 22/12/2026 : un BIC vaut pour l'annee ecrite dans le nom de son fichier.
+    const avertAnnee = doc==='BIC (si disponible)' && !bicAnneesDuNom(file.name).length;
+    if (doc==='BIC (si disponible)') _bicExoCache = null;
     if (nouvelle) state.docCheck.push(rec);
     const { error } = await supabaseClient.from('doc_check').upsert(ligneDoc);
     if (error){ showToast("Échec de l'enregistrement : "+error.message); input.value=''; return; }
-    showToast('Document ajouté.', 'success');
+    showToast(avertAnnee ? 'Document ajouté, mais le nom du fichier ne contient pas l\'année du BIC : renomme-le (ex. « BIC NOM 2026 ») et remplace-le, sinon il est signalé « année absente du nom ».' : 'Document ajouté.', avertAnnee ? undefined : 'success');
     render();
   }catch(e){ showToast('Erreur : '+e.message); }
   input.value = '';
@@ -40406,33 +40396,35 @@ function coopABic(coopId){
 // Exception pour ne pas changer apres coup ce qui est deja dans OBC : un camion saisi dans OBC AVANT que la regle s'applique
 // (ou avant le depot du document) a deja ete retenu ; il le reste, et se rend par « Corriger le BIC ».
 const BIC_REGLE_DEPUIS = '2026-11-30T09:30:00';
-// REGLE DE NABI (22/12/2026) : un BIC n'exonere QUE la campagne qu'il couvre. Le document porte sa campagne (doc_check.campagne_bic) ;
-// les anciens documents sans campagne sont lus dans le nom du fichier (« BIC ET ARF 2025 » = campagne anterieure) ; sans annee dans le nom,
-// le document reste compte mais est signale « a confirmer ».
-function bicCampAnnee(campId){ const c = (state.campagnes||[]).find(x=>x.id===campId); const m = /(\d{4})/.exec(String(c ? c.nom : '')); return m ? parseInt(m[1],10) : null; }
-function bicCampDefaut(){
-  const f = finCampagneId(); if (f) return f;
-  const L = (state.campagnes||[]).slice().sort((x,y)=>String(y.nom).localeCompare(String(x.nom)));
-  return L.length ? L[0].id : null;
+// REGLE DE NABI (22/12/2026) : un BIC exonere l'ANNEE ecrite dans le nom de son fichier (« BIC SCOOPS XYZ 2026 »), pas la campagne.
+// Il vaut pour les camions pesés cette année-là ; en 2027 il ne sert plus. Sans année lisible dans le nom, le document reste compté mais
+// est signalé « année absente du nom » (Nabi renomme le fichier avec l'année quand il l'enregistre).
+function bicAnneesDuNom(nom){
+  const t = String(nom||''), Y = new Set();
+  (t.match(/20\d\d/g)||[]).forEach(y=>Y.add(+y));
+  const r = /(?:^|\D)(\d\d)\s*[-–\/]\s*(\d\d)(?:\D|$)/.exec(t); if (r && +r[2]===+r[1]+1){ Y.add(2000+(+r[1])); Y.add(2000+(+r[2])); }
+  if (!Y.size){ const re = /(?:^|\D)(2[3-9]|3\d)(?:\D|$)/g; let m; while ((m = re.exec(t))){ Y.add(2000+(+m[1])); re.lastIndex = m.index+m[0].length-1; } }
+  return Array.from(Y).sort();
 }
-function bicAnneeDuNom(nom){
-  const t = String(nom||''); let m = /(20\d\d)\s*[-–\/]\s*(20\d\d|\d\d)\b/.exec(t); if (m) return parseInt(m[1],10);
-  m = /(?:^|\D)(\d\d)\s*[-–]\s*(\d\d)(?:\D|$)/.exec(t); if (m && parseInt(m[2],10)===parseInt(m[1],10)+1) return 2000+parseInt(m[1],10);
-  const ys = (t.match(/20\d\d/g)||[]).map(Number); return ys.length ? Math.max.apply(null, ys) : null;
+// Année de la pesée d'un camion (date de déchargement à l'usine, sinon date du connaissement).
+function bicAnneeAchat(a){
+  const d = (typeof pdDate==='function') ? (pdDate(a,'Date P2') || pdDate(a,'Date P1')) : null;
+  let y = d ? parseInt(String(d.jour).slice(6),10) : null;
+  if (!y){ const m = /(20\d\d)/.exec(String((a && a.date) || '')); y = m ? parseInt(m[1],10) : null; }
+  return y || new Date().getFullYear();
 }
 function bicDocFichier(coopId){ return (state.docCheck||[]).find(d=>d.cooperative_id===coopId && d.doc==='BIC (si disponible)' && d.disponible) || null; }
-function bicDocEtat(rec, campId){
+function bicDocEtat(rec, annee){
   if (!rec) return { etat:'absent' };
-  campId = campId || bicCampDefaut();
-  if (rec.campagne_bic) return rec.campagne_bic===campId ? { etat:'confirme' } : { etat:'ancien', source:'campagne' };
-  const an = bicAnneeDuNom(rec.fichier_nom), ca = bicCampAnnee(campId);
-  if (an && ca) return an>=ca ? { etat:'nom', annee:an } : { etat:'ancien', source:'nom', annee:an };
-  return { etat:'incertain' };
+  annee = annee || new Date().getFullYear();
+  const ys = bicAnneesDuNom(rec.fichier_nom);
+  if (!ys.length) return { etat:'incertain', annees:[] };
+  return ys.indexOf(annee)>=0 ? { etat:'nom', annees:ys } : { etat:'ancien', annees:ys };
 }
-// Document BIC VALABLE pour la campagne (null si absent ou d'une autre campagne).
-function bicDocCoop(coopId, campId){ const r = bicDocFichier(coopId); return r && bicDocEtat(r, campId).etat!=='ancien' ? r : null; }
-// Document BIC present mais d'une autre campagne (pour l'afficher et dire pourquoi la retenue s'applique).
-function bicDocAncien(coopId, campId){ const r = bicDocFichier(coopId); return r && bicDocEtat(r, campId).etat==='ancien' ? r : null; }
+// Document BIC VALABLE pour l'année (null si absent ou d'une autre année).
+function bicDocCoop(coopId, annee){ const r = bicDocFichier(coopId); return r && bicDocEtat(r, annee).etat!=='ancien' ? r : null; }
+// Document BIC présent mais d'une autre année (pour l'afficher et dire pourquoi la retenue s'applique).
+function bicDocAncien(coopId, annee){ const r = bicDocFichier(coopId); return r && bicDocEtat(r, annee).etat==='ancien' ? r : null; }
 // REGLE DE NABI (03/12/2026) : des qu'une cooperative a ete exoneree une fois (un de ses camions a eu son BIC restitue), elle l'est pour TOUS ses
 // camions de la campagne : ceux qui arrivent ensuite ne sont plus retenus. Seul un camion deja saisi dans OBC AVANT cette premiere exoneration a ete retenu.
 let _bicExoCache = null;
@@ -40446,10 +40438,10 @@ function bicCoopExonereLe(a){
   return _bicExoCache.map.get(a.cooperative_id+'|'+a.campagne_id) || '';
 }
 function bicStatut(a){
-  const rec = bicDocCoop(a.cooperative_id, a.campagne_id), present = !!rec;
+  const rec = bicDocCoop(a.cooperative_id, bicAnneeAchat(a)), present = !!rec;
   if (a.bic_restitue) return { present, exempte:true, dejaRetenu:false, restitue:true, libelle:'BIC restitué — retenue annulée' };
   const exo = bicCoopExonereLe(a);
-  if (!present && !exo) return { present:false, exempte:false, dejaRetenu:false, restitue:false, ancien: !!bicDocAncien(a.cooperative_id, a.campagne_id), libelle: bicDocAncien(a.cooperative_id, a.campagne_id) ? 'BIC d\'une autre campagne — retenue appliquée' : 'BIC absent — retenue appliquée' };
+  if (!present && !exo) return { present:false, exempte:false, dejaRetenu:false, restitue:false, ancien: !!bicDocAncien(a.cooperative_id, bicAnneeAchat(a)), libelle: bicDocAncien(a.cooperative_id, bicAnneeAchat(a)) ? 'BIC d\'une autre année — retenue appliquée' : 'BIC absent — retenue appliquée' };
   const depuisDoc = present ? [BIC_REGLE_DEPUIS, String(rec.soumis_le||'').slice(0,19)].sort().pop() : '';
   const depuis = (depuisDoc && exo) ? [depuisDoc, exo].sort()[0] : (depuisDoc || exo);
   const dejaRetenu = !!a.obc_saisi_le && String(a.obc_saisi_le).slice(0,19) < depuis;
@@ -42790,7 +42782,7 @@ async function bicVerifRetenir(coopId){
   const occupes = liste.filter(a=>{ const f = state.obcFile && state.obcFile[a.id]; return !!f && (f.statut==='attente' || f.statut==='en_cours'); });
   if (occupes.length){ showToast('Noah a déjà ce camion dans sa file : '+occupes.slice(0,3).map(a=>a.connaissement).join(', ')+'. Attends la fin avant de corriger.'); return; }
   const total = liste.reduce((t,a)=>t+Math.round(Number((calcMontantPaiement(a)||{}).retenueBic)||0),0);
-  askConfirm('Appliquer la retenue BIC de '+fmtNum(total)+' FCFA sur '+liste.length+' camion'+(liste.length>1?'s':'')+' de '+(C ? C.nom : 'la coopérative')+' ?\n\n• Le BIC de cette coopérative n\'est pas celui de la campagne.\n• Le montant à payer de chaque camion baisse de sa retenue.\n• Dans OBC, Noah refait le bordereau (clique « Lancer la file »).\n• Le bouton « Bordereaux » donne tout de suite le nouveau bordereau avec la retenue.', async ()=>{
+  askConfirm('Appliquer la retenue BIC de '+fmtNum(total)+' FCFA sur '+liste.length+' camion'+(liste.length>1?'s':'')+' de '+(C ? C.nom : 'la coopérative')+' ?\n\n• Le BIC de cette coopérative n\'est pas valable pour l\'année du camion.\n• Le montant à payer de chaque camion baisse de sa retenue.\n• Dans OBC, Noah refait le bordereau (clique « Lancer la file »).\n• Le bouton « Bordereaux » donne tout de suite le nouveau bordereau avec la retenue.', async ()=>{
     const quand = new Date().toISOString(), lignes = [], ok = [], ignores = [];
     liste.forEach(a=>{
       try{
@@ -42823,7 +42815,7 @@ async function bicVerifRetenir(coopId){
 function bicVerifBordereaux(coopId){ const c = coopById(coopId); state.modal = { type:'bordereauParticulier', payload:{ q: c ? c.nom : '', sel:[] } }; render(); }
 function bicVerifFichierHtml(C){
   const r = C.rec;
-  if (!r && C.ancien) return '<span class="bic-st manque">✗ BIC d\'une autre campagne</span><div class="dt-sub">'+esc(C.ancien.fichier_nom||'')+'</div>';
+  if (!r && C.ancien) return '<span class="bic-st manque">✗ BIC d\'une autre année ('+esc(bicAnneesDuNom(C.ancien.fichier_nom).join(' / '))+')</span><div class="dt-sub">'+esc(C.ancien.fichier_nom||'')+'</div>';
   if (!r) return '<span class="bic-st manque">✗ aucun BIC dans ORIGEN</span>';
   if (!r.fichier_path) return '<span class="bic-st restituer">⚠ marqué disponible, sans fichier</span>';
   const ok = (state.bicFichiers||{})[r.fichier_path];
@@ -42837,7 +42829,7 @@ function bicVerifCorpsHtml(){
   let coops = D.coops; if (pl.ids && pl.ids.length) coops = coops.filter(C=>pl.ids.indexOf(C.id)>=0); if (pl.trait) coops = coops.filter(C=>C.traitant===pl.trait); if (q) coops = coops.filter(C=>bdNorm(C.nom).includes(q));
   if (!coops.length) return '<div class="dt-vide">'+(D.coops.length ? 'Aucune coopérative pour ce filtre.' : 'Aucune coopérative en attente de règlement avec une retenue BIC.')+'</div>';
   const idx = finBicIndex(), lib = { manque:'BIC à ajouter', retenir:'Retenue à appliquer', restituer:'BIC à restituer', ok:'BIC prêt' };
-  const situ = C=> C.etat==='retenir' ? C.nRet+' camion'+(C.nRet>1?'s':'')+' saisi'+(C.nRet>1?'s':'')+' dans OBC sans retenue, alors que le BIC de la campagne manque : applique la retenue (Noah refait le bordereau).'
+  const situ = C=> C.etat==='retenir' ? C.nRet+' camion'+(C.nRet>1?'s':'')+' saisi'+(C.nRet>1?'s':'')+' dans OBC sans retenue, alors que leur BIC de l\'année manque : applique la retenue (Noah refait le bordereau).'
     : C.etat==='manque' ? 'La retenue BIC est appliquée sur '+C.nManque+' camion'+(C.nManque>1?'s':'')+' : ajoute le BIC pour l\'annuler.'
     : C.etat==='restituer' ? C.nRest+' camion'+(C.nRest>1?'s':'')+' déjà retenu'+(C.nRest>1?'s':'')+' dans OBC : restitue le BIC (Noah refait les bordereaux).' : 'Retenue non appliquée : les bordereaux peuvent être édités.';
   return '<section class="dt-grp"><div class="dt-scroll"><table class="dt-tb"><thead><tr><th>Coopérative</th><th>Traitant</th><th class="n">Camions</th><th>BIC dans ORIGEN</th><th class="n">Retenue BIC (FCFA)</th><th>À faire</th><th>Actions</th></tr></thead><tbody>'
