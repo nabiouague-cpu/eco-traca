@@ -6497,7 +6497,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-22-1032';
+const APP_VERSION = '2026-12-22-1033';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -18985,6 +18985,7 @@ function lotsModalsHtml(){
   if (m.type==='declEtat') return renderDeclEtatModal(m);
   if (m.type==='declAlias') return renderDeclAliasModal(m);
   if (m.type==='declAno') return renderDeclAnoModal(m);
+  if (m.type==='declGuide') return renderDeclGuideModal(m);
   if (m.type==='liasseCompil') return renderLiasseCompilModal(m);
   if (m.type==='archFiches') return renderArchFichesModal(m);
   if (m.type==='liasseTri') return renderLiasseTriModal(m);
@@ -44584,6 +44585,193 @@ async function declAnoLancer(){
 }
 // ===== Rapport d'anomalies de déclaration par coopérative (Excel) : fin =====
 
+// ===== Guides de déclaration RACP par coopérative (Excel, un fichier par coopérative) : début =====
+// Pour que les coopératives se trompent moins en déclarant leurs ventes sur RACP : un classeur par coopérative.
+// Feuille 1 « Comment déclarer » : la marche à suivre, les règles qui reviennent (volume, format des dates), la phrase de la prime, le sommaire des camions.
+// Puis une feuille par camion pesé, pas encore déclaré et non refoulé : chaque champ de RACP avec sa valeur à copier-coller.
+// Règle de Nabi (22/12) : le VOLUME n'est PAS fourni par ORIGEN. La coopérative saisit le poids net inscrit sur le ticket de pesée (le Conseil enregistre parfois un poids légèrement différent) ;
+// la prime se calcule dans le fichier à partir de ce poids. Les dates sont données au format AAAA-MM-JJ et le format est écrit en toutes lettres.
+function declGuideIso(jour){ const m = /^(\d{2})\/(\d{2})\/(\d{4})/.exec(String(jour||'')); return m ? m[3]+'-'+m[2]+'-'+m[1] : ''; }
+// Date de pesée du camion : P2 sinon P1 ; un camion tracé A→B n'a pas de fiche de pesée propre, on prend celle du camion d'origine (même règle qu'Elijah).
+function declGuideDatePesee(conn){
+  const lire = a=>{ const d = pdDate(a,'Date P2') || pdDate(a,'Date P1'); return d ? declGuideIso(d.jour) : ''; };
+  const L = (state.achats||[]).filter(a=>a.connaissement===conn);
+  for (const a of L){ const d = lire(a); if (d) return d; }
+  for (const a of L){
+    if (!a.fiche_generation_id) continue;
+    const f = (state.transferts||[]).find(x=>x.id===a.fiche_generation_id); if (!f || !f.origine_code) continue;
+    for (const o of (state.achats||[]).filter(x=>x.connaissement===f.origine_code)){ const d = lire(o); if (d) return d; }
+  }
+  return '';
+}
+// Camions à déclarer, rangés par coopérative (seulement ceux que personne n'a encore déclarés sur RACP).
+function declGuideGroupes(){
+  const par = {};
+  declEtatCamions().forEach(x=>{
+    if (x.etat!=='non') return;
+    const a = declCamionOrigen(x.conn); if (!a) return;
+    const c = coopById(x.coopId) || {};
+    const g = par[x.coopId] = par[x.coopId] || { id:x.coopId, nom:x.coop, nomRacp:c.nom_complet || c.nom || x.coop, camions:[] };
+    g.camions.push({ conn:x.conn, dateEnvoi:x.date, datePesee:declGuideDatePesee(x.conn), immat:[a.immat_vehicule, a.immat_remorque].filter(Boolean).join(' / ') });
+  });
+  return Object.values(par).map(g=>{ g.camions.sort((u,v)=>u.dateEnvoi.localeCompare(v.dateEnvoi) || u.conn.localeCompare(v.conn,'fr',{numeric:true})); return g; }).sort((u,v)=>u.nom.localeCompare(v.nom,'fr'));
+}
+function declGuideNomFichier(g){ return 'Guide de déclaration RA '+declAnoSigle(g.nom)+'.xlsx'; }
+function declGuideHauteur(txt, largeur){ const n = Math.max(1, Math.ceil(String(txt||'').length/Math.max(10, largeur*1.05))); return Math.max(20, n*15+6); }
+function declGuideClasseur(ExcelJS, g){
+  const wb = new ExcelJS.Workbook(); wb.creator = 'ECORIGINE — ORIGEN'; wb.created = new Date();
+  const dateJour = dateFr(aujourdhuiIso()), nCam = g.camions.length;
+  const noms = {}; g.camions.forEach(c=>{ let n = c.conn.replace(/[\\\/\?\*\[\]:]/g,'-').slice(0,31), k = 2; while (noms[n]) n = c.conn.slice(0,27)+' ('+(k++)+')'; noms[n] = 1; c.feuille = n; });
+  const police = c=>{ c.font = Object.assign({}, c.font, { name:'Arial' }); };
+  // ---------- Feuille 1 : comment déclarer ----------
+  const ws = wb.addWorksheet('Comment déclarer', { pageSetup:{ orientation:'landscape', fitToPage:true, fitToWidth:1, fitToHeight:0 } });
+  const nc = 5, LARG = 6+30+18+18+34;
+  ws.columns = [{ width:6 },{ width:30 },{ width:18 },{ width:18 },{ width:34 }];
+  qcBandeauTitre(ws, nc, 'ECORIGINE — Guide de déclaration Rainforest Alliance (RACP)', g.nom+' · établi le '+dateJour+' · '+nCam+' camion'+(nCam>1?'s':'')+' à déclarer');
+  let r = 4;
+  const titre = t=>{ ws.mergeCells(r,1,r,nc); const c = ws.getCell(r,1); c.value = t; qcStyleCellule(c, { fill:QC_XL.accent, couleur:QC_XL.blanc, gras:true, bordure:false, taille:12 }); ws.getRow(r).height = 24; r++; };
+  const texte = (t, o)=>{ o = o||{}; ws.mergeCells(r,1,r,nc); const c = ws.getCell(r,1); c.value = t; qcStyleCellule(c, Object.assign({ retour:true, bordure:false }, o)); ws.getRow(r).height = declGuideHauteur(t, LARG); r++; };
+  titre('Comment déclarer un camion');
+  [
+    '1. Une feuille par camion (onglets en bas de l\'écran, nommés par le n° de connaissement). Ouvrez la feuille du camion que vous déclarez sur RACP (MultiTrace).',
+    '2. Pour chaque champ de RACP, copiez la cellule de la colonne « Valeur à copier » et collez-la dans le champ. Ne retapez rien : c\'est en retapant qu\'on se trompe.',
+    '3. Le volume est la seule valeur que nous ne donnons pas : vous la saisissez vous-même, d\'après le ticket de pesée (voir ci-dessous).',
+    '4. Les pièces à joindre à chaque déclaration : le ticket de pesée et le connaissement.',
+    '5. Quand vous avez déclaré les camions, prévenez ECORIGINE : nous contrôlons chaque déclaration avant de la confirmer.',
+  ].forEach(t=>texte(t));
+  r++; titre('Les deux règles à respecter');
+  texte('VOLUME : déclarez le poids net qui est écrit sur le ticket de pesée du camion, tel quel, en kilogrammes, sans espace ni virgule. Exemple : le ticket indique 40 120 kg → saisissez 40120. Dans la feuille du camion, saisissez ce poids dans la cellule jaune : la prime se calcule toute seule à partir de lui, et vous copiez ensuite les deux cellules vers RACP.', { gras:true, fill:QC_XL.orSoft });
+  texte('DATES : toujours au format AAAA-MM-JJ, c\'est-à-dire l\'année sur 4 chiffres, puis le mois sur 2 chiffres, puis le jour sur 2 chiffres, séparés par des tirets. Exemple : 2026-12-21 (et non 21/12/2026). Les dates des feuilles sont déjà écrites ainsi.', { gras:true, fill:QC_XL.orSoft });
+  r++; titre('À copier-coller dans le champ « Commentaire » de chaque déclaration');
+  texte(DECL_PHRASE_PRIME, { gras:true, taille:12, fill:QC_XL.orSoft });
+  texte('Cette phrase n\'est pas dans le guide de RACP : elle est demandée par ECORIGINE. Elle est aussi écrite dans la feuille de chaque camion.', { italique:true, couleur:QC_XL.grisTxt, taille:10 });
+  r++; titre('Camions à déclarer ('+nCam+')');
+  const eh = r;
+  ['N°','Camion (connaissement)','Date de pesée','Date d\'envoi','Immatriculation'].forEach((h,i)=>{ const c = ws.getCell(r,i+1); qcStyleCellule(c, { fill:QC_XL.tealMid, couleur:QC_XL.blanc, gras:true, h:'center', retour:true }); c.value = h; }); ws.getRow(r).height = 22; r++;
+  g.camions.forEach((cm,i)=>{
+    const f = i%2 ? QC_XL.zebre : QC_XL.blanc;
+    [i+1, cm.conn, cm.datePesee || 'absente d\'ORIGEN : date du ticket', cm.dateEnvoi, cm.immat].forEach((v,ci)=>{ const c = ws.getCell(r,ci+1); qcStyleCellule(c, { fill:f, h: ci===1||ci===4?'left':'center', retour:true, gras:ci===1 }); c.numFmt = '@'; c.value = ci===0 ? v : String(v||''); });
+    const lien = ws.getCell(r,2); lien.value = { text:cm.conn, hyperlink:'#\''+cm.feuille.replace(/'/g,"''")+'\'!A1' }; lien.font = { name:'Calibri', size:11, bold:true, underline:true, color:{ argb:'FF0563C1' } };
+    r++;
+  });
+  texte('Cliquez sur un n° de connaissement pour ouvrir sa feuille.', { italique:true, couleur:QC_XL.grisTxt, taille:10 });
+  // ---------- une feuille par camion ----------
+  g.camions.forEach(cm=>{
+    const w = wb.addWorksheet(cm.feuille, { views:[{ state:'frozen', ySplit:4 }], pageSetup:{ orientation:'portrait', fitToPage:true, fitToWidth:1, fitToHeight:0 } });
+    w.columns = [{ width:36 },{ width:46 },{ width:70 }];
+    qcBandeauTitre(w, 3, 'Déclaration RACP — camion '+cm.conn, g.nom+' · livraison du '+dateFr(cm.dateEnvoi)+(cm.immat ? ' · '+cm.immat : ''));
+    w.mergeCells(3,1,3,3); const i3 = w.getCell(3,1); i3.value = 'Copiez chaque valeur de la colonne B dans le champ RACP de la colonne A. Les cases jaunes sont à remplir par vous.';
+    qcStyleCellule(i3, { italique:true, retour:true, bordure:false, couleur:QC_XL.grisTxt }); w.getRow(3).height = 22;
+    ['Champ sur RACP','Valeur à copier','À savoir'].forEach((h,i)=>{ const c = w.getCell(4,i+1); qcStyleCellule(c, { fill:QC_XL.accent, couleur:QC_XL.blanc, gras:true, h:'center' }); c.value = h; }); w.getRow(4).height = 22;
+    let k = 5, ligneVol = 0, ligneTaux = 0, nl = 0;
+    const groupe = t=>{ w.mergeCells(k,1,k,3); const c = w.getCell(k,1); c.value = t; qcStyleCellule(c, { fill:QC_XL.accentSoft, gras:true, couleur:QC_XL.teal }); w.getRow(k).height = 20; k++; nl = 0; };
+    const ligne = (champ, val, note, o)=>{
+      o = o||{}; const f = nl++%2 ? QC_XL.zebre : QC_XL.blanc;
+      const a = w.getCell(k,1), b = w.getCell(k,2), n = w.getCell(k,3);
+      qcStyleCellule(a, { fill:f, gras:true, retour:true }); a.value = champ;
+      qcStyleCellule(b, { fill:o.jaune ? 'FFFFF200' : f, retour:true, gras:true, taille:12, h:o.droite?'right':'left' }); b.numFmt = o.fmt || '@';
+      if (o.formule) b.value = { formula:o.formule }; else if (val!==null && val!==undefined) b.value = val;
+      qcStyleCellule(n, { fill:f, retour:true, italique:true, couleur:QC_XL.grisTxt, taille:10 }); n.value = note||'';
+      [a,b,n].forEach(police);
+      w.getRow(k).height = Math.max(declGuideHauteur(note, 70), declGuideHauteur(typeof val==='string' ? val : '', 46), 24);
+      const cur = k; k++; return cur;
+    };
+    const dateNote = 'Format AAAA-MM-JJ : année (4 chiffres), mois (2 chiffres), jour (2 chiffres), séparés par des tirets. Exemple : 2026-12-21. Pas de barres obliques.';
+    groupe('Détails de la transaction');
+    ligne('Activité', 'Vendre', 'À choisir : Vendre.');
+    ligne('Date de responsabilité', cm.datePesee || '(à compléter)', cm.datePesee ? 'C\'est la date de pesée du ticket de pesée. '+dateNote : 'La date de pesée de ce camion n\'est pas encore dans ORIGEN : prenez la date inscrite sur le ticket de pesée. '+dateNote);
+    groupe('Vendeur (votre coopérative)');
+    ligne('Nom', g.nomRacp, 'Le nom de votre coopérative.');
+    ligne('Référence', cm.conn, 'Le n° de connaissement, et non le code RA de la coopérative.');
+    ligne('N° de contrat', cm.conn, 'Le n° de connaissement.');
+    groupe('Acheteur (ECORIGINE)');
+    ligne('Code RA (MemberCode)', 'RA_00041492109', '');
+    ligne('Nom', 'ECORIGINE S.A', '');
+    ligne('Référence', g.nomRacp, 'Le nom de votre coopérative.');
+    ligne('N° de contrat', cm.conn, 'Le n° de connaissement.');
+    groupe('Transport');
+    ligne('Type de transport', 'CAMION', 'À choisir : CAMION.');
+    ligne('Connaissement', cm.conn, 'Le n° de connaissement du camion.');
+    ligne('Date d\'envoi', cm.dateEnvoi, 'C\'est la date du connaissement (date de livraison). '+dateNote);
+    groupe('Produit et volume');
+    ligne('Produit', 'Cacao', '');
+    ligne('Variété', 'Non applicable', '');
+    ligne('Classification', 'Non applicable', '');
+    ligneVol = ligne('Volume commercé (kg)', null, 'À SAISIR PAR VOUS : le poids net écrit sur le ticket de pesée, en kilogrammes, sans espace ni virgule (exemple : 40120). Ne reprenez pas ce poids d\'ailleurs : le volume déclaré doit être celui du ticket.', { jaune:true, droite:true, fmt:'0' });
+    ligne('Ligne produit', '(à choisir dans la liste)', 'La ligne « volume certifié, fèves de cacao séchées, Identity Preserved ».');
+    ligne('Niveau de traçabilité', '(à choisir dans la liste)', 'Identity Preserved (ou Segregated), comme dans le guide de déclaration.');
+    groupe('Empreinte (prime)');
+    ligneTaux = ligne('Prime par tonne (USD)', DECL_PRIME_USD_T, 'Taux de la prime : 121,06 USD par tonne (= 70 FCFA/kg, au taux du 1er octobre 2026).', { droite:true, fmt:'0.00' });
+    ligne('Prime à déclarer (USD)', null, 'Se calcule toute seule : volume saisi ci-dessus, en tonnes, × 121,06. La cellule reste vide tant que le volume n\'est pas saisi.', { droite:true, fmt:'0.00', formule:'IF(ISNUMBER(B'+ligneVol+'),ROUND(B'+ligneVol+'/1000*B'+ligneTaux+',2),"")' });
+    ligne('Total ID (USD)', '0', 'Laisser 0.');
+    groupe('Commentaire');
+    ligne('Commentaire', DECL_PHRASE_PRIME, 'À copier-coller tel quel (400 caractères maximum).');
+    groupe('Pièces jointes');
+    ligne('À déposer', 'Ticket de pesée + connaissement', 'Les deux documents de ce camion.');
+  });
+  wb.worksheets.forEach(w=>w.eachRow({ includeEmpty:false }, row=>row.eachCell({ includeEmpty:true }, c=>{ c.font = Object.assign({}, c.font, { name:'Arial' }); })));   // Arial partout
+  return wb;
+}
+function declGuideOuvrir(){
+  declChargerSiBesoin();
+  if (state.transferts===undefined && !state.transfertsEnCours) ocTransfertsCharger().then(()=>{ if (state.modal && state.modal.type==='declGuide') declGuideMaj(); });   // traçages A→B : date de pesée du camion d'origine
+  const G = declGuideGroupes();
+  state.modal = { type:'declGuide', payload:{ q:'', sel:new Set(G.map(g=>g.id)) } }; render();
+  setTimeout(()=>{ const i = document.getElementById('dg-q'); if (i) i.focus(); }, 50);
+}
+function declGuideListeHtml(){
+  const pl = state.modal && state.modal.type==='declGuide' ? state.modal.payload : null; if (!pl) return '';
+  const q = bdNorm(pl.q).trim();
+  const L = declGuideGroupes().filter(g=>!q || bdNorm(g.nom).includes(q));
+  return L.length ? L.map(g=>{
+    const on = pl.sel.has(g.id), n = g.camions.length;
+    return '<div onclick="declGuideBascule(\''+escJs(g.id)+'\')" style="display:flex;gap:10px;align-items:center;padding:7px 10px;cursor:pointer;border-bottom:1px solid #eee;font-size:13px;'+(on?'background:#fff3d6;':'')+'">'
+      + '<input type="checkbox" '+(on?'checked':'')+' style="pointer-events:none;width:16px;height:16px"><b style="flex:1">'+esc(g.nom)+'</b>'
+      + '<span class="hint" style="margin:0;text-align:right">'+n+' camion'+(n>1?'s':'')+' à déclarer</span></div>';
+  }).join('') : '<div class="hint" style="padding:14px;text-align:center">'+(q ? 'Aucune coopérative pour « '+esc(pl.q)+' ».' : (state.declCharge ? 'Aucun camion RA pesé en attente de déclaration.' : 'Chargement des déclarations…'))+'</div>';
+}
+function declGuideMaj(){
+  const el = document.getElementById('dg-liste'); if (el){ const t = el.scrollTop; el.innerHTML = declGuideListeHtml(); el.scrollTop = t; }
+  const pl = state.modal && state.modal.type==='declGuide' ? state.modal.payload : null; if (!pl) return;
+  const n = pl.sel.size, c = document.getElementById('dg-compte'); if (c) c.textContent = n ? n+' coopérative'+(n>1?'s':'')+' cochée'+(n>1?'s':'') : 'Aucune coopérative cochée';
+  const b = document.getElementById('dg-ok'); if (b){ b.disabled = !n; b.textContent = '⬇ Télécharger (Excel'+(n>1?', un par coopérative en ZIP':'')+')'; }
+}
+function declGuideRecherche(v){ const pl = state.modal && state.modal.payload; if (!pl) return; pl.q = v; declGuideMaj(); }
+function declGuideBascule(id){ const pl = state.modal && state.modal.payload; if (!pl) return; if (pl.sel.has(id)) pl.sel.delete(id); else pl.sel.add(id); declGuideMaj(); }
+function declGuideTout(oui){ const pl = state.modal && state.modal.payload; if (!pl) return; const q = bdNorm(pl.q).trim(); declGuideGroupes().filter(g=>!q || bdNorm(g.nom).includes(q)).forEach(g=>{ if (oui) pl.sel.add(g.id); else pl.sel.delete(g.id); }); declGuideMaj(); }
+function renderDeclGuideModal(m){
+  const pl = m.payload, n = pl.sel.size;
+  return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal"><h3>📘 Guides de déclaration RACP (Excel)</h3><div id="modal-fields">'
+    + '<div class="hint" style="margin-bottom:8px">Un fichier <b>Excel par coopérative</b> : la première feuille explique comment déclarer, puis une feuille par camion à déclarer avec, pour chaque champ de RACP, la valeur à copier-coller. Le <b>volume</b> n\'est pas fourni : la coopérative saisit le poids du ticket de pesée et la prime se calcule dans le fichier. Les dates sont écrites au format AAAA-MM-JJ. ORIGEN n\'envoie rien : tu transmets les fichiers toi-même.</div>'
+    + '<input id="dg-q" class="bd-q" type="search" placeholder="Rechercher une coopérative…" value="'+esc(pl.q)+'" oninput="declGuideRecherche(this.value)" autocomplete="off">'
+    + '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0"><span id="dg-compte" style="font-weight:700;flex:1;min-width:150px">'+(n ? n+' coopérative'+(n>1?'s':'')+' cochée'+(n>1?'s':'') : 'Aucune coopérative cochée')+'</span>'
+    + '<button type="button" class="btn btn-compact" onclick="declGuideTout(true)">Tout cocher (liste affichée)</button><button type="button" class="btn btn-compact" onclick="declGuideTout(false)">Tout décocher</button></div>'
+    + '<div id="dg-liste" style="max-height:44vh;overflow:auto;border:1px solid #d7ded9;border-radius:8px">'+declGuideListeHtml()+'</div>'
+    + '</div><div class="actions"><button class="btn" onclick="closeModal()">Annuler</button><button id="dg-ok" class="btn btn-primary" onclick="declGuideLancer()" '+(n?'':'disabled')+'>⬇ Télécharger (Excel'+(n>1?', un par coopérative en ZIP':'')+')</button></div></div></div>';
+}
+async function declGuideLancer(){
+  const pl = state.modal && state.modal.type==='declGuide' ? state.modal.payload : null; if (!pl) return;
+  if (!pl.sel.size){ showToast('Coche au moins une coopérative.'); return; }
+  for (let i=0; i<50 && state.transferts===undefined; i++){ if (!state.transfertsEnCours) await ocTransfertsCharger(); else await new Promise(r=>setTimeout(r,100)); }
+  const G = declGuideGroupes().filter(g=>pl.sel.has(g.id)); if (!G.length){ showToast('Coche au moins une coopérative.'); return; }
+  let ExcelJS; try{ ExcelJS = await qcChargerExcelJS(); }catch(e){ showToast('Impossible de préparer le classeur : '+e.message, 'error'); return; }
+  try{
+    if (G.length===1){
+      await qcTelechargerClasseur(declGuideClasseur(ExcelJS, G[0]), declGuideNomFichier(G[0]));
+      showToast('Guide Excel prêt : '+G[0].nom+'.', 'success');
+    } else {
+      if (typeof JSZip === 'undefined'){ showToast('La bibliothèque de compression n\'a pas pu se charger (connexion internet requise).', 'error'); return; }
+      const zip = new JSZip(), pris = {};
+      for (const g of G){ let nf = declGuideNomFichier(g), k = 2; while (pris[nf]) nf = declGuideNomFichier(g).replace(/\.xlsx$/,' ('+(k++)+').xlsx'); pris[nf] = 1; zip.file(nf, await declGuideClasseur(ExcelJS, g).xlsx.writeBuffer()); }
+      telechargerBlob(await zip.generateAsync({ type:'blob' }), 'Guides de déclaration RA.zip');
+      showToast(G.length+' guides prêts : un fichier Excel par coopérative (ZIP).', 'success');
+    }
+    closeModal();
+  }catch(e){ showToast('Guide impossible : '+((e&&e.message)||e), 'error'); }
+}
+// ===== Guides de déclaration RACP par coopérative (Excel) : fin =====
+
+
 // ===== Pesées SAIGIC : validation (Approuver / Contester) et déclaration des achats brousse, depuis ORIGEN : début =====
 // Rubrique « Pesées SAIGIC » (barre Saisie OBC / Liasses / Déclaration / Pesées SAIGIC).
 // Le robot SAIGIC (Tampermonkey, ouvert sur « Validation des pesées par exportateur » dans le Chrome de Nabi) lit la liste, l'envoie ici (table saigic_pesee_scan),
@@ -44790,7 +44978,7 @@ function renderDeclarationTab(){
   const nCoche = Object.keys(state.declCoches||{}).length;
   let h = '<div class="ls">';
   h += '<div class="ls-head"><div><h3>Déclaration de certification <small style="font-weight:600;color:var(--ink-faint)">· Rainforest Alliance</small></h3><p>Elijah fait des tours sur MultiTrace (RACP), lit les déclarations des coopératives « A confirmer » et les compare au guide de déclaration et à ORIGEN. Ici tu vois celles qui peuvent être validées : tu coches, tu demandes la validation, et Elijah les confirme sur RACP après un dernier contrôle de chaque ligne.</p></div>'
-    + '<div class="ls-actions"><div class="ls-grp"><input type="file" id="declRapportFile" accept=".csv,text/csv" style="display:none" onchange="declRapportCharger(this)"><button class="btn btn-primary" onclick="document.getElementById(\'declRapportFile\').click()" title="Ouvre un rapport d\'anomalies téléchargé par Elijah (fichier .csv) : ORIGEN l\'analyse et dit qui doit corriger quoi">📥 Analyser un rapport (CSV)</button><button class="btn btn-primary" onclick="declEtatOuvrir()" title="État simple à transmettre aux coopératives : leurs connaissements par traitant et le reste à déclarer (Excel)">📊 État des déclarations (Excel)</button><button class="btn btn-primary" onclick="declAnoOuvrir()" title="Un fichier Excel par coopérative : ses déclarations à corriger sur RACP, ce qui manque pour chaque connaissement et ce que demande le guide">⚠ Rapports d\'anomalies (Excel)</button><button class="btn" onclick="declAliasOuvrir()" title="Noms de coopérative vus sur RACP et reliés à une coopérative d\'ORIGEN : Elijah les applique">🔗 Noms reconnus ('+((state.declAlias||[]).length)+')</button><button class="btn" onclick="obcCodeLiaison()" title="Copie le code à coller une seule fois dans le panneau d\'Elijah (sur MultiTrace)">🔑 Code de liaison</button><button class="btn" onclick="declCharger()">↻ Actualiser</button></div></div></div>';
+    + '<div class="ls-actions"><div class="ls-grp"><input type="file" id="declRapportFile" accept=".csv,text/csv" style="display:none" onchange="declRapportCharger(this)"><button class="btn btn-primary" onclick="document.getElementById(\'declRapportFile\').click()" title="Ouvre un rapport d\'anomalies téléchargé par Elijah (fichier .csv) : ORIGEN l\'analyse et dit qui doit corriger quoi">📥 Analyser un rapport (CSV)</button><button class="btn btn-primary" onclick="declEtatOuvrir()" title="État simple à transmettre aux coopératives : leurs connaissements par traitant et le reste à déclarer (Excel)">📊 État des déclarations (Excel)</button><button class="btn btn-primary" onclick="declAnoOuvrir()" title="Un fichier Excel par coopérative : ses déclarations à corriger sur RACP, ce qui manque pour chaque connaissement et ce que demande le guide">⚠ Rapports d\'anomalies (Excel)</button><button class="btn btn-primary" onclick="declGuideOuvrir()" title="Un fichier Excel par coopérative : comment déclarer sur RACP, puis une feuille par camion à déclarer avec les valeurs à copier-coller (le volume est celui du ticket de pesée, saisi par la coopérative)">📘 Guides de déclaration (Excel)</button><button class="btn" onclick="declAliasOuvrir()" title="Noms de coopérative vus sur RACP et reliés à une coopérative d\'ORIGEN : Elijah les applique">🔗 Noms reconnus ('+((state.declAlias||[]).length)+')</button><button class="btn" onclick="obcCodeLiaison()" title="Copie le code à coller une seule fois dans le panneau d\'Elijah (sur MultiTrace)">🔑 Code de liaison</button><button class="btn" onclick="declCharger()">↻ Actualiser</button></div></div></div>';
   h += '<div class="ls-vide '+(vivant?'':'warn')+'" style="margin-bottom:12px;text-align:left">'+(vivant ? '🟢 <b>Elijah est actif</b> — dernier passage '+declDepuis(rb.vu_le)+(rb.nb_lignes!=null?' · '+fmtNum(rb.nb_lignes)+' ligne(s) lue(s)':'')+(rb.version?' · v'+esc(rb.version):'') : '🔴 <b>Elijah n\'est pas ouvert.</b> '+(rb?'Dernier passage '+declDepuis(rb.vu_le)+'. ':'Il n\'est encore jamais passé. ')+'Ouvre MultiTrace › Transaction dans Chrome (avec le script Elijah installé) et laisse l\'onglet ouvert : il reprend ses tours tout seul.')
     + (rb && rb.essai!==false ? '<br>🧪 <b>Essai à blanc</b> : Elijah vérifie chaque ligne demandée mais ne clique pas « Confirmer ». Il se désactive dans son panneau.' : (rb ? '<br>⚠ <b>Mode réel</b> : Elijah clique « Confirmer » sur RACP pour les lignes que tu demandes.' : ''))
     + (rb && rb.message ? '<br><span class="hint">'+esc(rb.message)+'</span>' : '')+'</div>';
