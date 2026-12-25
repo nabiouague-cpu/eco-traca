@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Elijah — contrôle des déclarations RACP (ORIGEN)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.5.6
+// @version      0.5.7
 // @description  Fait des tours réguliers sur MultiTrace (RACP), envoie ses verdicts à ORIGEN (onglet Déclaration) et confirme sur RACP uniquement les lignes que Nabi a demandées. Lit les transactions affichées dans MultiTrace (RACP), ouvre leur détail et les compare avec ORIGEN selon le guide de déclaration (poids net payé, prime, code RA, camion/remorque, dates, pièces jointes, doublons) et dit quelles lignes valider. Lecture seule : ne clique jamais sur Confirmer/Rejeter.
 // @author       ECORIGINE — ORIGEN
 // @match        https://portal.ra.org/*
@@ -12,13 +12,14 @@
 // @grant        GM_setValue
 // @grant        GM_openInTab
 // @grant        unsafeWindow
+// @grant        GM_notification
 // @connect      sfjvtwzrnzjvyhfqxswm.supabase.co
 // @run-at       document-idle
 // ==/UserScript==
 
 (function () {
   'use strict';
-  const VERSION = '0.5.6';
+  const VERSION = '0.5.7';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/multitrace-controle';
   const API2 = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/racp-declarations';   // tours, ordres de validation
   const PHRASE_PRIME = 'Prime utilisée pour la déclaration : 121,06 USD/t (= 70 FCFA/kg), au taux du 1er octobre 2026 : 1 USD = 578,248 FCFA.';  // doit figurer dans le commentaire de la déclaration (demande de Nabi, 30/11)
@@ -644,7 +645,7 @@
     const e = document.getElementById('or-etat'); if (!e) return;
     const on = GM_getValue('tours', 'oui') === 'oui', m = parseInt(GM_getValue('intervalle', 5), 10) || 5;
     const reste = Math.max(0, Math.round((dernierTour + m * 60000 - Date.now()) / 60000));
-    e.textContent = (on ? 'Prochain tour dans ~' + reste + ' min. ' : 'Tours automatiques arrêtés. ') + (essaiActif() ? 'Mode essai : aucun clic « Confirmer ».' : 'MODE RÉEL : les validations demandées sont cliquées.') + (messageRobot ? ' · ' + messageRobot : '');
+    e.textContent = (on ? 'Prochain tour dans ~' + reste + ' min. ' : 'Tours automatiques arrêtés. ') + (essaiActif() ? 'Mode essai : aucun clic « Confirmer ».' : 'MODE RÉEL : les validations demandées sont cliquées.') + (messageRobot ? ' · ' + messageRobot : '') + texteSession();
   }
   setInterval(() => {
     try {
@@ -682,6 +683,42 @@
     return true;
   }
   if (pageConfirmation()) return;
+
+  // ---------- SESSION RACP : maintien toutes les 4 minutes + détection de déconnexion (0.5.7) ----------
+  // Toutes les 4 minutes, Elijah redemande la page courante à RACP avec ta session (comme un clic) : si la session expire à l'inactivité, elle est renouvelée.
+  // Si RACP renvoie la page de connexion, Elijah le note (heure, durée de la session tenue), te prévient par une notification et un bandeau, et ORIGEN affiche l'heure de son dernier passage.
+  // Il ne se reconnecte jamais tout seul : la connexion reste la tienne.
+  const PING_MS = 4 * 60000;
+  const hm = (t) => new Date(t).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+  const duree = (ms) => { const m = Math.round(ms / 60000); return m < 90 ? m + ' min' : (m / 60).toFixed(1).replace('.', ',') + ' h'; };
+  function ecranConnexion(html, url) {
+    return /(\/login|signin|sign-in|b2clogin|\/authorize|\/oauth2?)/i.test(String(url || '')) || /<input[^>]+type=["']?password/i.test(String(html || ''));
+  }
+  function lirePing() { try { return JSON.parse(GM_getValue('ping', '{}')); } catch (e) { return {}; } }
+  function texteSession() {
+    const p = lirePing(); if (!p.t) return '';
+    if (p.etat === 'deconnecte') return ' · ⚠ RACP t\u2019a déconnecté vers ' + hm(p.t) + (p.tenue ? ' (session tenue ' + duree(p.tenue) + ')' : '') + ' : reconnecte-toi.';
+    if (p.etat === 'erreur') return ' · maintien de session : réponse illisible à ' + hm(p.t) + '.';
+    return ' · session RACP maintenue (' + hm(p.t) + ').';
+  }
+  async function maintienSession() {
+    const avant = lirePing(), debut = avant.debut || Date.now();
+    let r = { t: Date.now(), etat: 'ok', debut };
+    try {
+      const rep = await fetch(location.pathname + location.search, { credentials: 'include', cache: 'no-store' });
+      const html = await rep.text();
+      if (!rep.ok || ecranConnexion(html, rep.url)) {
+        r = { t: Date.now(), etat: 'deconnecte', http: rep.status, debut: 0, tenue: avant.etat === 'ok' ? Date.now() - debut : (avant.tenue || 0) };
+        if (avant.etat !== 'deconnecte') {
+          try { GM_notification({ title: 'Elijah — RACP déconnecté', text: 'RACP t\u2019a déconnecté (' + hm(Date.now()) + '). Reconnecte-toi pour qu\u2019Elijah reprenne ses tours.', timeout: 0 }); } catch (e) { /* notification refusée */ }
+          banniere('RACP t\u2019a déconnecté à ' + hm(Date.now()) + ' : reconnecte-toi pour qu\u2019Elijah reprenne.', '#B3261E');
+        }
+      } else if (avant.etat === 'deconnecte') { r.debut = Date.now(); }
+    } catch (e) { r = { t: Date.now(), etat: 'erreur', msg: String(e && e.message || e), debut }; }
+    GM_setValue('ping', JSON.stringify(r)); try { majEtat(); } catch (e) { /* panneau pas encore là */ }
+  }
+  setInterval(() => { maintienSession(); }, PING_MS);
+  setTimeout(() => { maintienSession(); }, 20000);
 
   // le panneau s'affiche dès que la liste des transactions est présente (la page est reconstruite par OutSystems)
   let vu = false;
