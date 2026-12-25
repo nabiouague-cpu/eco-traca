@@ -6497,7 +6497,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-25-1034';
+const APP_VERSION = '2026-12-25-1035';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -10239,6 +10239,57 @@ async function graphFetchAvecReprise(chemin, opt, tentatives){
   }
   throw derniereErreur;
 }
+// ===== Copie automatique des liasses vers le portail des coopératives : début =====
+// Les PDF restent dans OneDrive (rien n'y est modifié). Pour chaque coopérative qui a un compte portail, ORIGEN copie ses liasses dans l'espace privé « liasses-portail »
+// (dossier = identifiant de la coopérative). Elle ne voit que ses fichiers (règles d'accès de la base). Une fois copiée, la liasse reste disponible sans qu'ORIGEN soit ouvert.
+// Se lance seul quelques secondes après l'ouverture d'ORIGEN, puis toutes les 10 minutes. Sans connexion Microsoft active, il ne fait rien (aucune fenêtre ne s'ouvre).
+const LP_BUCKET = 'liasses-portail', LP_PAR_PASSAGE = 15;
+function lpCleStockage(coopId, cn, itemId){ return String(coopId)+'/'+String(cn).replace(/[^A-Za-z0-9._-]/g,'_')+'_'+String(itemId).replace(/[^A-Za-z0-9._-]/g,'_')+'.pdf'; }
+async function liassePortailSync(){
+  if (window.__lpEnCours || !supabaseClient || !state.session) return;
+  window.__lpEnCours = true;
+  const E = state.liassePortail = state.liassePortail || { copies:0, erreurs:0 };
+  try{
+    try{ await graphJeton(false); }catch(e){ E.etat = 'Microsoft non connecté'; return; }
+    if (!(state.achats||[]).length) { E.etat = 'données pas encore chargées'; return; }
+    const rf = await supabaseClient.from('liasse_fichiers').select('id,source,nom,connaissement,taille,modifie_le');
+    if (rf.error || !(rf.data||[]).some(f=>f.source!=='serge')){ E.etat = 'inventaire indisponible'; return; }
+    const ru = await supabaseClient.from('cooperative_users').select('cooperative_id');
+    if (ru.error){ E.etat = 'comptes portail illisibles'; return; }
+    const portail = new Set((ru.data||[]).map(x=>x.cooperative_id));
+    const rp = await supabaseClient.from('liasse_portail').select('item_id,modifie_le');
+    if (rp.error){ E.etat = 'suivi illisible : '+rp.error.message; return; }
+    const deja = {}; (rp.data||[]).forEach(x=>{ deja[x.item_id] = x.modifie_le ? new Date(x.modifie_le).getTime() : 0; });
+    const coopDe = {}; (state.achats||[]).forEach(a=>{ if (!a.producteur_id && a.connaissement && a.cooperative_id){ const k = liasseCnNorm(a.connaissement); if (k) coopDe[k] = a.cooperative_id; } });
+    const aFaire = [];
+    (rf.data||[]).forEach(f=>{
+      if (f.source==='serge') return;
+      const cn = liasseCleFichier(f); if (!cn) return;
+      const coop = coopDe[cn]; if (!coop || !portail.has(coop)) return;
+      const t = f.modifie_le ? new Date(f.modifie_le).getTime() : 0;
+      if (deja[f.id]===undefined || deja[f.id]!==t) aFaire.push({ f, cn, coop });
+    });
+    E.attente = aFaire.length;
+    let faits = 0, echecs = 0;
+    for (const x of aFaire.slice(0, LP_PAR_PASSAGE)){
+      try{
+        const buf = await (await graphFetchAvecReprise('/me/drive/items/'+x.f.id+'/content', undefined, 3)).arrayBuffer();
+        const cle = lpCleStockage(x.coop, x.cn, x.f.id);
+        const up = await supabaseClient.storage.from(LP_BUCKET).upload(cle, new Blob([buf], { type:'application/pdf' }), { upsert:true, contentType:'application/pdf' });
+        if (up.error) throw up.error;
+        const ins = await supabaseClient.from('liasse_portail').upsert({ item_id:x.f.id, cooperative_id:x.coop, connaissement:x.cn, nom:x.f.nom, chemin_stockage:cle, taille:buf.byteLength, modifie_le:x.f.modifie_le||null, publie_le:new Date().toISOString() }, { onConflict:'item_id' });
+        if (ins.error) throw ins.error;
+        faits++; echecs = 0;
+      }catch(e){ console.warn('Liasse → portail', x.cn, e); E.erreurs++; E.derniereErreur = (e && e.message) || String(e); if (++echecs>=3) break; }
+    }
+    E.copies += faits; E.attente = Math.max(0, aFaire.length - faits); E.derniere = new Date().toISOString(); E.etat = E.attente ? 'copie en cours' : 'à jour';
+    if (faits) showToast(faits+' liasse'+(faits>1?'s':'')+' copiée'+(faits>1?'s':'')+' vers le portail des coopératives.', 'success');
+    if (E.attente && echecs<3) setTimeout(liassePortailSync, 20000);
+  }catch(e){ console.warn('liassePortailSync', e); E.etat = 'erreur : '+((e && e.message)||e); }
+  finally{ window.__lpEnCours = false; }
+}
+if (!window.__lpTimer){ window.__lpTimer = setInterval(()=>{ try{ liassePortailSync(); }catch(e){} }, 10*60*1000); setTimeout(()=>{ try{ liassePortailSync(); }catch(e){} }, 45000); }
+// ===== Copie automatique des liasses vers le portail des coopératives : fin =====
 async function graphRemplacer(id, octets){
   if (octets.length < 3500000) return await (await graphFetch('/me/drive/items/'+id+'/content', { method:'PUT', headers:{ 'Content-Type':'application/pdf' }, body:octets })).json();
   const sess = await (await graphFetch('/me/drive/items/'+id+'/createUploadSession', { method:'POST', headers:{ 'Content-Type':'application/json' }, body:JSON.stringify({ item:{ '@microsoft.graph.conflictBehavior':'replace' } }) })).json();
