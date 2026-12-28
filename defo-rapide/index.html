@@ -1488,7 +1488,7 @@ html:not(.apercu-tarifs) .ct-prev{display:none!important}
 const CONFIG = {
   supaUrl: 'https://cvjqqupcbsbfjolkukjm.supabase.co',
   supaKey: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImN2anFxdXBjYnNiZmpvbGt1a2ptIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTU2OTU2MTAsImV4cCI6MjExMTI3MTYxMH0.Ck0h0RkYBZL0sfGZ6kxYWZLMSrzZ5Pymv_Ha0uGL4TI',   // clé publique (anon) : sans danger dans une page web
-  seuilPetitHa: 0.1, seuilGrandHa: 10, seuilEUDRHa: 4, seuilTroutonHa: 0.25, seuilTresGrandHa: 50,   // 0,25 ha : règle TOUTON (écartée) ; plus de 50 ha : signalée seulement   // moins de 0,1 ha ou 10 ha et plus : « à contrôler » (règles ORIGEN)
+  seuilPetitHa: 0.1, seuilGrandHa: 10, seuilEUDRHa: 4, seuilTroutonHa: 0.25, seuilCargillHa: 4, seuilTresGrandHa: 50,   // 0,25 ha : règle TOUTON (écartée) ; plus de 50 ha : signalée seulement   // moins de 0,1 ha ou 10 ha et plus : « à contrôler » (règles ORIGEN)
   sommetsMin: 4, decimalesMin: 5,
   chevMinM2: 50,            // m² : recouvrement ignoré en dessous de 0,005 ha (seuil de détection interne d'ORIGEN, pas de plancher en %)
   fragmentPct: 0.5,         // % : après réduction, les morceaux de moins de 0,5 % de la surface sont écartés
@@ -2380,6 +2380,7 @@ function appliquerPlan(S, T){
   });
   appliquerCouches(S, gardees, ecartees);
   appliquerTouton(S, gardees, ecartees, T);
+  appliquerCargill(S, gardees, ecartees, T);
   return { gardees, ecartees };
 }
 
@@ -2440,6 +2441,14 @@ function appliquerTouton(S, gardees, ecartees, T){
   }
   if (T.prodrisque!==false) for (let k=gardees.length-1;k>=0;k--){ const r = S.res[gardees[k].i]; if (risque.has(producteurDe(r.id))) retirer(k, 'Autre parcelle d\'un producteur dont une parcelle est à risque (règle TOUTON)'); }
   if (T.petite025!==false) for (let k=gardees.length-1;k>=0;k--){ const g = gardees[k]; if (g.ha!=null && g.ha < CONFIG.seuilTroutonHa) retirer(k, 'Moins de '+String(CONFIG.seuilTroutonHa).replace('.',',')+' ha ('+g.ha.toFixed(2).replace('.',',')+' ha) (règle TOUTON)'); }
+}
+
+// Règle CARGILL (28/12/2026), seulement si la case est cochée (volumes destinés à CARGILL) : parcelles de 4 ha et plus écartées.
+// CARGILL en écarte 63 % contre 11 % en dessous. La verdure satellite (NDVI) n'est pas mesurée ici : elle l'est dans ORIGEN.
+function appliquerCargill(S, gardees, ecartees, T){
+  if (T.grande4!==true) return;
+  for (let k=gardees.length-1;k>=0;k--){ const g = gardees[k];
+    if (g.ha!=null && g.ha >= CONFIG.seuilCargillHa){ gardees.splice(k,1); ecartees.push({ i:g.i, motif:'Parcelle de '+String(CONFIG.seuilCargillHa).replace('.',',')+' ha et plus (volumes destinés à CARGILL : 63 % de ces parcelles sont écartées par CARGILL)' }); } }
 }
 
 // ====== ANALYSE SERVEUR (Whisp + base existante) ======
@@ -2538,7 +2547,7 @@ const CONTROLES_SERVEUR = ['Déforestation (perturbation après 2020, Whisp)','F
 
 // ====== INTERFACE ======
 const SB = (typeof supabase!=='undefined') ? supabase.createClient(CONFIG.supaUrl, CONFIG.supaKey) : null;
-const S = { entrees:[], journal:[], feats:[], res:[], points:[], lignes:[], chev:[], simil:[], simplCoupe:false, simpl:{}, plan:null, T:{main:true,simil:true,doublons:true,reduire:true,garder:true,supprimer:true,simplifier:true,densifier:true,horspays:true,prioritaire:true,prodrisque:true,petite025:true}, final:null, serveur:null, carte:null, couche:null };
+const S = { entrees:[], journal:[], feats:[], res:[], points:[], lignes:[], chev:[], simil:[], simplCoupe:false, simpl:{}, plan:null, T:{main:true,simil:true,doublons:true,reduire:true,garder:true,supprimer:true,simplifier:true,densifier:true,horspays:true,prioritaire:true,prodrisque:true,petite025:true,grande4:false}, final:null, serveur:null, carte:null, couche:null };
 const $ = id=>typeof document!=='undefined' ? document.getElementById(id) : null;
 const COUL = {ok:'#2e7d46', attention:'#d98200', erreur:'#c0392b', ecarte:'#6b7780'};
 const LIB = {ok:'Sans anomalie', attention:'À vérifier', erreur:'Erreur', ecarte:'Écartée'};
@@ -2981,7 +2990,7 @@ async function analyserTout(){
 }
 
 // Version des règles de nettoyage : à changer à chaque modification des règles (elle est enregistrée avec l'avancement pour avertir à la réouverture)
-const REGLES_VERSION = '2026-12-11';
+const REGLES_VERSION = '2026-12-28';
 const REGLES = [
   ['main',      'Mettre de côté les polygones dessinés à la main', 'main'],
   ['doublons',  'Retirer les doublons identiques (même géométrie)', 'doublons'],
@@ -2994,7 +3003,8 @@ const REGLES = [
   ['horspays',  'Écarter les parcelles hors de Côte d\'Ivoire (règle TOUTON)', null, ()=>S.res.filter(r=>r.pb.some(p=>p.code==='zone')).length],
   ['prioritaire','Écarter les parcelles à déforestation prioritaire : couvert arboré en 2020 puis perturbation (règle TOUTON)', null, ()=>((S.serveur && !S.serveur.demo && S.serveur.resultats) || []).filter(x=>x.prioritaire).length],
   ['prodrisque','Écarter toutes les parcelles d\'un producteur dont une parcelle est à risque : déforestation, zone protégée, hors pays (règle TOUTON)', null, ()=>S.final ? S.final.ecartees.filter(e=>/producteur dont une parcelle/.test(e.motif)).length : 0],
-  ['petite025', 'Écarter les parcelles de moins de 0,25 ha (règle TOUTON)', null, ()=>S.final ? S.final.ecartees.filter(e=>/^Moins de 0,25/.test(e.motif)).length : S.res.filter(r=>r.aireHa!=null && r.aireHa<CONFIG.seuilTroutonHa).length]
+  ['petite025', 'Écarter les parcelles de moins de 0,25 ha (règle TOUTON)', null, ()=>S.final ? S.final.ecartees.filter(e=>/^Moins de 0,25/.test(e.motif)).length : S.res.filter(r=>r.aireHa!=null && r.aireHa<CONFIG.seuilTroutonHa).length],
+  ['grande4', 'Volumes destinés à CARGILL : écarter les parcelles de 4 ha et plus (CARGILL en écarte 63 %, contre 11 % en dessous)', null, ()=>S.final ? S.final.ecartees.filter(e=>/^Parcelle de 4 ha et plus/.test(e.motif)).length : S.res.filter(r=>r.aireHa!=null && r.aireHa>=CONFIG.seuilCargillHa).length]
 ];
 function afficherRegles(){
   $('regles').innerHTML = REGLES.map(([k,txt,pk,cnt])=>{ const n = cnt ? cnt() : S.plan[pk].length;
@@ -4391,7 +4401,7 @@ if (typeof document !== 'undefined' && $('depot')) { majParcours(); majTete(); }
       +(premiere ? '<p class="hint">Quelques informations pour ouvrir ton espace d\'analyse. Tu pourras les modifier dans « Mon compte ».</p>' : '')
       +(msg?'<div class="cm-info">'+esc(msg)+'</div>':'')
       +'<h4>Toi</h4><div class="cm-2"><label>Prénom<input type="text" id="fp-prenom" autocomplete="given-name" value="'+esc(m.prenom||'')+'"></label><label>Nom<input type="text" id="fp-nomf" autocomplete="family-name" value="'+esc(m.nom_famille||'')+'"></label></div>'
-      +'<div class="cm-2"><label>Localité <small>(ville ou village, pas l'organisation)</small><input type="text" id="fp-loc" autocomplete="address-level2" value="'+esc(m.localite||'')+'"></label><label>Contact <small>(téléphone, WhatsApp)</small><input type="tel" id="fp-tel" autocomplete="tel" value="'+esc(m.contact||'')+'"></label></div>'
+      +'<div class="cm-2"><label>Localité <small>(ville ou village, pas l\'organisation)</small><input type="text" id="fp-loc" autocomplete="address-level2" value="'+esc(m.localite||'')+'"></label><label>Contact <small>(téléphone, WhatsApp)</small><input type="tel" id="fp-tel" autocomplete="tel" value="'+esc(m.contact||'')+'"></label></div>'
       +'<div class="cm-2"><label>Fonction <small>(facultatif)</small><input type="text" id="fp-fonction" autocomplete="organization-title" value="'+esc(m.fonction||'')+'"></label><label>Entreprise <small>(facultatif)</small><input type="text" id="fp-ent" autocomplete="organization" value="'+esc(m.entreprise||'')+'"></label></div>'
       +'<h4>Informations de paiement</h4><div class="cm-2"><label>Moyen de paiement habituel<select id="fp-moy">'+moy.map(x=>'<option value="'+esc(x.code)+'"'+(x.code===m.moyen_paiement?' selected':'')+'>'+esc(x.libelle)+'</option>').join('')+'</select></label>'
       +'<label id="fp-numl">Numéro utilisé pour payer<input type="tel" id="fp-num" value="'+esc(m.numero_paiement||'')+'" placeholder="Numéro Mobile Money"></label></div>'
