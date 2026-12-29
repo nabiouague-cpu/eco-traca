@@ -6533,7 +6533,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-29-1042';
+const APP_VERSION = '2026-12-29-1043';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -40829,36 +40829,30 @@ function parametresPaiementPour(a){
   const per = a.periode==='intermediaire' ? 'intermediaire' : 'principale';
   return (state.parametresPaiement||[]).find(p=>p.campagne_id===a.campagne_id && p.periode===per) || null;
 }
-// TKM d'un achat : celui enregistré ; à défaut, le TKM déjà connu pour la même ORIGINE et la même USINE de destination
-// (constaté sur les livraisons pesées : un seul TKM par couple origine/usine). Le SAIGIC ne donne pas le TKM dans la liste des connaissements,
-// il n'arrive qu'avec la pesée (valeur réelle, qui remplace alors celle-ci). Aucune écriture en base : c'est un calcul.
+// TKM d'un achat : celui enregistré ; à défaut, celui utilisé auparavant pour la MÊME COOPÉRATIVE (livraison la plus récente qui en a un ;
+// de préférence avec la même origine). Le TKM n'est pas dans la liste des connaissements du SAIGIC : il arrive avec la pesée du Conseil
+// (valeur réelle, qui remplace alors celle-ci). Un même nom de localité peut avoir des TKM différents : on ne déduit donc pas d'après l'origine seule.
+// Aucune écriture en base : c'est un calcul.
 let _tkmIdx = null, _tkmIdxT = 0, _tkmIdxN = -1;
 function tkmNorm(x){ return String(x||'').trim().toUpperCase(); }
 function tkmIndex(){
   const L = state.achats||[], now = Date.now();
   if (_tkmIdx && _tkmIdxN===L.length && now-_tkmIdxT<5000) return _tkmIdx;
-  const couple = {}, origine = {};
+  const parCoop = {};
   L.forEach(a=>{
     const t = Number(a.tkm)||0;
-    if (a.producteur_id || !(t>0) || !String(a.code_pesee||'').trim() || !String(a.lieu_origine||'').trim()) return;
-    const o = tkmNorm(a.lieu_origine), u = tkmNorm(a.usine_dechargement);
-    if (u){ const k = o+'|'+u; (couple[k] = couple[k]||{})[t] = ((couple[k]||{})[t]||0)+1; }
-    (origine[o] = origine[o]||{})[t] = ((origine[o]||{})[t]||0)+1;
+    if (a.producteur_id || !(t>0) || !a.cooperative_id) return;
+    (parCoop[a.cooperative_id] = parCoop[a.cooperative_id]||[]).push({ date:String(a.date||''), id:String(a.id||''), tkm:t, origine:tkmNorm(a.lieu_origine) });
   });
-  _tkmIdx = { couple, origine }; _tkmIdxT = now; _tkmIdxN = L.length;
+  Object.keys(parCoop).forEach(k=>parCoop[k].sort((x,y)=>y.date.localeCompare(x.date) || y.id.localeCompare(x.id)));
+  _tkmIdx = parCoop; _tkmIdxT = now; _tkmIdxN = L.length;
   return _tkmIdx;
 }
 function tkmDeduit(a){
-  if (!a || a.producteur_id || !String(a.lieu_origine||'').trim()) return 0;
-  const ix = tkmIndex(), o = tkmNorm(a.lieu_origine);
-  let u = tkmNorm(a.usine_dechargement);
-  if (!u){ const v = (state.connNouveaux||[]).find(x=>String(x.code_connaissement||'').toUpperCase()===String(a.connaissement||'').toUpperCase()); u = tkmNorm(v && v.mag_dest); }
-  if (u){
-    const c = ix.couple[o+'|'+u];
-    if (c){ const best = Object.keys(c).sort((x,y)=>c[y]-c[x])[0]; return Number(best)||0; }
-  }
-  if (!u){ const c = ix.origine[o]; if (c && Object.keys(c).length===1) return Number(Object.keys(c)[0])||0; }   // usine inconnue : seulement si l'origine n'a qu'un TKM
-  return 0;
+  if (!a || a.producteur_id || !a.cooperative_id) return 0;
+  const l = tkmIndex()[a.cooperative_id]; if (!l || !l.length) return 0;
+  const o = tkmNorm(a.lieu_origine), m = o ? l.find(x=>x.origine===o) : null;
+  return (m || l[0]).tkm;
 }
 function tkmDe(a){ const t = Number(a && a.tkm)||0; return t>0 ? t : tkmDeduit(a); }
 function tkmEstDeduit(a){ return !(Number(a && a.tkm)>0) && tkmDeduit(a)>0; }
@@ -40929,7 +40923,7 @@ function blocPrixCacaoObc(a, dl){
   return sepr
     + dl('Prix bord champ (connaissement brousse)', f(pbc,'FCFA/kg'))
     + dl('Prix d\'entrée usine (bordereau)', f(Number(par && par.prix_entree_usine)||0,'FCFA/kg'))
-    + dl('TKM', f(tkmDe(a),'FCFA/kg')+(tkmEstDeduit(a) ? ' <span class="vide">(d\'après l\'origine et l\'usine)</span>' : ''))
+    + dl('TKM', f(tkmDe(a),'FCFA/kg')+(tkmEstDeduit(a) ? ' <span class="vide">(repris de la dernière livraison de la coopérative)</span>' : ''))
     + (Number(a.commission)>0 ? dl('Commission', fmtNum(a.commission)+' FCFA/kg') : '')
     + dl('Retenue BIC', (m && m.tauxBic>0) ? fmtNum(m.tauxBic)+' FCFA/kg · '+fmtNum(m.retenueBic)+' FCFA' : vide('Aucune'))
     + dl('Montant du cacao selon OBC', (m && m.montant!==null) ? '<b>'+fmtNum(m.montant)+' FCFA</b> <span class="vide">(avant retenue revolving)</span>' : vide(m ? (m.manque==='prix' ? 'Prix d\'entrée usine à renseigner' : 'TKM à compléter') : 'En attente de la pesée'));
@@ -42211,7 +42205,7 @@ function detailAchatHtml(a, etat){
     + dl('Départ', a.lieu_origine ? esc(a.lieu_origine) : '')
     + dl('Usine', a.usine_dechargement ? esc(usineLibelle(a.usine_dechargement)) : '')
     + dl('Distance', a.distance_km ? fmtNum(a.distance_km)+' km' : '')
-    + dl('TKM', tkmDe(a) ? fmtNum(tkmDe(a))+(tkmEstDeduit(a) ? ' <span class="vide">(d\'après l\'origine et l\'usine ; la pesée du Conseil donnera le réel)</span>' : '') : '')
+    + dl('TKM', tkmDe(a) ? fmtNum(tkmDe(a))+(tkmEstDeduit(a) ? ' <span class="vide">(repris de la dernière livraison de la coopérative ; la pesée du Conseil donnera le réel)</span>' : '') : '')
     + (function(){ const ct = calcCoutTransport(a); return dl('Coût de transport', ct!=null ? fmtNum(ct)+' FCFA' : (tkmDe(a) ? '<span class="vide">En attente du poids net payé</span>' : '')); })();
   const lignePesee = (lbl, decl, usine, unite, diff)=>{
     const f = v=> v>0 ? fmtNum(v) : '<span class="vide">—</span>';
