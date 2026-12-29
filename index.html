@@ -6533,7 +6533,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-29-1131';
+const APP_VERSION = '2026-12-29-1432';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -18930,6 +18930,17 @@ function lotsModalsHtml(){
           + '<button class="btn btn-primary" onclick="rdueFormatFicheChoisir(\'touton\')">Format Touton</button><button class="btn btn-primary" onclick="rdueFormatFicheChoisir(\'touton-bl\')">Format Touton par BL</button><button class="btn" onclick="rdueFormatFicheChoisir(\'deux\')">Les deux</button>'))
       + '<button class="btn-ghost" onclick="closeModal()">Annuler</button></div></div></div>';
   }
+  if (m.type==='cargillSaisie'){
+    const pl = m.payload, ch = 'style="width:100%;box-sizing:border-box"';
+    return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal" style="max-width:640px"><h3>Fiches Cargill : informations du BL</h3>'
+      + '<div class="hint" style="margin-bottom:10px">Dossier <b>'+esc(pl.client)+'</b>. Ces informations sont écrites en haut de chaque fiche (modèle de fiche de lot Cargill) ; le n° de connaissement de chaque camion est écrit automatiquement.</div>'
+      + '<div style="border:1px solid '+(pl.modeleOk===false?'#c0392b':'var(--border,#ddd)')+';border-radius:8px;padding:8px 10px;margin-bottom:10px"><div class="hint" style="margin:0 0 4px">Modèle de fiche de lot Cargill (base validée par Cargill) : '+(pl.modeleOk===null ? 'vérification…' : (pl.modeleOk ? '<b>chargé</b>'+(pl.modeleInfo?' · '+esc(pl.modeleInfo):'') : '<b style="color:#c0392b">pas encore chargé</b> : choisis le fichier Excel reçu de Cargill (une seule fois ; à refaire si Cargill envoie une nouvelle version).'))+'</div><input type="file" accept=".xlsx" onchange="ocCargillModeleCharger(this)"></div>'
+      + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:0 12px"><label class="field">Destination<select id="cs-dest" '+ch+'>'+CARGILL_DESTINATIONS.map(d=>'<option'+(d===pl.destination?' selected':'')+'>'+esc(d)+'</option>').join('')+'</select></label>'
+      + '<label class="field">N° de contrat Cargill<input type="text" id="cs-contrat" value="'+esc(pl.contrat)+'" '+ch+'></label></div>'
+      + (pl.groupes.length ? '<div style="font-weight:600;margin:8px 0 4px">BL des lots du dossier</div>'+pl.groupes.map((g,i)=>'<div style="border:1px solid var(--border,#ddd);border-radius:8px;padding:8px 10px;margin-bottom:8px"><div class="hint" style="margin:0 0 4px">'+(g.ot?'OT '+esc(g.ot)+' · ':'')+'lots '+esc(g.lots.join(', '))+'</div><div style="display:grid;grid-template-columns:2fr 1fr;gap:0 12px"><label class="field" style="margin:0">N° du BL<input type="text" id="cs-bl-'+i+'" value="'+esc(g.bl)+'" '+ch+'></label><label class="field" style="margin:0">Date du BL<input type="date" id="cs-date-'+i+'" value="'+esc(String(g.date||'').slice(0,10))+'" '+ch+'></label></div></div>').join('') : '')
+      + (pl.sans.length || pl.sansBl ? '<div style="border:1px solid #e0b34a;border-radius:8px;padding:8px 10px;margin-bottom:8px;background:rgba(224,179,74,.08)"><div class="hint" style="margin:0 0 4px">Lots sans OT ni BL : '+esc((pl.sans.length ? pl.sans : []).join(', ')||'(déjà renseigné)')+'. Saisis le BL à utiliser pour eux.</div><div style="display:grid;grid-template-columns:2fr 1fr;gap:0 12px"><label class="field" style="margin:0">N° du BL<input type="text" id="cs-sans-bl" value="'+esc(pl.sansBl)+'" '+ch+'></label><label class="field" style="margin:0">Date du BL<input type="date" id="cs-sans-date" value="'+esc(pl.sansDate)+'" '+ch+'></label></div></div>' : '')
+      + '<div class="actions" style="justify-content:flex-start;gap:8px"><button class="btn btn-primary" onclick="ocCargillSaisieValider()">Constituer le dossier</button><button class="btn-ghost" onclick="closeModal()">Annuler</button></div></div></div>';
+  }
   if (m.type==='ocDossier'){
     const pl = m.payload, c = coopById(pl.coopId), D = ocDossierDonnees(pl.coopId, pl.cle);
     const nP = (state.producteurs||[]).filter(p=>p.cooperative_id===pl.coopId && p.farm_id).length;
@@ -21471,12 +21482,14 @@ function rdueEstAct(client){ return /^act\b/i.test(String(client||'').trim()); }
 function rdueFormatParDefaut(client){ return rdueEstAct(client) ? 'cargill-bl' : (/^cargill\b/i.test(String(client||'').trim()) ? 'cargill' : 'normal'); }
 function rdueDemanderFormatFiche(client){ state.modal = { type:'rdueFormatFiche', payload:{ client, act:/^act\b/i.test(String(client||'').trim()) } }; render(); }
 function rdueFormatFicheChoisir(choix){ const pl = state.modal && state.modal.type==='rdueFormatFiche' ? state.modal.payload : null; closeModal(); if (pl) rdueTelechargerTout(pl.client, choix); }
-async function rdueTelechargerTout(client, formatFiche){
+async function rdueTelechargerTout(client, formatFiche, saisieFaite){
   formatFiche = formatFiche || rdueFormatParDefaut(client);
   // Le cacao d'ACT va aussi chez Cargill : ACT = fiche Cargill par BL uniquement ; Cargill = fiche Cargill par connaissement (ou par BL si Cargill le demande). Ces formats sont les seuls qui écartent les producteurs écartés par Cargill.
   if (rdueEstAct(client)) formatFiche = 'cargill-bl';
   else if (/^cargill\b/i.test(String(client||'').trim()) && formatFiche!=='cargill' && formatFiche!=='cargill-bl') formatFiche = 'cargill';
   if (typeof JSZip === 'undefined'){ showToast("La bibliothèque de compression n'a pas pu se charger (connexion internet requise). Réessaie dans un instant."); return; }
+  // Fiches Cargill v2 (coopératives qui livrent à Cargill, pas ACT) : on demande d'abord le n° du BL, sa date, le contrat et la destination.
+  if (!saisieFaite && !rdueEstAct(client) && (formatFiche==='cargill' || formatFiche==='cargill-bl' || formatFiche==='deux')){ ocCargillSaisieOuvrir(client, formatFiche); return; }
   const apercu = (client!==rdueEtat().client) ? rdueApercuCalcul(client) : null;
   if (client!==rdueEtat().client && !apercu){ showToast('Aperçu pas encore prêt : réessaie dans un instant.'); return; }
   const R = apercu ? apercu.R : rdueRapport();
@@ -21489,7 +21502,8 @@ async function rdueTelechargerTout(client, formatFiche){
   const mn = nums.length ? Math.min.apply(null,nums) : '', mx = nums.length ? Math.max.apply(null,nums) : '';
   const nomDossier = propre(client)+'_lots_'+mn+(mx!==mn ? '-'+mx : '');
   const parBl = formatFiche==='cargill-bl' || formatFiche==='touton-bl';
-  if (parBl && !ocCargillBlGroupes(R).groupes.length){ showToast("Format par BL impossible : aucun lot de ce dossier n'est rattaché à un OT avec son numéro de BL. Renseigne l'OT (n° de BL) et ses lots dans Lots d'usinage, puis recommence."); return; }
+  state._blCamion = (!rdueEstAct(client) && formatFiche!=='normal' && formatFiche!=='touton' && formatFiche!=='touton-bl') ? ocCargillBlMapDepuis(R) : null;
+  if (parBl && !ocCargillBlGroupes(R, formatFiche==='cargill-bl' && !rdueEstAct(client)).groupes.length){ showToast("Format par BL impossible : aucun lot de ce dossier n'est rattaché à un OT avec son numéro de BL. Renseigne l'OT (n° de BL) et ses lots dans Lots d'usinage, puis recommence."); return; }
   const btn = document.getElementById('rdue-dl-btn');
   if (btn){ btn.disabled = true; btn.textContent = 'Préparation…'; }
   state.rdueDl = true;
@@ -21677,7 +21691,7 @@ async function rdueTelechargerTout(client, formatFiche){
       try{
         if (formatFiche==='cargill-bl'){
           const F = await ocCargillFichesParBl(R, client, { act:rdueEstAct(client) });
-          F.fichiers.forEach(f=>{ zip.file(dossierBl+f.nom, f.blob, optionsCompressionZip(f.nom)); nFic++; lignesNote.push('BL '+f.bl+(f.ot ? ' (OT '+f.ot+')' : '')+' : '+f.nLignes+' lignes, '+Math.round(f.kg)+' kg, lots '+f.lots.join(', ')+(f.parties>1 ? ' — partie '+f.partie+'/'+f.parties : '')+(f.sansDate ? ' — DATE DU BL NON RENSEIGNÉE (cellule vide)' : '')); });
+          F.fichiers.forEach(f=>{ zip.file(dossierBl+f.nom, f.blob, optionsCompressionZip(f.nom)); nFic++; lignesNote.push('BL '+f.bl+(f.ot ? ' (OT '+f.ot+')' : '')+' : '+f.nLignes+' lignes, '+Math.round(f.kg)+' kg, lots '+f.lots.join(', ')+(f.parties>1 ? ' — partie '+f.partie+'/'+f.parties : '')+(f.sansDate ? ' — DATE DU BL NON RENSEIGNÉE (cellule vide)' : '')); if (f.ajoutes) lignesNote.push('   base validée complétée avec '+f.ajoutes+' parcelle(s) de coopérative(s) absente(s) de la base de Cargill (analyse dossier Cargill)'); if (f.horsBase && f.horsBase.length) lignesNote.push('   ATTENTION : '+f.horsBase.length+' parcelle(s) absente(s) de la base validée de Cargill, que le fichier signalera non conformes : '+f.horsBase.slice(0,20).join(', ')+(f.horsBase.length>20 ? '…' : '')); });
           if (F.sansBl.length) lignesNote.push('Lots sans OT/BL, absents de ces fichiers : '+F.sansBl.join(', '));
           if (F.sansTracage.length) lignesNote.push('Camions pas encore tracés (aucune ligne producteur), absents : '+F.sansTracage.map(x=>x.code+' (BL '+x.bl+')').join(', '));
           F.reattribs.forEach(x=>lignesNote.push('BL '+x.bl+' : '+ocReattribNote(x.r)));
@@ -25604,7 +25618,7 @@ function ocCargillEstCamion(coopId, code){
 // Pour une nouvelle période, tant que son n° n'est pas renseigné ici, le champ reste vide dans le fichier.
 const CARGILL_CONTRATS = { JM:'7700082394', OD:'7700084051' };
 const CARGILL_PERIODE_EN_COURS = 'OD';
-function ocCargillContrat(){ const ref = CARGILL_CONTRATS[CARGILL_PERIODE_EN_COURS]; return ref ? { reference:ref } : null; }
+function ocCargillContrat(){ const sai = state.cargillSaisie; if (sai && sai.contrat!==undefined && sai.contrat!==null) return sai.contrat ? { reference:sai.contrat } : null; const ref = CARGILL_CONTRATS[CARGILL_PERIODE_EN_COURS]; return ref ? { reference:ref } : null; }
 function ocCargillMatiere(contrat){
   const t = String((contrat && contrat.type_cacao) || 'RA').toUpperCase();
   return /^RA|RAINFOREST/.test(t) ? 'RA SEG EUDR' : (/^FT|FAIR/.test(t) ? 'FT SEG EUDR' : 'Standard EUDR');
@@ -25617,13 +25631,14 @@ function ocCargillCampagne(iso){
 function ocCargillLignesCamion(coopId, code){
   const lig = (state.achats||[]).filter(a=>a.cooperative_id===coopId && a.producteur_id && String(a.connaissement)===String(code));
   const prods = new Map(); (state.producteurs||[]).filter(p=>p.cooperative_id===coopId).forEach(p=>{ if (p.farm_id) prods.set(p.farm_id, p); prods.set(p.id, p); });
-  return lig.map(a=>{ const p = prods.get(a.producteur_id); return { date:String(a.date).slice(0,10), farmer:(p && (p.code||p.farm_id)) || a.producteur_id, farm:(p && p.farm_id) || a.producteur_id, kg:Math.round(Number(a.quantite_kg)||0), coopId, cn:String(code) }; })
+  return lig.map(a=>{ const p = prods.get(a.producteur_id); return { date:String(a.date).slice(0,10), farmer:(p && (p.code||p.farm_id)) || a.producteur_id, farm:(p && p.farm_id) || a.producteur_id, kg:Math.round(Number(a.quantite_kg)||0), kgO:Math.round(Number(a.quantite_kg)||0), sacs:Number(a.nombre_sacs)||0, coopId, cn:String(code) }; })
     .sort((x,y)=>x.date.localeCompare(y.date) || String(x.farmer).localeCompare(String(y.farmer)));
 }
 // Remplit le modèle Cargill (EUDR Delivery Template) : o.lignes = [{date, farmer, farm, kg}], o.bl = n° de Bill of Lading / Way Bill (connaissement du camion ou BL maritime),
 // o.dateBl = date ISO (sinon la cellule reste vide). o.act = modèle ACT (fournisseur « ACT », dernière version reçue d'ACT le 17/12/2026) : le n° de contrat Cargill reste alors vide
 // (celui d'ECORIGINE n'est pas celui d'ACT).
 async function ocCargillClasseur(o){
+  if (!o.act) return ocCargillClasseurV2(o);   // 29/12/2026 : fiche de lot Cargill v2 pour les coopératives qui livrent à Cargill ; ACT garde son modèle ci-dessous
   if (typeof JSZip === 'undefined') throw new Error("La bibliothèque de compression n'a pas pu se charger (connexion internet requise).");
   const lignes = o.lignes, act = !!o.act, contrat = act ? null : ocCargillContrat();
   if (!lignes.length) throw new Error('aucune ligne producteur');
@@ -25662,6 +25677,217 @@ async function ocCargillClasseur(o){
   const blob = await zip.generateAsync({ type:'blob', mimeType:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', compression:'DEFLATE', compressionOptions:{ level:6 } });
   return { blob, nLignes:lignes.length, kg:lignes.reduce((t,l)=>t+l.kg,0) };
 }
+// ---- Fiche de lot Cargill v2 (« Fiche de lot Cargill v2 ECORIGINE », reçue de Cargill le 29/12/2026) ----
+// Modèle des coopératives qui livrent à CARGILL (ex. SITAPA). ACT garde son propre modèle (modele-cargill-eudr-act.xlsx, ocCargillClasseur d'origine) : même s'il livre ensuite à Cargill.
+// Le classeur de Cargill contient, dans ses onglets cachés, la base validée par Cargill (producteurs « COMPLIANT FARMERS » et parcelles « FARMER FARM ») : elle est lue dans le modèle lui-même,
+// donc un nouveau modèle de Cargill (base mise à jour) remplace simplement le fichier. Les coopératives livrant à Cargill mais absentes de cette base y sont ajoutées à la volée quand une analyse
+// « dossier Cargill » (méthode Cargill) existe pour elles (ex. BINKADI : producteurs gardés = tous sauf ceux retirés par l'analyse). Rien n'est écrit en base de données.
+// Le modèle contient des noms de producteurs (base validée par Cargill) : il N'EST PAS dans le dépôt public mais dans le stockage privé (bucket documents-coop), chargé une fois depuis la fenêtre « Fiches Cargill ».
+const CARGILL_MODELE_V2 = 'modeles/cargill-v2/modele-cargill-fiche-v2.xlsx';
+const CARGILL_LIGNES_V2 = 999;   // lignes de l'onglet « Delivery Data » (19 à 1017) ; au-delà, le BL est coupé en plusieurs fichiers
+const CARGILL_DESTINATIONS = ['Amsterdam','Hamburg','Rouen','Antwerp','San Pedro','SCIPAV'];
+function ocXmlDecode(s){ return String(s).replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&apos;/g,"'").replace(/&amp;/g,'&'); }
+// Charge le modèle (une seule fois) et lit sa base validée : farms (farm_id -> code producteur), farmers (code -> nom).
+async function ocCargillV2Charger(){
+  if (state._cargillV2) return state._cargillV2;
+  state._cargillV2 = await ocCargillV2ChargerBrut(); return state._cargillV2;
+}
+async function ocCargillV2ChargerBrut(){
+  const dl = await supabaseClient.storage.from('documents-coop').download(CARGILL_MODELE_V2);
+  if (dl.error || !dl.data) throw new Error("le modèle « Fiche de lot Cargill v2 » n'est pas encore chargé dans ORIGEN : ouvre la fenêtre « Fiches Cargill » (téléchargement d'un dossier Cargill) et choisis le fichier Excel reçu de Cargill");
+  return ocCargillV2Lire(await dl.data.arrayBuffer(), false);
+}
+async function ocCargillV2Lire(buf, enregistrer){
+  const zip = await JSZip.loadAsync(buf);
+  if (!zip.file('xl/worksheets/sheet3.xml') || !zip.file('xl/tables/table2.xml')) throw new Error("ce fichier n'a pas la forme du modèle « Fiche de lot Cargill v2 »");
+  const ss = await zip.file('xl/sharedStrings.xml').async('string'), S = [];
+  ss.replace(/<si>([\s\S]*?)<\/si>/g, (m,x)=>{ let t = ''; x.replace(/<t[^>]*>([^<]*)<\/t>/g, (m2,y)=>{ t += y; return m2; }); S.push(ocXmlDecode(t)); return m; });
+  const lire = async (feuille)=>{
+    const x = await zip.file(feuille).async('string'), out = [], re = /<c r="A(\d+)"(?: s="\d+")? t="s"><v>(\d+)<\/v><\/c><c r="B\1"(?: s="\d+")? t="s"><v>(\d+)<\/v><\/c>/g; let m;
+    while ((m = re.exec(x))) if (Number(m[1])>=3) out.push([S[+m[2]], S[+m[3]]]);
+    return out;
+  };
+  const farmers = new Map(), farms = new Map();
+  (await lire('xl/worksheets/sheet4.xml')).forEach(([code,nom])=>{ if (!farmers.has(code)) farmers.set(code, nom); });
+  (await lire('xl/worksheets/sheet6.xml')).forEach(([farm,code])=>{ if (!farms.has(farm)) farms.set(farm, code); });
+  const dernier = async (f, re)=>{ const m = re.exec(await zip.file(f).async('string')); return m ? Number(m[1]) : 0; };
+  const base = { farmers, farms, dernierFarmer: await dernier('xl/tables/table2.xml', /displayName="CompliantFarmers" ref="A2:E(\d+)"/), dernierFarm: await dernier('xl/tables/table4.xml', /displayName="Table6" ref="A2:D(\d+)"/) };
+  if (farms.size<1000 || !base.dernierFarmer || !base.dernierFarm) throw new Error('base validée de Cargill illisible dans le modèle v2 (le modèle a-t-il changé de forme ?)');
+  const res = { buf, base };
+  if (enregistrer) state._cargillV2 = res;
+  return res;
+}
+// Analyses « dossier Cargill » (méthode Cargill) : coopérative -> ensemble des parcelles retirées. Sert de base validée pour les coopératives absentes de la base de Cargill.
+async function ocCargillExtraCharger(force){
+  if (state._cargillExtra && !force) return state._cargillExtra;
+  const m = new Map();
+  try{
+    const r = await supabaseClient.from('analyses_defo').select('cooperative_id,resume,created_at').eq('etape','dossier_cargill').eq('statut','terminee').order('created_at', { ascending:true });
+    if (r.error) throw new Error(r.error.message);
+    (r.data||[]).forEach(x=>{ const e = x.resume && x.resume.ecartes; if (x.cooperative_id && Array.isArray(e)) m.set(x.cooperative_id, new Set(e.map(y=>Array.isArray(y) ? y[0] : (y && y.farm_id) || y))); });
+  }catch(e){ console.warn('Analyses dossier Cargill illisibles', e && e.message); }
+  state._cargillExtra = m;
+  return m;
+}
+function ocCargillMatiereV2(contrat, dateIso){
+  const t = String((contrat && contrat.type_cacao) || 'RA').toUpperCase(), mois = Number(String(dateIso||'').slice(5,7)) || 12;
+  const culture = (mois>=4 && mois<=9) ? 'Midcrop' : 'Maincrop';
+  return 'Ivory Coast '+culture+(/^RA|RAINFOREST/.test(t) ? ' RA Segregated in bags' : (/^FT|FAIR/.test(t) ? ' FT Segregated in bags' : ' in bags'));
+}
+// Nombre de sacs par ligne : valeur réelle de l'achat quand la ligne n'a pas bougé ; sinon proportionnel au poids, avec le poids moyen d'un sac du même connaissement.
+function ocCargillSacs(lignes){
+  const rat = new Map(); let S = 0, K = 0;
+  lignes.forEach(l=>{ if (l.sacs>0 && l.kgO>0){ const c = rat.get(l.cn) || { s:0, k:0 }; c.s += l.sacs; c.k += l.kgO; rat.set(l.cn, c); S += l.sacs; K += l.kgO; } });
+  return lignes.map(l=>{
+    let s;
+    if (l.sacs>0 && l.kgO>0) s = l.kg===l.kgO ? l.sacs : Math.round(l.sacs*l.kg/l.kgO);
+    else { const c = rat.get(l.cn), r = c ? c.s/c.k : (K>0 ? S/K : 1/65); s = Math.round(l.kg*r); }
+    return l.kg>0 ? Math.max(1, s) : 0;
+  });
+}
+function ocXlsxPoserLignes(sh, nv){
+  sh = sh.replace(/<row r="(\d+)"[^>]*>[\s\S]*?<\/row>/g, (m0, r)=>{ const k = Number(r); if (nv[k]!==undefined){ const x = nv[k]; delete nv[k]; return x; } return m0; });
+  const reste = Object.keys(nv).map(Number).sort((a,b)=>a-b).map(k=>nv[k]).join('');
+  return sh.replace('</sheetData>', reste+'</sheetData>');
+}
+// o = { lignes:[{date, farmer, farm, kg, sacs, kgO, cn, coopId}], bl, dateBl (ISO ou vide), cns:[connaissements] }
+async function ocCargillClasseurV2(o){
+  if (typeof JSZip === 'undefined') throw new Error("La bibliothèque de compression n'a pas pu se charger (connexion internet requise).");
+  const lignes = o.lignes;
+  if (!lignes.length) throw new Error('aucune ligne producteur');
+  if (lignes.length>CARGILL_LIGNES_V2) throw new Error('plus de '+CARGILL_LIGNES_V2+' lignes : le modèle Cargill n\'en accepte pas davantage dans un fichier');
+  const M = await ocCargillV2Charger(), B = M.base, sai = state.cargillSaisie || {}, contrat = ocCargillContrat();
+  const dateRef = String(o.dateBl || lignes[lignes.length-1].date).slice(0,10);
+  const zip = await JSZip.loadAsync(M.buf);
+  // 1) Base validée : coopératives livrant à Cargill mais absentes de la base de Cargill (analyse « dossier Cargill » disponible) -> leurs producteurs gardés sont ajoutés.
+  const extra = await ocCargillExtraCharger(), coopsAjout = new Set();
+  lignes.forEach(l=>{ if (!B.farms.has(l.farm) && l.coopId && extra.has(l.coopId)) coopsAjout.add(l.coopId); });
+  const ajF = [], ajP = [], codeDeFarm = new Map(), nomDeCode = new Map(), vusF = new Set(B.farmers.keys()), vusP = new Set(B.farms.keys());
+  coopsAjout.forEach(cid=>{ const ec = extra.get(cid);
+    (state.producteurs||[]).filter(p=>p.cooperative_id===cid && p.farm_id && !ec.has(p.farm_id)).forEach(p=>{
+      const code = String(p.code || p.farm_id).trim(), nom = String(p.nom || code).replace(/\s+/g,' ').trim().toUpperCase();
+      if (!vusF.has(code)){ vusF.add(code); ajF.push([code, nom]); nomDeCode.set(code, nom); }
+      if (!vusP.has(p.farm_id)){ vusP.add(p.farm_id); ajP.push([p.farm_id, code]); codeDeFarm.set(p.farm_id, code); }
+    });
+  });
+  const codeFarm = l=>B.farms.get(l.farm) || codeDeFarm.get(l.farm) || l.farmer;
+  const nomFarmer = c=>B.farmers.get(c) || nomDeCode.get(c) || '';
+  const horsBase = Array.from(new Set(lignes.filter(l=>!B.farms.has(l.farm) && !codeDeFarm.has(l.farm)).map(l=>l.farm)));
+  const coupe = nom=>{ const x = String(nom||'').trim(), i = x.indexOf(' '); return i>0 ? [x.slice(0,i), x.slice(i+1)] : ['-','-']; };
+  const txt = (ref, st, t)=>'<c r="'+ref+'" s="'+st+'" t="inlineStr"><is><t xml:space="preserve">'+escXmlTracabilite(t)+'</t></is></c>';
+  if (ajF.length || ajP.length){
+    const FL = 'IFERROR(_xlfn.LET(_xlpm.x,TRIM(CompliantFarmers[[#This Row],[FARMER NAME]]),_xlfn.TEXTBEFORE(_xlpm.x," ")),"-")', FF = 'IFERROR(_xlfn.LET(_xlpm.x,TRIM(CompliantFarmers[[#This Row],[FARMER NAME]]),_xlfn.TEXTAFTER(_xlpm.x," ")),"-")';
+    const nvF = {}; ajF.forEach(([code,nom],i)=>{ const r = B.dernierFarmer+1+i, [a,b] = coupe(nom);
+      nvF[r] = '<row r="'+r+'" spans="1:11" x14ac:dyDescent="0.35">'+txt('A'+r,'0',code).replace(' s="0"','')+txt('B'+r,'0',nom).replace(' s="0"','')
+        + '<c r="C'+r+'" t="str"><f>'+FL+'</f><v>'+escXmlTracabilite(a)+'</v></c><c r="D'+r+'" t="str"><f>'+FF+'</f><v>'+escXmlTracabilite(b)+'</v></c>'+txt('E'+r,'1','ECORIGINE')+'</row>'; });
+    const nvP = {}; ajP.forEach(([farm,code],i)=>{ const r = B.dernierFarm+1+i;
+      nvP[r] = '<row r="'+r+'" spans="1:4" x14ac:dyDescent="0.35">'+txt('A'+r,'1',farm)+txt('B'+r,'0',code).replace(' s="0"','')
+        + '<c r="C'+r+'" s="106" t="str"><f>_xlfn.XLOOKUP(Table6[[#This Row],[FARMER ID]],CompliantFarmers[CODE],CompliantFarmers[FARMER NAME],"")</f><v>'+escXmlTracabilite(nomFarmer(code))+'</v></c>'+txt('D'+r,'1','ECORIGINE')+'</row>'; });
+    const finF = Math.max(B.dernierFarmer, B.dernierFarmer+ajF.length), finP = B.dernierFarm+ajP.length;
+    let s4 = await zip.file('xl/worksheets/sheet4.xml').async('string');
+    s4 = ocXlsxPoserLignes(s4, nvF).replace(/<dimension ref="A2:K(\d+)"\/>/, (m0,n)=>'<dimension ref="A2:K'+Math.max(Number(n), finF)+'"/>');
+    zip.file('xl/worksheets/sheet4.xml', s4);
+    let s6 = await zip.file('xl/worksheets/sheet6.xml').async('string');
+    s6 = ocXlsxPoserLignes(s6, nvP).replace('<dimension ref="A2:D'+B.dernierFarm+'"/>', '<dimension ref="A2:D'+finP+'"/>');
+    zip.file('xl/worksheets/sheet6.xml', s6);
+    let t2 = await zip.file('xl/tables/table2.xml').async('string');
+    zip.file('xl/tables/table2.xml', t2.split('A2:E'+B.dernierFarmer).join('A2:E'+finF));
+    let t4 = await zip.file('xl/tables/table4.xml').async('string');
+    zip.file('xl/tables/table4.xml', t4.split('A2:D'+B.dernierFarm).join('A2:D'+finP));
+    let s5 = await zip.file('xl/worksheets/sheet5.xml').async('string');   // les formules « parcelles du producteur » regardent une plage fixe de l'onglet FARMER FARM
+    zip.file('xl/worksheets/sheet5.xml', s5.split('$'+B.dernierFarm).join('$'+finP));
+    let wbx = await zip.file('xl/workbook.xml').async('string');
+    zip.file('xl/workbook.xml', wbx.split("'FARMER FARM'!$A$2:$D$"+B.dernierFarm).join("'FARMER FARM'!$A$2:$D$"+finP));
+  }
+  // 2) Onglet « Delivery Data » : en-tête + lignes producteurs.
+  let sh = await zip.file('xl/worksheets/sheet3.xml').async('string'), styles = await zip.file('xl/styles.xml').async('string');
+  const nXf = Number(/<cellXfs count="(\d+)">/.exec(styles)[1]), xfs = styles.slice(styles.indexOf('<cellXfs'), styles.indexOf('</cellXfs>')).match(/<xf\b[^>]*?(?:\/>|>[\s\S]*?<\/xf>)/g);
+  if (!xfs || xfs.length!==nXf) throw new Error('styles du modèle Cargill v2 illisibles');
+  const sDate = String(nXf);
+  styles = styles.replace('<cellXfs count="'+nXf+'">', '<cellXfs count="'+(nXf+1)+'">').replace('</cellXfs>', xfs[107].replace('numFmtId="0"','numFmtId="166" applyNumberFormat="1"')+'</cellXfs>');
+  zip.file('xl/styles.xml', styles);
+  const poser = (ref, fabrique)=>{ const re = new RegExp('<c r="'+ref+'" s="(\\d+)"(?: t="s")?(?:/>|>[\\s\\S]*?</c>)'), m = re.exec(sh); if (!m) throw new Error('Cellule '+ref+" introuvable dans le modèle Cargill v2."); sh = sh.slice(0, m.index)+fabrique(m[1])+sh.slice(m.index+m[0].length); };
+  poser('I4', s=>txt('I4', s, sai.destination || CARGILL_REGLAGES.destination));
+  if (contrat && contrat.reference) poser('I6', s=>txt('I6', s, contrat.reference));
+  poser('I8', s=>txt('I8', s, ocCargillMatiereV2(null, dateRef)));
+  poser('I9', s=>txt('I9', s, String(o.bl)));
+  if (o.dateBl) poser('I10', s=>'<c r="I10" s="'+sDate+'"><v>'+ocSerialExcel(String(o.dateBl).slice(0,10))+'</v></c>');
+  const cns = Array.from(new Set((o.cns || lignes.map(l=>l.cn)).map(x=>String(x||'').trim()).filter(Boolean)));
+  if (cns.length) poser('I13', s=>txt('I13', s, cns.join(', ').slice(0, 32000)));
+  const sacs = ocCargillSacs(lignes), nv = {};
+  lignes.forEach((l,i)=>{
+    const r = 19+i, code = codeFarm(l), [nomA, nomB] = coupe(nomFarmer(code));
+    const calc = (col, idx, v)=>'<c r="'+col+r+'" s="56" t="str"><f>IFERROR(VLOOKUP(DeliveryData[[#This Row],[Farmer ID]],CompliantFarmers[],'+idx+',FALSE),"")</f><v>'+escXmlTracabilite(nomFarmer(code) ? v : '')+'</v></c>';
+    nv[r] = '<row r="'+r+'" spans="1:11" x14ac:dyDescent="0.55000000000000004"><c r="A'+r+'" s="82"/><c r="B'+r+'" s="82"/><c r="C'+r+'" s="54"><v>'+ocSerialExcel(l.date)+'</v></c>'
+      + txt('D'+r,'55',code)+calc('E',3,nomA)+calc('F',4,nomB)+txt('G'+r,'57',l.farm)+'<c r="H'+r+'" s="58"><v>'+sacs[i]+'</v></c><c r="I'+r+'" s="59"><v>'+l.kg+'</v></c><c r="J'+r+'" s="60"/><c r="K'+r+'" s="82"/></row>';
+  });
+  sh = ocXlsxPoserLignes(sh, nv);
+  zip.file('xl/worksheets/sheet3.xml', sh);
+  // 3) Campagne (PROCESS!M31) selon la date ; recalcul à l'ouverture ; chaîne de calcul retirée (Excel la reconstruit).
+  const camp = ocCargillCampagne(dateRef);
+  if (camp && camp!=='26/27'){ let s5 = await zip.file('xl/worksheets/sheet5.xml').async('string'); s5 = s5.replace('<c r="M31" t="s"><v>149</v></c>', '<c r="M31" t="inlineStr"><is><t>'+camp+'</t></is></c>'); zip.file('xl/worksheets/sheet5.xml', s5); }
+  let wb = await zip.file('xl/workbook.xml').async('string');
+  zip.file('xl/workbook.xml', wb.replace('<calcPr calcId="191028"/>', '<calcPr calcId="191028" fullCalcOnLoad="1"/>'));
+  zip.remove('xl/calcChain.xml');
+  zip.file('[Content_Types].xml', (await zip.file('[Content_Types].xml').async('string')).replace(/<Override PartName="\/xl\/calcChain\.xml"[^>]*\/>/, ''));
+  zip.file('xl/_rels/workbook.xml.rels', (await zip.file('xl/_rels/workbook.xml.rels').async('string')).replace(/<Relationship [^>]*calcChain[^>]*\/>/, ''));
+  const blob = await zip.generateAsync({ type:'blob', mimeType:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', compression:'DEFLATE', compressionOptions:{ level:3 } });
+  return { blob, nLignes:lignes.length, kg:lignes.reduce((t,l)=>t+l.kg,0), ajoutes:ajP.length, horsBase };
+}
+// BL de chaque camion : carte « coopérative|connaissement -> {bl, date} » tirée des lots d'usinage -> OT -> BL (saisies éventuelles de la fenêtre BL comprises).
+function ocCargillBlMapDepuis(R){
+  const m = new Map();
+  ocCargillBlGroupes(R, true).groupes.forEach(g=>g.cams.forEach(c=>{ const k = c.coopId+'|'+c.code, e = m.get(k); if (!e || c.kg>e.kg) m.set(k, { bl:g.bl, date:g.date||null, kg:c.kg }); }));
+  return m;
+}
+function ocCargillBlDuCamion(coopId, code){
+  try{
+    let m = state._blCamion;
+    if (!m){
+      const sig = (state.lotsUsinage||[]).length+'|'+(state.lotsExport||[]).length+'|'+JSON.stringify(state.cargillSaisie||{});
+      if (!state._blCamionGlobal || state._blCamionGlobal.sig!==sig) state._blCamionGlobal = { sig, m:ocCargillBlMapDepuis(rdueRapportDe((state.lotsUsinage||[]).filter(l=>rdueNumLot(l)!=null).sort(rdueParNum))) };
+      m = state._blCamionGlobal.m;
+    }
+    return m.get(coopId+'|'+String(code).trim()) || null;
+  }catch(e){ return null; }
+}
+// Fenêtre demandée avant de constituer les fiches Cargill d'un dossier : n° de BL (et date), contrat, destination.
+async function ocCargillModeleStatut(){
+  try{ const r = await supabaseClient.storage.from('documents-coop').list('modeles/cargill-v2', { limit:5 }); return !r.error && (r.data||[]).some(f=>f.name==='modele-cargill-fiche-v2.xlsx'); }catch(e){ return false; }
+}
+async function ocCargillModeleCharger(inp){
+  const f = inp && inp.files && inp.files[0]; if (!f) return;
+  try{
+    if (typeof JSZip === 'undefined') throw new Error("la bibliothèque de compression n'a pas pu se charger");
+    const buf = await f.arrayBuffer(), v = await ocCargillV2Lire(buf, false);   // contrôle de la forme + lecture de la base validée avant d'enregistrer
+    const up = await supabaseClient.storage.from('documents-coop').upload(CARGILL_MODELE_V2, new Blob([buf], { type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), { upsert:true });
+    if (up.error) throw new Error(up.error.message);
+    state._cargillV2 = null;
+    if (state.modal && state.modal.type==='cargillSaisie'){ state.modal.payload.modeleOk = true; state.modal.payload.modeleInfo = v.base.farms.size+' parcelles et '+v.base.farmers.size+' producteurs validés par Cargill'; render(); }
+    showToast('Modèle Cargill v2 enregistré ('+v.base.farms.size+' parcelles validées par Cargill).', 'success');
+  }catch(e){ showToast('Modèle Cargill non enregistré : '+(e && e.message ? e.message : e), 'error'); }
+}
+function ocCargillSaisieOuvrir(client, format){
+  const apercu = (client!==rdueEtat().client) ? rdueApercuCalcul(client) : null;
+  const R = apercu ? apercu.R : rdueRapport(), G = ocCargillBlGroupes(R, false), sai = state.cargillSaisie || {};
+  state.modal = { type:'cargillSaisie', payload:{ client, format, groupes:G.groupes.map(g=>({ orig:g.bl, ot:Array.from(g.ot).join(' + '), lots:Array.from(g.lots).map(Number).sort((a,b)=>a-b), bl:(sai.bls && sai.bls[g.bl] && sai.bls[g.bl].bl) || g.bl, date:(sai.bls && sai.bls[g.bl] && sai.bls[g.bl].date) || g.date || '' })),
+    sans:G.sansBl, sansBl:(sai.sans && sai.sans.bl) || '', sansDate:(sai.sans && sai.sans.date) || '', destination:sai.destination || CARGILL_REGLAGES.destination,
+    contrat:(sai.contrat!==undefined && sai.contrat!==null) ? sai.contrat : ((ocCargillContrat()||{}).reference || ''), modeleOk:null } };
+  render();
+  ocCargillModeleStatut().then(ok=>{ if (state.modal && state.modal.type==='cargillSaisie'){ state.modal.payload.modeleOk = ok; render(); } });
+}
+function ocCargillSaisieValider(){
+  const pl = state.modal && state.modal.type==='cargillSaisie' ? state.modal.payload : null; if (!pl) return;
+  const v = id=>{ const e = document.getElementById(id); return e ? String(e.value||'').trim() : ''; };
+  const bls = {}; pl.groupes.forEach((g,i)=>{ bls[g.orig] = { bl:v('cs-bl-'+i) || g.orig, date:v('cs-date-'+i) }; });
+  const sans = { bl:v('cs-sans-bl'), date:v('cs-sans-date') };
+  if (pl.modeleOk===false){ showToast("Charge d'abord le modèle « Fiche de lot Cargill v2 » (bouton en haut de la fenêtre)."); return; }
+  if (pl.format==='cargill-bl' && !pl.groupes.length && !sans.bl){ showToast("Aucun lot de ce dossier n'est rattaché à un OT avec son BL : saisis le n° du BL dans la case « lots sans BL »."); return; }
+  state.cargillSaisie = { destination:v('cs-dest') || CARGILL_REGLAGES.destination, contrat:v('cs-contrat'), bls, sans };
+  state._blCamion = null; state._blCamionGlobal = null;
+  const client = pl.client, format = pl.format; closeModal();
+  rdueTelechargerTout(client, format, true);
+}
 // ---- Producteurs écartés par Cargill (18/12/2026) : règle appliquée à la constitution des fiches de traçabilité au format Cargill / ACT, JAMAIS au traçage normal ----
 // Le traçage reste le même pour tous les clients. À la fabrication de la fiche Cargill, les lignes dont la parcelle figure dans « parcelles_ineligibles_client » (client CARGILL) sont retirées et leur volume
 // est confié à des parcelles validées de la MÊME coopérative : 1) autres parcelles du même producteur, 2) parcelles déjà présentes ce jour-là sur la fiche, 3) autres parcelles par marge restante décroissante.
@@ -25678,6 +25904,7 @@ async function ocIneligiblesCharger(force){
     (r.data||[]).forEach(x=>set.add(x.cooperative_id+'|'+x.farm_id));
     if (!r.data || r.data.length<1000) break; de += 1000;
   }
+  try{ (await ocCargillExtraCharger()).forEach((fs, coopId)=>fs.forEach(f=>set.add(coopId+'|'+f))); }catch(e){}   // coopératives hors base de Cargill : parcelles retirées par l'analyse méthode Cargill (mémoire seulement, rien n'est marqué en base)
   if (!set.size) throw new Error('liste des producteurs écartés par Cargill vide ou inaccessible : fiche Cargill non produite pour ne pas y laisser un producteur écarté');
   const rows = []; de = 0;
   for (;;){
@@ -25723,7 +25950,7 @@ function ocCargillReattribuer(lignes, ine, ctx){
     const c = resume.coops[r.coopId] || (resume.coops[r.coopId] = { retires:0, remplaces:0, manque:0, lignes:0 }); c.retires += r.kg; c.remplaces += r.kg-reste; c.manque += reste; c.lignes++;
   });
   const m = new Map();
-  garde.concat(nouvelles).forEach(l=>{ const k = l.date+'|'+l.coopId+'|'+l.farm, e = m.get(k); if (e) e.kg += l.kg; else m.set(k, Object.assign({}, l)); });
+  garde.concat(nouvelles).forEach(l=>{ const k = l.date+'|'+l.coopId+'|'+l.farm, e = m.get(k); if (e){ e.kg += l.kg; e.sacs = (e.sacs||0)+(l.sacs||0); e.kgO = (e.kgO||0)+(l.kgO||0); } else m.set(k, Object.assign({}, l)); });
   const out = Array.from(m.values()).sort((x,y)=>x.date.localeCompare(y.date) || String(x.farmer).localeCompare(String(y.farmer)));
   return { lignes:out, resume };
 }
@@ -25774,7 +26001,8 @@ async function ocConstruireFicheCargill(coopId, code, opts){
   const cam = ocCargillCamion(coopId, code);
   const ext = cam ? null : (state.connExt||[]).find(e=>e.cooperative_id===coopId && String(e.code)===String(code));   // camion livré chez le traitant : sa date vient du fichier du traitant
   const dateConn = String((cam && cam.date) || (ext && ext.date) || lignes[lignes.length-1].date).slice(0,10);
-  const r = await ocCargillClasseur({ lignes, bl:String(code), dateBl:dateConn, act:!!(opts && opts.act) });
+  const act = !!(opts && opts.act), info = act ? null : (opts && opts.bl ? { bl:opts.bl, date:opts.dateBl||null } : ocCargillBlDuCamion(coopId, code));   // v2 : BL du camion (lots -> OT -> BL) ; à défaut, le connaissement
+  const r = await ocCargillClasseur({ lignes, bl:info ? info.bl : String(code), dateBl:info ? (info.date||null) : dateConn, act, cns:[String(code)] });
   const c = coopById(coopId), slug = x=>stripAccents(x||'').replace(/[^a-z0-9]+/gi,'_').replace(/^_+|_+$/g,'');
   return { blob:r.blob, nomFichier:'Cargill_EUDR_Delivery_'+(slug(c ? c.nom : coopId)||'cooperative')+'_'+String(code).replace(/[^A-Za-z0-9-]+/g,'_')+'.xlsx', nLignes:r.nLignes, kg:r.kg, reattrib:E.resume };
 }
@@ -25783,13 +26011,18 @@ async function ocConstruireFicheCargill(coopId, code, opts){
 // Un camion qui chevauche deux BL du même dossier est réparti entre les deux fichiers au prorata du poids consommé par chaque BL (jamais déclaré deux fois). Au-delà de ~3 300 lignes
 // (capacité de l'onglet « Delivery Ingestion » du modèle), un même BL est coupé en plusieurs fichiers (partie 1/2…).
 const CARGILL_LIGNES_MAX = 3300;
-function ocCargillBlGroupes(R){
+function ocCargillBlGroupes(R, saisie){
+  // saisie=true : applique les BL saisis dans la fenêtre « Fiches Cargill » (state.cargillSaisie) ; sinon BL des OT tels quels.
+  const sai = saisie ? (state.cargillSaisie || {}) : {}, sansBlSaisi = !!(sai.sans && sai.sans.bl);
   const paires = toutonPaires(R), groupes = new Map(), sansBl = new Set();
-  R.lots.forEach(o=>{ if (!o.ex || !String(o.ex.bl_numero||'').trim()) sansBl.add(String(o.l.numero)); });
+  R.lots.forEach(o=>{ if ((!o.ex || !String(o.ex.bl_numero||'').trim()) && !sansBlSaisi) sansBl.add(String(o.l.numero)); });
   paires.forEach(p=>{
-    const ex = p.o.ex, bl = ex && String(ex.bl_numero||'').trim(); if (!bl) return;
+    const ex = p.o.ex; let bl = ex && String(ex.bl_numero||'').trim(), dateBl = ex && ex.bl_date, ot = ex && ex.numero;
+    if (bl && sai.bls && sai.bls[bl] && sai.bls[bl].bl){ const x = sai.bls[bl]; bl = x.bl; if (x.date) dateBl = x.date; }
+    else if (!bl && sansBlSaisi){ bl = sai.sans.bl; dateBl = sai.sans.date || null; }
+    if (!bl) return;
     let g = groupes.get(bl); if (!g){ g = { bl, ot:new Set(), date:null, lots:new Set(), cams:new Map() }; groupes.set(bl, g); }
-    if (ex.numero) g.ot.add(String(ex.numero)); if (!g.date && ex.bl_date) g.date = String(ex.bl_date).slice(0,10);
+    if (ot) g.ot.add(String(ot)); if (!g.date && dateBl) g.date = String(dateBl).slice(0,10);
     g.lots.add(String(p.o.l.numero));
     const k = p.a.cooperative_id+'|'+String(p.a.connaissement).trim(), c = g.cams.get(k) || { coopId:p.a.cooperative_id, code:String(p.a.connaissement).trim(), kg:0 };
     c.kg += p.kg; g.cams.set(k, c);
@@ -25810,7 +26043,7 @@ function ocCargillPartLignes(lignes, part){
 }
 // Construit les fichiers (un par BL, coupés si trop longs). Retourne { fichiers:[{nom, blob, bl, nLignes, kg, lots, partie, parties}], sansBl, sansTracage:[{bl, code}], partages:[{bl, code, part}] }. Aucune écriture en base.
 async function ocCargillFichesParBl(R, client, opts){
-  const act = !!(opts && opts.act), G = ocCargillBlGroupes(R), fichiers = [], sansTracage = [], partages = [], reattribs = [];
+  const act = !!(opts && opts.act), G = ocCargillBlGroupes(R, !act), fichiers = [], sansTracage = [], partages = [], reattribs = [];
   const slug = x=>stripAccents(x||'').replace(/[^a-z0-9]+/gi,'_').replace(/^_+|_+$/g,'');
   for (const g of G.groupes){
     let lignes = [];
@@ -25824,11 +26057,11 @@ async function ocCargillFichesParBl(R, client, opts){
     if (!lignes.length) continue;
     const E = await ocCargillEligibilite(lignes, 'BL:'+g.bl); lignes = E.lignes; if (E.resume.nRetirees) reattribs.push({ bl:g.bl, r:E.resume });
     if (!lignes.length) continue;
-    const nbP = Math.ceil(lignes.length/CARGILL_LIGNES_MAX), lots = Array.from(g.lots).map(Number).sort((a,b)=>a-b);
+    const maxL = act ? CARGILL_LIGNES_MAX : CARGILL_LIGNES_V2, nbP = Math.ceil(lignes.length/maxL), lots = Array.from(g.lots).map(Number).sort((a,b)=>a-b);
     for (let i=0;i<nbP;i++){
-      const part = lignes.slice(i*CARGILL_LIGNES_MAX, (i+1)*CARGILL_LIGNES_MAX);
-      const r = await ocCargillClasseur({ lignes:part, bl:g.bl, dateBl:g.date, act });
-      fichiers.push({ nom:'EUDR_Delivery_'+(slug(client)||'dossier')+'_BL_'+slug(g.bl)+(nbP>1 ? '_partie_'+(i+1)+'sur'+nbP : '')+'.xlsx', blob:r.blob, bl:g.bl, ot:Array.from(g.ot).join(' + '), nLignes:r.nLignes, kg:r.kg, lots, partie:i+1, parties:nbP, sansDate:!g.date });
+      const part = lignes.slice(i*maxL, (i+1)*maxL);
+      const r = await ocCargillClasseur({ lignes:part, bl:g.bl, dateBl:g.date, act, cns:Array.from(new Set(part.map(l=>l.cn))) });
+      fichiers.push({ nom:(act ? 'EUDR_Delivery_' : 'Fiche_de_lot_Cargill_')+(slug(client)||'dossier')+'_BL_'+slug(g.bl)+(nbP>1 ? '_partie_'+(i+1)+'sur'+nbP : '')+'.xlsx', blob:r.blob, horsBase:r.horsBase||[], ajoutes:r.ajoutes||0, bl:g.bl, ot:Array.from(g.ot).join(' + '), nLignes:r.nLignes, kg:r.kg, lots, partie:i+1, parties:nbP, sansDate:!g.date });
     }
   }
   return { fichiers, sansBl:G.sansBl, sansTracage, partages, reattribs };
