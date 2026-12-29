@@ -6533,7 +6533,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-28-1039';
+const APP_VERSION = '2026-12-29-1040';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -37404,6 +37404,7 @@ function defoFinaleHtml(a, nu){
       + '<div class="hint" style="margin:2px 0 6px">Sans les '+fmtNum(r.polygones_ecartes)+' polygones de '+fmtNum(r.seuil_ha)+' ha et plus ('+fmtNum(r.ha_ecartes)+' ha). La base commune et le registre d\'origine ne sont pas touchés ; les parcelles écartées restent pour les autres clients.</div>'
       + defoUtiles(dc.fichiers).map(defoChip).join('') + '</div>';
   }
+  h += defoCargillMarquageHtml(a);
   // Analyse faite pour des volumes CARGILL : bouton pour produire (ou refaire) le dossier sans les 4 ha et plus
   if (a.entrees && a.entrees.cargill && ok){
     const dcEnCours = (state.defo||[]).some(z=>z.etape==='dossier_cargill' && z.entrees && z.entrees.analyse_id===a.id && (z.statut==='demandee'||z.statut==='en_cours'));
@@ -37412,6 +37413,85 @@ function defoFinaleHtml(a, nu){
         + '<div class="hint" style="margin:4px 0 0">Les fichiers de la base finale ci-dessus ne sont pas modifiés : le dossier CARGILL est un jeu de fichiers à part.</div>') + '</div>';
   }
   return h + '</div>';
+}
+// ---- Marquage « inéligibles CARGILL » depuis l'analyse (29/12/2026) ----
+// Les parcelles hors exigences Cargill (4 ha et plus ; au choix, verdure faible) sont inscrites dans « parcelles_ineligibles_client » (client CARGILL), la liste que les fiches Cargill / ACT lisent déjà.
+// Rien n'est retiré de la base, des registres ni du traçage normal. Marquage réversible : seules les lignes portant la source de cette analyse sont retirées par « Retirer le marquage ».
+function defoCargillListe(a){
+  const r = a && a.resume; if (!r) return null;
+  let g, p;
+  if (r.cargill_liste){ g = r.cargill_liste.grands||[]; p = r.cargill_liste.peu_vert||[]; }
+  else if (r.niveaux_motifs && r.cargill_grands!=null){      // analyses faites avant la liste exacte : lecture des motifs
+    g = []; p = [];
+    Object.keys(r.niveaux_motifs).forEach(k=>{ const m = String(r.niveaux_motifs[k]);
+      if (m.indexOf('4 ha et plus (risque de retrait CARGILL)')>=0) g.push(k);
+      if (m.indexOf('verdure faible vue du satellite (risque de retrait CARGILL)')>=0) p.push(k); });
+  } else return null;
+  return (g.length || p.length) ? { grands:g, pv:p } : null;
+}
+function defoCargillSource(a){ return 'Analyse ORIGEN '+a.id; }
+async function defoCargillMarquesCharger(a){
+  state._cgMarquesEnCours = state._cgMarquesEnCours || {}; state._cgMarques = state._cgMarques || {};
+  if (state._cgMarquesEnCours[a.id] || !a.cooperative_id) return;
+  state._cgMarquesEnCours[a.id] = true;
+  try {
+    const tous = new Set(), ceux = new Set(), src = defoCargillSource(a); let de = 0;
+    for (;;){
+      const r = await supabaseClient.from('parcelles_ineligibles_client').select('farm_id,source').eq('client','CARGILL').eq('cooperative_id', a.cooperative_id).range(de, de+999);
+      if (r.error) throw new Error(r.error.message);
+      (r.data||[]).forEach(x=>{ tous.add(x.farm_id); if (x.source===src) ceux.add(x.farm_id); });
+      if (!r.data || r.data.length<1000) break; de += 1000;
+    }
+    state._cgMarques[a.id] = { tous, ceux };
+  } catch(e){ state._cgMarques[a.id] = { tous:new Set(), ceux:new Set(), erreur:e.message }; }
+  state._cgMarquesEnCours[a.id] = false; render();
+}
+function defoCargillMarquageHtml(a){
+  const L = defoCargillListe(a); if (!L) return '';
+  const aid = escJs(a.id), M = (state._cgMarques||{})[a.id];
+  if (!M && a.cooperative_id) defoCargillMarquesCharger(a);
+  const dejaG = M ? L.grands.filter(n=>M.tous.has(n)).length : 0, dejaP = M ? L.pv.filter(n=>M.tous.has(n)).length : 0;
+  let h = '<div style="margin-top:12px;padding:10px 12px;border:1px solid #d9c9a3;background:#fffaf0;border-radius:8px"><b>Parcelles hors exigences CARGILL</b>'
+    + '<div class="hint" style="margin:2px 0 6px">Cette analyse en signale <b>'+fmtNum(L.grands.length)+'</b> de 4 ha et plus et <b>'+fmtNum(L.pv.length)+'</b> à verdure faible vue du satellite. Les marquer les rend « inéligibles CARGILL » : elles restent dans la base, les registres et le traçage, mais disparaissent des fiches Cargill et ACT faites ensuite (leur volume est confié à d\'autres parcelles de la coopérative).</div>';
+  if (!a.cooperative_id) return h + '<div class="hint" style="color:#b36b00;margin:0">Cette analyse n\'est pas rattachée à une coopérative d\'ORIGEN : marquage impossible.</div></div>';
+  if (!M) return h + '<div class="hint" style="margin:0">Lecture des parcelles déjà marquées…</div></div>';
+  if (M.erreur) return h + '<div style="color:#c0392b;font-size:12.5px">Liste des parcelles marquées illisible : '+esc(M.erreur)+'</div></div>';
+  h += '<label style="display:flex;gap:8px;align-items:center;margin:4px 0"><input type="checkbox" id="cg-g-'+esc(a.id)+'" checked'+(L.grands.length?'':' disabled')+'> 4 ha et plus : '+fmtNum(L.grands.length)+(dejaG?' <span class="hint" style="margin:0">(dont '+fmtNum(dejaG)+' déjà marquée'+(dejaG>1?'s':'')+')</span>':'')+'</label>'
+    + '<label style="display:flex;gap:8px;align-items:flex-start;margin:4px 0"><input type="checkbox" id="cg-p-'+esc(a.id)+'" style="margin-top:3px"'+(L.pv.length?'':' disabled')+'><span>Verdure faible, moins de 4 ha : '+fmtNum(L.pv.length)+(dejaP?' <span class="hint" style="margin:0">(dont '+fmtNum(dejaP)+' déjà marquée'+(dejaP>1?'s':'')+')</span>':'')+' <span class="hint" style="margin:0">À ta décision : CARGILL en écarte 21 à 28 % d\'après ce qu\'on a vu.</span></span></label>'
+    + '<div style="margin-top:8px"><button class="btn btn-primary btn-compact" onclick="defoCargillMarquer(\''+aid+'\')">Marquer comme inéligibles CARGILL</button>'
+    + (M.ceux.size ? ' <button class="btn-ghost btn-compact" onclick="defoCargillDemarquer(\''+aid+'\')">Retirer le marquage de cette analyse ('+fmtNum(M.ceux.size)+')</button>' : '') + '</div></div>';
+  return h;
+}
+async function defoCargillMarquer(aid){
+  const a = (state.defo||[]).find(z=>z.id===aid), L = a && defoCargillListe(a); if (!a || !L || !a.cooperative_id) return;
+  const g = document.getElementById('cg-g-'+a.id), p = document.getElementById('cg-p-'+a.id);
+  const noms = Array.from(new Set((g && g.checked ? L.grands : []).concat(p && p.checked ? L.pv : [])));
+  if (!noms.length){ showToast('Coche au moins une catégorie.'); return; }
+  const trouves = new Set();
+  for (let i=0;i<noms.length;i+=150){
+    const r = await supabaseClient.from('producteurs').select('farm_id').eq('cooperative_id', a.cooperative_id).in('farm_id', noms.slice(i,i+150));
+    if (r.error){ showToast('Lecture des producteurs impossible : '+r.error.message); return; }
+    (r.data||[]).forEach(x=>trouves.add(x.farm_id));
+  }
+  const cibles = noms.filter(n=>trouves.has(n)), absents = noms.length - cibles.length;
+  if (!cibles.length){ showToast('Aucune de ces parcelles n\'existe dans les producteurs de la coopérative.'); return; }
+  if (!confirm('Marquer '+cibles.length+' parcelle'+(cibles.length>1?'s':'')+' de '+(a.cooperative_nom||'la coopérative')+' comme inéligibles CARGILL ?'+(absents?'\n'+absents+' autre'+(absents>1?'s ne sont':' n\'est')+' pas dans les producteurs de la coopérative et ne sera pas marquée.':'')+'\nElles disparaîtront des fiches Cargill et ACT faites ensuite. La base et le traçage ne changent pas ; le marquage est réversible.')) return;
+  const src = defoCargillSource(a), motif = 'Hors exigences CARGILL signalé par l\'analyse ORIGEN du '+new Date().toLocaleDateString('fr-FR');
+  const lignes = cibles.map(n=>({ client:'CARGILL', cooperative_id:a.cooperative_id, farm_id:n, producteur_id:null, motif, source:src }));
+  for (let i=0;i<lignes.length;i+=200){
+    const r = await supabaseClient.from('parcelles_ineligibles_client').upsert(lignes.slice(i,i+200), { onConflict:'client,cooperative_id,farm_id', ignoreDuplicates:true });
+    if (r.error){ showToast('Marquage interrompu : '+r.error.message); return; }
+  }
+  state._ineligCargill = null; delete (state._cgMarques||{})[a.id];
+  showToast(cibles.length+' parcelle'+(cibles.length>1?'s':'')+' marquée'+(cibles.length>1?'s':'')+' inéligible'+(cibles.length>1?'s':'')+' CARGILL.', 'success'); render();
+}
+async function defoCargillDemarquer(aid){
+  const a = (state.defo||[]).find(z=>z.id===aid); if (!a || !a.cooperative_id) return;
+  if (!confirm('Retirer le marquage « inéligible CARGILL » posé par cette analyse ?\nLes parcelles redeviennent utilisables dans les fiches Cargill et ACT faites ensuite. Les marques venant d\'autres sources ne sont pas touchées.')) return;
+  const r = await supabaseClient.from('parcelles_ineligibles_client').delete().eq('client','CARGILL').eq('cooperative_id', a.cooperative_id).eq('source', defoCargillSource(a));
+  if (r.error){ showToast('Retrait impossible : '+r.error.message); return; }
+  state._ineligCargill = null; delete (state._cgMarques||{})[a.id];
+  showToast('Marquage retiré.', 'success'); render();
 }
 async function defoDossierCargillLancer(aid){
   const a = (state.defo||[]).find(z=>z.id===aid); if (!a) return;
