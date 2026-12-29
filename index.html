@@ -6533,7 +6533,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-29-1041';
+const APP_VERSION = '2026-12-29-1042';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -12224,7 +12224,7 @@ async function finEtatPaiementExporter(){
     n++; const c = coopById(a.cooperative_id), ref = !!a.refoulee, m = ref ? null : calcMontantPaiement(a), par = parametresPaiementPour(a);
     const pn = Number(a.poids_net_produit)||null, sacs = achatSacsRetenus(a) || Number(a.nombre_sacs)||null;
     const row = ws.getRow(r);
-    const vals = { n, coop:c?c.nom:'', prod:typeCacaoLibelleComplet(produitSaigicLibelle(a)||a.type_cacao||'').toUpperCase(), date:dateXl(a.date), conn:a.connaissement||'', immat:a.immat_vehicule||'', usine:String(a.usine_dechargement||'').toUpperCase(), sacs, pc:Number(a.quantite_kg)||null, pba:Number(a.poids_brut_accepte)||null, pn, prix:Number(par && par.prix_entree_usine)||0, tkm:Number(a.tkm)||0, com:Number(a.commission)||0, bic: (a.bic_restitue || bicStatut(a).exempte) ? 0 : (Number(par && par.taux_bic)||0), bicdoc: bicStatut(a).libelle };
+    const vals = { n, coop:c?c.nom:'', prod:typeCacaoLibelleComplet(produitSaigicLibelle(a)||a.type_cacao||'').toUpperCase(), date:dateXl(a.date), conn:a.connaissement||'', immat:a.immat_vehicule||'', usine:String(a.usine_dechargement||'').toUpperCase(), sacs, pc:Number(a.quantite_kg)||null, pba:Number(a.poids_brut_accepte)||null, pn, prix:Number(par && par.prix_entree_usine)||0, tkm:tkmDe(a), com:Number(a.commission)||0, bic: (a.bic_restitue || bicStatut(a).exempte) ? 0 : (Number(par && par.taux_bic)||0), bicdoc: bicStatut(a).libelle };
     Object.keys(vals).forEach(k=>{ row.getCell(col(k)).value = vals[k]; });
     if (ref){ ['pt','brut','ret','du'].forEach(k=>row.getCell(col(k)).value=0); row.getCell(col('obs')).value='REFOULÉ à l\'usine — non payé'; }
     else {
@@ -40829,11 +40829,44 @@ function parametresPaiementPour(a){
   const per = a.periode==='intermediaire' ? 'intermediaire' : 'principale';
   return (state.parametresPaiement||[]).find(p=>p.campagne_id===a.campagne_id && p.periode===per) || null;
 }
+// TKM d'un achat : celui enregistré ; à défaut, le TKM déjà connu pour la même ORIGINE et la même USINE de destination
+// (constaté sur les livraisons pesées : un seul TKM par couple origine/usine). Le SAIGIC ne donne pas le TKM dans la liste des connaissements,
+// il n'arrive qu'avec la pesée (valeur réelle, qui remplace alors celle-ci). Aucune écriture en base : c'est un calcul.
+let _tkmIdx = null, _tkmIdxT = 0, _tkmIdxN = -1;
+function tkmNorm(x){ return String(x||'').trim().toUpperCase(); }
+function tkmIndex(){
+  const L = state.achats||[], now = Date.now();
+  if (_tkmIdx && _tkmIdxN===L.length && now-_tkmIdxT<5000) return _tkmIdx;
+  const couple = {}, origine = {};
+  L.forEach(a=>{
+    const t = Number(a.tkm)||0;
+    if (a.producteur_id || !(t>0) || !String(a.code_pesee||'').trim() || !String(a.lieu_origine||'').trim()) return;
+    const o = tkmNorm(a.lieu_origine), u = tkmNorm(a.usine_dechargement);
+    if (u){ const k = o+'|'+u; (couple[k] = couple[k]||{})[t] = ((couple[k]||{})[t]||0)+1; }
+    (origine[o] = origine[o]||{})[t] = ((origine[o]||{})[t]||0)+1;
+  });
+  _tkmIdx = { couple, origine }; _tkmIdxT = now; _tkmIdxN = L.length;
+  return _tkmIdx;
+}
+function tkmDeduit(a){
+  if (!a || a.producteur_id || !String(a.lieu_origine||'').trim()) return 0;
+  const ix = tkmIndex(), o = tkmNorm(a.lieu_origine);
+  let u = tkmNorm(a.usine_dechargement);
+  if (!u){ const v = (state.connNouveaux||[]).find(x=>String(x.code_connaissement||'').toUpperCase()===String(a.connaissement||'').toUpperCase()); u = tkmNorm(v && v.mag_dest); }
+  if (u){
+    const c = ix.couple[o+'|'+u];
+    if (c){ const best = Object.keys(c).sort((x,y)=>c[y]-c[x])[0]; return Number(best)||0; }
+  }
+  if (!u){ const c = ix.origine[o]; if (c && Object.keys(c).length===1) return Number(Object.keys(c)[0])||0; }   // usine inconnue : seulement si l'origine n'a qu'un TKM
+  return 0;
+}
+function tkmDe(a){ const t = Number(a && a.tkm)||0; return t>0 ? t : tkmDeduit(a); }
+function tkmEstDeduit(a){ return !(Number(a && a.tkm)>0) && tkmDeduit(a)>0; }
 // Cout de transport REEL d'un achat : toujours sur le poids net PAYE a l'usine (jamais le poids
 // declare du connaissement, qui n'est qu'une estimation avant pesee -- c'est d'ailleurs pour ca que
 // le document imprime l'appelle lui-meme "theorique") x le TKM de la cooperative concernee.
 function calcCoutTransport(a){
-  const poids = Number(a.poids_net_produit)||0, tkm = Number(a.tkm)||0;
+  const poids = Number(a.poids_net_produit)||0, tkm = tkmDe(a);
   if (!(poids>0) || !(tkm>0)) return null;
   return Math.round(poids*tkm);
 }
@@ -40847,7 +40880,7 @@ function calcMontantPaiement(a){
   if (poids<=0) return null;
   const par = parametresPaiementPour(a);
   const prixEntreeUsine = Number(par && par.prix_entree_usine)||0;
-  const tkm = Number(a.tkm)||0;
+  const tkm = tkmDe(a);
   const commission = Number(a.commission)||0;
   const tauxBicInitial = Number(par && par.taux_bic)||0;
   const bs = bicStatut(a);
@@ -40896,7 +40929,7 @@ function blocPrixCacaoObc(a, dl){
   return sepr
     + dl('Prix bord champ (connaissement brousse)', f(pbc,'FCFA/kg'))
     + dl('Prix d\'entrée usine (bordereau)', f(Number(par && par.prix_entree_usine)||0,'FCFA/kg'))
-    + dl('TKM', f(Number(a.tkm)||0,'FCFA/kg'))
+    + dl('TKM', f(tkmDe(a),'FCFA/kg')+(tkmEstDeduit(a) ? ' <span class="vide">(d\'après l\'origine et l\'usine)</span>' : ''))
     + (Number(a.commission)>0 ? dl('Commission', fmtNum(a.commission)+' FCFA/kg') : '')
     + dl('Retenue BIC', (m && m.tauxBic>0) ? fmtNum(m.tauxBic)+' FCFA/kg · '+fmtNum(m.retenueBic)+' FCFA' : vide('Aucune'))
     + dl('Montant du cacao selon OBC', (m && m.montant!==null) ? '<b>'+fmtNum(m.montant)+' FCFA</b> <span class="vide">(avant retenue revolving)</span>' : vide(m ? (m.manque==='prix' ? 'Prix d\'entrée usine à renseigner' : 'TKM à compléter') : 'En attente de la pesée'));
@@ -42038,7 +42071,7 @@ async function construireRapportLivraisons(){
   livraisons.forEach((a,i)=>{
     const r = prem + i, coop = coopById(a.cooperative_id), info = prefInfoCoop(a.cooperative_id), site = rlSite(a);
     const par = parametresPaiementPour(a), prix = par && Number(par.prix_entree_usine)>0 ? Number(par.prix_entree_usine) : 1300;
-    const brut = num(a.poids_brut_accepte), net = num(a.poids_net_produit), tkm = num(a.tkm), t = String(a.type_cacao||'').trim();
+    const brut = num(a.poids_brut_accepte), net = num(a.poids_net_produit), tkm = num(tkmDe(a)), t = String(a.type_cacao||'').trim();
     const comA = Number(a.commission)||0, comB = Number(info.commission_kg)||0;
     const set = (L,v)=>{ ws.getCell(L+r).value = v; };
     set('A', dateExcel(rlDateChargement(a))||null); set('B', info.fournisseur_principal||''); set('C', coop?coop.nom:''); set('D', a.immat_vehicule||''); set('E', a.connaissement||'');
@@ -42178,8 +42211,8 @@ function detailAchatHtml(a, etat){
     + dl('Départ', a.lieu_origine ? esc(a.lieu_origine) : '')
     + dl('Usine', a.usine_dechargement ? esc(usineLibelle(a.usine_dechargement)) : '')
     + dl('Distance', a.distance_km ? fmtNum(a.distance_km)+' km' : '')
-    + dl('TKM', a.tkm ? fmtNum(a.tkm) : '')
-    + (function(){ const ct = calcCoutTransport(a); return dl('Coût de transport', ct!=null ? fmtNum(ct)+' FCFA' : (a.tkm ? '<span class="vide">En attente du poids net payé</span>' : '')); })();
+    + dl('TKM', tkmDe(a) ? fmtNum(tkmDe(a))+(tkmEstDeduit(a) ? ' <span class="vide">(d\'après l\'origine et l\'usine ; la pesée du Conseil donnera le réel)</span>' : '') : '')
+    + (function(){ const ct = calcCoutTransport(a); return dl('Coût de transport', ct!=null ? fmtNum(ct)+' FCFA' : (tkmDe(a) ? '<span class="vide">En attente du poids net payé</span>' : '')); })();
   const lignePesee = (lbl, decl, usine, unite, diff)=>{
     const f = v=> v>0 ? fmtNum(v) : '<span class="vide">—</span>';
     const d = (decl>0 && usine>0) ? '<span class="ecart '+(usine-decl<0?'neg':usine-decl>0?'pos':'')+'">'+fmtEcartAchat(usine-decl)+'</span>' : '<span class="vide">—</span>';
@@ -42324,7 +42357,7 @@ function obcLot(a){
       matricule_ccc: prod ? (prod.matricule_ccc||'') : '', code: prod ? (prod.code||'') : '', localite: (prod && prod.village_district) || coop.ville || pdVal(a,'Localité') || '', pca: !!pca, chauffeur: !pca && !!chauffeur, fictif: !pca && !chauffeur && !prod },
     connaissement: { numero: a.connaissement||'', date: dateFr(a.date)||'', commodite: 'CACAO', type_commodite: certif ? 'CERTIFICATION' : 'CONVENTIONNEL', certification: certif,
       sacs_declares: Number(a.nombre_sacs)||0, poids_brut_declare: brutDecl, poids_net_declare: Number(a.quantite_kg)||0,
-      origine: a.lieu_origine || pdVal(a,'Departement') || ''   /* l'origine du connaissement SAIGIC (BONON), pas le département (BOUAFLE) : c'est sur elle que le TKM est calculé */, tkm: Number(a.tkm)||0, destination: (pdVal(a,'Destination') || (site && site.ville) || '').toUpperCase(),
+      origine: a.lieu_origine || pdVal(a,'Departement') || ''   /* l'origine du connaissement SAIGIC (BONON), pas le département (BOUAFLE) : c'est sur elle que le TKM est calculé */, tkm: tkmDe(a), destination: (pdVal(a,'Destination') || (site && site.ville) || '').toUpperCase(),
       usine_code: String((site && site.code) || a.usine_dechargement || '').toUpperCase(), usine_nom: site ? site.nom : '', responsable_suv: String(a.obc_responsable_suv||'').toUpperCase(), usines_toutes: (state.sitesUsinage||[]).filter(u=>u.code && String(u.nom||'').trim()).map(u=>({ code: String(u.code).toUpperCase(), nom: String(u.nom).trim().toUpperCase() })), prix_bord_champ: Number(par.prix_bord_champ)||0,
       detail_arbitraire: { date_achat: (function(){ const m = String(a.date||'').match(/^(\d{4})-(\d{2})-(\d{2})$/); if (!m) return ''; const d = new Date(Date.UTC(+m[1], +m[2]-1, +m[3]-1)); return String(d.getUTCDate()).padStart(2,'0')+'/'+String(d.getUTCMonth()+1).padStart(2,'0')+'/'+d.getUTCFullYear(); })(), numero_recu: '001', sacs: 1, poids_net: 56 } },
     pesee: { code: pdVal(a,'Code Pesee')||a.code_pesee||'', date: (pdDate(a,'Date P2')||pdDate(a,'Date P1')||{}).jour || dateFr(a.date)||'',
@@ -42333,10 +42366,10 @@ function obcLot(a){
       tare_sacs: pdNum(a,'Tare Emb')||0, refaction: pdNum(a,'PdsRefac')||0, classement: obcGrade(pdVal(a,'Grade')||a.pesee_grade), poids_net_paye_attendu: Number(a.poids_net_produit)||0,
       qualite: OBC_QUALITE.map(([cle, rub])=>({ rubrique: rub, valeur: pdNum(a, cle) })).filter(q=>q.valeur!=null) },
     // Bordereau : ce qu'OBC demande à la main ; le net attendu sert au robot pour vérifier le calcul d'OBC avant d'enregistrer.
-    bordereau: (function(){ const m = calcMontantPaiement(a) || {}; const net = Number(a.poids_net_produit)||0; const rev = revolvingPourBordereau(a, ((Number(m.prixEntreeUsine)||0) - (Number(m.tauxBic)||0) + (Number(a.commission)||0) + (Number(a.tkm)||0)) * net);
+    bordereau: (function(){ const m = calcMontantPaiement(a) || {}; const net = Number(a.poids_net_produit)||0; const rev = revolvingPourBordereau(a, ((Number(m.prixEntreeUsine)||0) - (Number(m.tauxBic)||0) + (Number(a.commission)||0) + tkmDe(a)) * net);
       return { numero: String(a.connaissement||'').replace(/^(\S+?-\d{4})-\d+-(\d+)$/, '$1-$2'), date: dateFr(a.date)||'', pu_commodite: Number(m.prixEntreeUsine)||0, pu_bic: Number(m.tauxBic)||0,
-        pu_revolving: net>0 ? Number((rev/net).toPrecision(15)) : 0, montant_revolving: rev, pu_commission: Number(a.commission)||0, pu_transport: Number(a.tkm)||0,
-        net_attendu: net>0 ? Math.round(((Number(m.prixEntreeUsine)||0) + (Number(a.tkm)||0) + (Number(a.commission)||0)) * net * 100 - (Number(m.tauxBic)||0) * net * 100) / 100 - rev : null }; })(),
+        pu_revolving: net>0 ? Number((rev/net).toPrecision(15)) : 0, montant_revolving: rev, pu_commission: Number(a.commission)||0, pu_transport: tkmDe(a),
+        net_attendu: net>0 ? Math.round(((Number(m.prixEntreeUsine)||0) + tkmDe(a) + (Number(a.commission)||0)) * net * 100 - (Number(m.tauxBic)||0) * net * 100) / 100 - rev : null }; })(),
   };
 }
 function obcManques(l){
@@ -42709,7 +42742,7 @@ function bordereauReceptionData(a){
   const m = calcMontantPaiement(a) || {};
   const netPaye = Number(a.poids_net_produit)||0, netLivre = Number(a.poids_brut_accepte)||0;
   const brut = pdNum(a,'PdsBrute'), tareSacs = pdNum(a,'Tare Emb');
-  const prix = Number(m.prixEntreeUsine)||0, tkm = Number(a.tkm)||0, tauxBic = Number(m.tauxBic)||0, commission = Number(a.commission)||0;
+  const prix = Number(m.prixEntreeUsine)||0, tkm = tkmDe(a), tauxBic = Number(m.tauxBic)||0, commission = Number(a.commission)||0;
   const montantBrut = netPaye*prix, retBic = tauxBic*netPaye, transport = tkm*netPaye, comm = commission*netPaye;
   const revolving = revolvingPourBordereau(a, montantBrut - retBic + comm + transport);
   const avanceTotale = revolving>0 && revolving===Math.round(montantBrut - retBic + comm + transport);   // l'avance revolving retient toute la valeur du camion
