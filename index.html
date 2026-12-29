@@ -6533,7 +6533,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-29-1040';
+const APP_VERSION = '2026-12-29-1041';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -41690,6 +41690,8 @@ async function enregistrerReceptionUsine(){
   }
   const data = { date: dateLivraison || a.date, poids_net_produit: poidsNet, nombre_sacs_accepte: sacs || null };
   if (poidsLivre>0) data.poids_brut_accepte = poidsLivre;      // le poids livre deja saisi n'est jamais efface
+  // Pesée saisie à la main d'après le ticket (le Conseil n'a pas encore envoyé ses données) : on garde ce poids pour le comparer à celui du Conseil (tolérance 1 kg, sinon alerte « à contester »).
+  if (!String(a.code_pesee||'').trim()) data.poids_net_ticket = poidsNet;
   const avant = {}; Object.keys(data).forEach(k=>{ avant[k] = a[k]; });
   Object.assign(a, data);
   // Seulement les champs modifies (+ id pour cibler la ligne) : jamais tout l'objet, pour qu'un champ
@@ -45217,6 +45219,43 @@ function saigicPesVue(v){
 }
 function saigicPesMinutes(t){ return t ? Math.round((Date.now()-new Date(t).getTime())/60000) : null; }
 function saigicPesConn(code){ const a = (state.achats||[]).find(x=>!x.producteur_id && x.code_pesee===code); return (a && a.connaissement) || ''; }
+// Règle de Nabi : un écart de 1 kg ou moins entre le ticket de pesée et le poids du Conseil est toléré (arrondi) ; au-delà, on conteste.
+const SAIGIC_PES_TOL = 1;
+// Poids du ticket : celui saisi dans cet écran, sinon celui saisi à la main à la réception (achats.poids_net_ticket, gardé avant que le Conseil envoie ses données).
+function saigicPesTicketKg(r){
+  if (r && r.ticket_kg!=null && r.ticket_kg!=='') return Number(r.ticket_kg);
+  const a = r && (state.achats||[]).find(x=>!x.producteur_id && x.code_pesee===r.code_pesee);
+  return a && a.poids_net_ticket!=null && a.poids_net_ticket!=='' ? Number(a.poids_net_ticket) : null;
+}
+// Livraisons dont le poids du Conseil (SAIGIC) diffère de plus de 1 kg du ticket saisi à la main : à contester sur la plateforme du Conseil.
+// L'alerte disparaît quand le Conseil corrige (écart <= 1 kg) ou quand Nabi la marque comme vue (elle revient si le poids du Conseil change encore).
+function ecartsTicketAContester(){
+  return (state.achats||[]).filter(a=>!a.producteur_id && !a.refoulee && String(a.code_pesee||'').trim() && a.poids_net_ticket!=null && a.poids_net_ticket!=='' && Number(a.poids_net_produit)>0)
+    .map(a=>{ const ticket = Number(a.poids_net_ticket), conseil = Number(a.poids_net_produit); return { a, ticket, conseil, ecart: ticket-conseil }; })
+    .filter(x=>Math.abs(x.ecart)>SAIGIC_PES_TOL && !(x.a.ecart_ticket_vu_kg!=null && Number(x.a.ecart_ticket_vu_kg)===x.conseil))
+    .sort((x,y)=>String(y.a.date||'').localeCompare(String(x.a.date||'')));
+}
+async function ecartTicketVu(achatId){
+  const a = (state.achats||[]).find(x=>x.id===achatId); if (!a) return;
+  const { error } = await supabaseClient.from('achats').update({ ecart_ticket_vu_kg: Number(a.poids_net_produit) }).eq('id', a.id);
+  if (error){ showToast('Non enregistré : '+error.message, 'error'); return; }
+  a.ecart_ticket_vu_kg = Number(a.poids_net_produit); render();
+}
+function ecartsTicketHtml(){
+  const L = ecartsTicketAContester(); if (!L.length) return '';
+  const lignes = L.map(x=>{
+    const a = x.a, fige = (typeof aPayerFige==='function') ? aPayerFige(a.id) : null, m = calcMontantPaiement(a);
+    const diff = fige!=null && m && m.montant!=null ? Math.round(m.montant - fige) : null;
+    return '<tr><td><b>'+esc(a.code_pesee)+'</b><br><span class="hint">'+esc(a.connaissement||'')+'</span></td><td>'+esc(((coopById(a.cooperative_id)||{}).nom)||a.fournisseur_saigic||'')+'</td>'
+      + '<td style="text-align:right">'+fmtNum(x.ticket)+'</td><td style="text-align:right">'+fmtNum(x.conseil)+'</td>'
+      + '<td style="text-align:right;font-weight:700;color:#b42318">'+(x.ecart>0?'+':'')+fmtNum(x.ecart)+'</td>'
+      + '<td>'+(diff!=null ? (diff===0 ? 'même montant' : 'déjà payé '+fmtNum(fige)+' F, avec le poids du Conseil : '+fmtNum(Math.round(m.montant))+' F ('+(diff>0?'+':'')+fmtNum(diff)+' F)') : (paiementsDeAchat(a.id).length ? 'déjà payé' : 'pas encore payé'))+'</td>'
+      + '<td><button class="btn btn-compact" onclick="ecartTicketVu(\''+escJs(a.id)+'\')" title="Tu as vu l\'écart (contesté ou accepté). L\'alerte revient si le poids du Conseil change encore.">Écart vu</button></td></tr>';
+  }).join('');
+  return '<div style="background:#fdecea;color:#B3261E;border:1px solid #B3261E;border-radius:8px;padding:8px 12px;margin-bottom:12px"><b>⚠ '+L.length+' livraison'+(L.length>1?'s':'')+' : le poids du Conseil diffère de plus de '+SAIGIC_PES_TOL+' kg du ticket de pesée — à contester sur la plateforme du Conseil</b>'
+    + '<div style="overflow:auto;background:#fff;border-radius:6px;margin-top:6px;color:#222"><table class="tbl-fiches" style="width:100%"><thead><tr><th>Pesée / connaissement</th><th>Coopérative</th><th>Ticket (kg)</th><th>Conseil (kg)</th><th>Écart</th><th>Paiement</th><th></th></tr></thead><tbody>'+lignes+'</tbody></table></div>'
+    + '<div class="hint" style="margin-top:4px;color:#7a1f18">Un écart de '+SAIGIC_PES_TOL+' kg ou moins est accepté sans alerte (ORIGEN garde alors le poids du Conseil).</div></div>';
+}
 function saigicPesDonnees(){
   const pl = saigicPesP(), q = declAliasCle(pl.q||'');
   return saigicPesVue(pl.vue).filter(r=>!q || declAliasCle([r.code_pesee,r.connaissement||saigicPesConn(r.code_pesee),r.fournisseur].join(' ')).indexOf(q)>=0)
@@ -45232,7 +45271,7 @@ function saigicPesEtatLib(r){
   return '<span class="badge neutral">sans statut</span>';
 }
 function saigicPesCommDefaut(r){
-  const tk = r.ticket_kg!=null && r.ticket_kg!=='' ? Number(r.ticket_kg) : null, kg = Number(r.poids_net_kg)||0;
+  const tk = saigicPesTicketKg(r), kg = Number(r.poids_net_kg)||0;
   if (tk==null) return 'Le poids net du ticket de pesée diffère du poids net enregistré au SAIGIC ('+fmtNum(kg)+' kg). Merci de vérifier et de corriger selon le ticket.';
   return 'Poids net du ticket de pesée : '+fmtNum(tk)+' kg ; poids net enregistré au SAIGIC : '+fmtNum(kg)+' kg (écart '+(tk-kg>0?'+':'')+fmtNum(tk-kg)+' kg). Merci de corriger selon le ticket.';
 }
@@ -45250,6 +45289,7 @@ function renderSaigicPesTab(){
     + (rb && rb.essai!==false ? '<br>🧪 <b>Essai à blanc</b> : il ouvre la fenêtre de validation et la ferme, sans cliquer « Valider ». Isaiah se bascule en mode réel dans son panneau.' : (rb ? '<br>⚠ <b>Mode réel</b> : Isaiah applique vraiment ce que tu coches.' : ''))
     + (rb && rb.message ? '<br><span class="hint">'+esc(rb.message)+'</span>' : '')+'</div>';
   if (state.saigicPesErreur) h += '<div class="ls-vide bad" style="margin-bottom:12px">Lecture impossible : '+esc(state.saigicPesErreur)+'</div>';
+  h += ecartsTicketHtml();
   h += '<div class="ls-kpis">'
     + tuile(nS?'warn':'ok','À valider (sans statut)',fmtNum(nS),nS?fmtNum(kg('sans'))+' kg':'rien en attente','sans')
     + tuile(nD?'warn':'','Demandées au robot',fmtNum(nD),nD?'exécutées à son prochain passage':'aucune','demandees')
@@ -45262,8 +45302,8 @@ function renderSaigicPesTab(){
   if (pl.vue==='adeclarer') h += '<div class="ls-vide" style="margin-bottom:10px;text-align:left">📮 <b>Déclaration des achats brousse</b> : ORIGEN affiche déjà ici les pesées approuvées mais pas encore déclarées. Le bouton de déclaration sur le SAIGIC (« Déclaration des achats brousse ») sera branché après le test de la validation.</div>';
   const lignes = L.map(r=>{
     const code = r.code_pesee, libre = !r.statut_saigic && !saigicPesEnAttente(r);
-    const tk = r.ticket_kg!=null && r.ticket_kg!=='' ? Number(r.ticket_kg) : null, kgs = Number(r.poids_net_kg)||0, ec = tk!=null ? tk-kgs : null;
-    const ch = pl.choix[code] || (ec!=null && Math.abs(ec)>0.5 ? 'contester' : (ec!=null ? 'approuver' : ''));
+    const tk = saigicPesTicketKg(r), kgs = Number(r.poids_net_kg)||0, ec = tk!=null ? tk-kgs : null;
+    const ch = pl.choix[code] || (ec!=null && Math.abs(ec)>SAIGIC_PES_TOL ? 'contester' : (ec!=null ? 'approuver' : ''));
     const attente = r.ordre_statut==='demande';
     return '<tr'+(attente?' style="background:#fff8e6"':'')+'>'
       + '<td>'+(libre?'<input type="checkbox" '+(pl.coches[code]?'checked':'')+' onchange="saigicPesCoche(\''+escJs(code)+'\',this.checked)">':(attente?'<button class="btn btn-compact" onclick="saigicPesAnnuler(\''+escJs(code)+'\')" title="Retire la demande : le robot ne l\'exécutera pas">Annuler</button>':''))+'</td>'
@@ -45271,7 +45311,7 @@ function renderSaigicPesTab(){
       + '<td>'+esc(r.date_p2||'')+'</td><td>'+esc(r.fournisseur||'')+'</td>'
       + '<td style="text-align:right">'+fmtNum(kgs)+'</td>'
       + '<td>'+(libre?'<input type="number" step="1" style="width:120px;padding:6px 8px;border:1px solid var(--border);border-radius:6px;font:inherit" value="'+(tk!=null?tk:'')+'" placeholder="kg ticket" onchange="saigicPesTicket(\''+escJs(code)+'\',this.value)">':(tk!=null?fmtNum(tk):''))+'</td>'
-      + '<td style="text-align:right;font-weight:700;color:'+(ec==null?'#999':(Math.abs(ec)>0.5?'#b42318':'#067647'))+'">'+(ec==null?'—':(ec>0?'+':'')+fmtNum(ec))+'</td>'
+      + '<td style="text-align:right;font-weight:700;color:'+(ec==null?'#999':(Math.abs(ec)>SAIGIC_PES_TOL?'#b42318':'#067647'))+'">'+(ec==null?'—':(ec>0?'+':'')+fmtNum(ec))+'</td>'
       + '<td>'+(libre?'<select style="padding:6px 8px;border:1px solid var(--border);border-radius:6px;font:inherit" onchange="saigicPesChoix(\''+escJs(code)+'\',this.value)"><option value="">—</option><option value="approuver" '+(ch==='approuver'?'selected':'')+'>Approuver</option><option value="contester" '+(ch==='contester'?'selected':'')+'>Contester</option></select>':'')+'</td>'
       + '<td>'+(libre && ch==='contester' ? '<input type="text" style="width:100%;min-width:260px;padding:6px 8px;border:1px solid var(--border);border-radius:6px;font:inherit" value="'+esc(pl.comm[code]!=null?pl.comm[code]:saigicPesCommDefaut(r))+'" onchange="saigicPesComm(\''+escJs(code)+'\',this.value)">' : '')+'</td>'
       + '<td>'+saigicPesEtatLib(r)+'</td><td>'+(r.declare_saigic?'<span class="badge ok">Oui</span>':'')+'</td></tr>';
@@ -45311,11 +45351,11 @@ async function saigicPesDemander(){
   const ordres = [], manques = [];
   for (const code of codes){
     const r = (state.saigicPes||[]).find(x=>x.code_pesee===code); if (!r || r.statut_saigic || saigicPesEnAttente(r)) continue;
-    const tk = r.ticket_kg!=null && r.ticket_kg!=='' ? Number(r.ticket_kg) : null, kg = Number(r.poids_net_kg)||0, ec = tk!=null ? tk-kg : null;
-    const ch = pl.choix[code] || (ec!=null && Math.abs(ec)>0.5 ? 'contester' : (ec!=null ? 'approuver' : ''));
+    const tk = saigicPesTicketKg(r), kg = Number(r.poids_net_kg)||0, ec = tk!=null ? tk-kg : null;
+    const ch = pl.choix[code] || (ec!=null && Math.abs(ec)>SAIGIC_PES_TOL ? 'contester' : (ec!=null ? 'approuver' : ''));
     if (!ch){ manques.push(code+' : choisis Approuver ou Contester'); continue; }
-    if (ch==='contester' && tk!=null && Math.abs(ec)<=0.5){ manques.push(code+' : le poids du ticket est identique à celui du SAIGIC, contester n\'est pas cohérent'); continue; }
-    if (ch==='approuver' && ec!=null && Math.abs(ec)>0.5){ manques.push(code+' : le poids du ticket diffère de '+fmtNum(ec)+' kg, approuver n\'est pas cohérent'); continue; }
+    if (ch==='contester' && tk!=null && Math.abs(ec)<=SAIGIC_PES_TOL){ manques.push(code+' : le poids du ticket est identique à celui du SAIGIC, contester n\'est pas cohérent'); continue; }
+    if (ch==='approuver' && ec!=null && Math.abs(ec)>SAIGIC_PES_TOL){ manques.push(code+' : le poids du ticket diffère de '+fmtNum(ec)+' kg, approuver n\'est pas cohérent'); continue; }
     ordres.push({ code, ch, comm: ch==='contester' ? String(pl.comm[code]!=null ? pl.comm[code] : saigicPesCommDefaut(r)).trim() : '', kg });
   }
   if (manques.length){ showToast(manques.slice(0,3).join(' · ')+(manques.length>3?' …':''), 'error'); return; }
@@ -47360,7 +47400,7 @@ function _renderBrut(){
           + '<div class="aide">Poids net constaté à l\'arrivée à l\'usine.</div></div>'
         + '<div class="rec-champ obligatoire"><label for="fp_poids_net">Poids net payé (final) <b class="req">obligatoire</b></label>'
           + '<div class="rec-input"><input type="number" id="fp_poids_net" name="fp_poids_net" step="0.1" min="0" inputmode="decimal" placeholder="0" value="'+esc(a.poids_net_produit||'')+'" oninput="majApercuReception(\''+a.id+'\')"><span class="unite">kg</span></div>'
-          + '<div class="aide">Poids pesé à l\'usine après analyse qualité et réfaction éventuelle. C\'est la base du paiement et de la prime de certification.</div>'
+          + '<div class="aide">Poids pesé à l\'usine après analyse qualité et réfaction éventuelle. C\'est la base du paiement et de la prime de certification.'+(String(a.code_pesee||'').trim() ? '' : ' Saisi d\'après le ticket : quand le Conseil enverra ses données, ORIGEN comparera les deux poids (1 kg ou moins : rien à faire ; plus : alerte pour contester).')+'</div>'
           + '<div class="rec-erreur" id="rec-erreur" role="alert"></div></div>'
         + '</section></div>'
         // ---- resultat en direct ----
