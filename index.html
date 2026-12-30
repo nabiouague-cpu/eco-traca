@@ -6533,7 +6533,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-30-1048';
+const APP_VERSION = '2026-12-30-1056';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -21041,12 +21041,6 @@ function rdueRapportDe(lots0){
     sacs: cams.reduce((s,c)=>{ const tot = Number(c.a.nombre_sacs_accepte)||0; const b = brutDe(c); return s + (b>0 ? Math.round(tot*(netDe(c)/b)) : tot); },0),
     kg:lots.reduce((s,o)=>s+o.kg,0), manque:lots.filter(o=>courtSuv[o.l.id]!=null ? courtSuv[o.l.id]>0 : o.P.manque>0).length };
 }
-// Poids net du camion consommé par les lots du dossier (sa part si le camion est partagé avec un autre dossier, sinon son poids net).
-function rdueNetCamionDossier(R, cam){
-  const k = cam.a.id||cam.a.connaissement, kg = R.camKg && R.camKg[k];
-  if (R.camAv && R.camAv[k]!=null) return kg;
-  return (kg!=null && kg < cam.net) ? kg : cam.net;
-}
 function rdueRapport(){
   const S = rdueSelection();
   return Object.assign({ S }, rdueRapportDe(S.coches));
@@ -21679,7 +21673,7 @@ async function rdueTelechargerTout(client, formatFiche, saisieFaite){
         for (const cam of camsCoop){
           const code = cam.a.connaissement; if (!code || cns.indexOf(liasseCnNorm(code))<0) continue;
           try{
-            const g = await ocConstruireFicheCargill(c.id, code, { act:rdueEstAct(client), kgMax:rdueNetCamionDossier(R, cam) });
+            const g = await ocConstruireFicheCargill(c.id, code, { act:rdueEstAct(client) });
             const kFic = liasseCnNorm(code);
             const liasseCorrespondante = (parCnLia[kFic]||[])[0];
             let base;
@@ -26017,21 +26011,9 @@ function ocReattribNote(r){
   return 'producteurs écartés par Cargill : '+r.nRetirees+' ligne(s), '+Math.round(r.kgRetires)+' kg retirés, '+Math.round(r.kgRemplaces)+' kg confiés à des producteurs validés de la même coopérative'+(r.manqueKg>0 ? ', '+Math.round(r.manqueKg)+' kg SANS producteur validé disponible (absents de la fiche)' : '');
 }
 // Fiche d'UN camion (un connaissement) : opts.act = modèle ACT.
-// Plafonne les lignes d'un camion à kgMax (la part du camion consommée par les lots du dossier, ou son poids net) : jamais à la hausse.
-// Chaque ligne baisse au même taux ; les kg sont entiers et leur somme vaut exactement kgMax (plus forts restes) ; sacs au prorata ; une ligne tombée à 0 est retirée.
-// Un camion à cheval sur deux dossiers est ainsi réparti entre eux sans que le même volume soit tracé deux fois.
-function ocCargillPlafonnerLignes(lignes, kgMax){
-  const tot = lignes.reduce((t,l)=>t+(Number(l.kg)||0), 0), cap = Math.floor(Number(kgMax)||0);
-  if (!(cap>0) || tot<=cap) return lignes;
-  const f = cap/tot, parts = lignes.map(l=>{ const x = (Number(l.kg)||0)*f; return { l, base:Math.floor(x), reste:x-Math.floor(x) }; });
-  let manque = cap - parts.reduce((t,p)=>t+p.base, 0);
-  parts.slice().sort((x,y)=>y.reste-x.reste).forEach(p=>{ if (manque>0){ p.base++; manque--; } });
-  return parts.filter(p=>p.base>0).map(p=>Object.assign({}, p.l, { kg:p.base, sacs:p.l.sacs>0 ? Math.max(1, Math.round(p.l.sacs*p.base/(Number(p.l.kg)||1))) : p.l.sacs }));
-}
 async function ocConstruireFicheCargill(coopId, code, opts){
   let lignes = ocCargillLignesCamion(coopId, code);
   if (!lignes.length) throw new Error("ce connaissement n'est pas encore tracé : rien à mettre au format Cargill");
-  if (opts && opts.kgMax>0) lignes = ocCargillPlafonnerLignes(lignes, opts.kgMax);   // dossier : jamais plus que la part consommée par ses lots (v1051)
   const E = await ocCargillEligibilite(lignes, 'CN:'+code); lignes = E.lignes;
   if (!lignes.length) throw new Error('tous les producteurs de ce camion sont écartés par Cargill et aucun producteur validé ne peut les remplacer');
   const cam = ocCargillCamion(coopId, code);
