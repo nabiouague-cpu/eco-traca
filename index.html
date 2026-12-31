@@ -6533,7 +6533,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-30-1205';
+const APP_VERSION = '2026-12-31-1000';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -25688,6 +25688,9 @@ function ocCargillEstCamion(coopId, code){
 // Pour une nouvelle période, tant que son n° n'est pas renseigné ici, le champ reste vide dans le fichier.
 const CARGILL_CONTRATS = { JM:'7700082394', OD:'7700084051' };
 const CARGILL_PERIODE_EN_COURS = 'OD';
+// Contrat Cargill d'ACT inscrit sur les fiches ACT (celui des fichiers envoyés le 22/12 pour les BL MEDUKF129861 et MEDUKF129879, OT SP-0002/SP-0003). A METTRE A JOUR pour un nouveau contrat d'ACT
+// (ou le saisir dans state.cargillSaisie.contratAct). Case vide dans le modèle = « 0 » dans l'onglet « Delivery Ingestion », d'où ce contrat par défaut.
+const CARGILL_CONTRAT_ACT = '7700076769-05';
 function ocCargillContrat(){ const sai = state.cargillSaisie; if (sai && sai.contrat!==undefined && sai.contrat!==null) return sai.contrat ? { reference:sai.contrat } : null; const ref = CARGILL_CONTRATS[CARGILL_PERIODE_EN_COURS]; return ref ? { reference:ref } : null; }
 function ocCargillMatiere(contrat){
   const t = String((contrat && contrat.type_cacao) || 'RA').toUpperCase();
@@ -25707,41 +25710,67 @@ function ocCargillLignesCamion(coopId, code){
 // Remplit le modèle Cargill (EUDR Delivery Template) : o.lignes = [{date, farmer, farm, kg}], o.bl = n° de Bill of Lading / Way Bill (connaissement du camion ou BL maritime),
 // o.dateBl = date ISO (sinon la cellule reste vide). o.act = modèle ACT (fournisseur « ACT », dernière version reçue d'ACT le 17/12/2026) : le n° de contrat Cargill reste alors vide
 // (celui d'ECORIGINE n'est pas celui d'ACT).
+// Modèle ACT « EUDR Delivery Template IVC - ACT » reçu d'ACT le 31/12/2026 (remplace celui du 17/12) : « Plot ID » à la place de « Farm ID », champ « Bean Type » (F11), matière en F12 (description SAP),
+// BL en F13, date du BL en F14, campagne en F15 ; en-tête du tableau ligne 18, premier producteur ligne 19 ; capacité 4 723 lignes. Onglet « Delivery Data » = xl/worksheets/sheet3.xml.
+// Matière : mêmes codes SAP qu'avant (RA SEG EUDR = S05 vrac pour le Main Crop, « RA SEG BLK » pour le Mid Crop) ; Main Crop d'octobre à mars, Mid Crop d'avril à septembre selon la date du BL.
+const CARGILL_ACT_MATIERES = {
+  'RA SEG EUDR':   { main:['CBN MAIN CI S05 BLK EUDR','Main Crop Bulk',100192515], mid:['CBN MID CI RA SEG BLK EUDR','Mid Crop Bulk',110044607] },
+  'FT SEG EUDR':   { main:['CBN MAIN CI S01 BLK EUDR','Main Crop Bulk',100192513], mid:['CBN MID CI FT SEG BLK EUDR','Mid Crop Bulk',130155924] },
+  'Standard EUDR': { main:['CBN MAIN CI BLK EUDR','Main Crop Bulk',100192560],     mid:['CBN MID CI CONV BLK EUDR','Mid Crop Bulk',110044580] }
+};
+function ocCargillActMatiere(contrat, dateIso){
+  const m = CARGILL_ACT_MATIERES[ocCargillMatiere(contrat)], mois = Number(String(dateIso||'').slice(5,7));
+  const main = !mois || mois>=10 || mois<=3, x = main ? m.main : m.mid;
+  return { description:x[0], bean:x[1], sap:x[2] };
+}
 async function ocCargillClasseur(o){
   if (!o.act) return ocCargillClasseurV2(o);   // 29/12/2026 : fiche de lot Cargill v2 pour les coopératives qui livrent à Cargill ; ACT garde son modèle ci-dessous
   if (typeof JSZip === 'undefined') throw new Error("La bibliothèque de compression n'a pas pu se charger (connexion internet requise).");
-  const lignes = o.lignes, act = !!o.act, contrat = act ? null : ocCargillContrat();
+  const lignes = o.lignes, contrat = null, contratAct = String((state.cargillSaisie && state.cargillSaisie.contratAct) || CARGILL_CONTRAT_ACT || '').trim();   // contrat d'ACT, pas celui d'ECORIGINE
   if (!lignes.length) throw new Error('aucune ligne producteur');
+  if (lignes.length>4723) throw new Error('trop de lignes pour le modèle ACT (4 723 maximum)');
   const dateRef = String(o.dateBl || lignes[lignes.length-1].date).slice(0,10);
-  const fic = act ? 'modele-cargill-eudr-act.xlsx' : 'modele-cargill-eudr.xlsx';
-  const rep = await fetch(fic+'?v='+encodeURIComponent(APP_VERSION));
-  if (!rep.ok) throw new Error('modèle Cargill introuvable (fichier '+fic+')');
+  const mat = ocCargillActMatiere(contrat, dateRef), saison = ocCargillCampagne(dateRef);
+  const rep = await fetch('modele-cargill-eudr-act.xlsx?v='+encodeURIComponent(APP_VERSION));
+  if (!rep.ok) throw new Error('modèle Cargill introuvable (fichier modele-cargill-eudr-act.xlsx)');
   const zip = await JSZip.loadAsync(await rep.arrayBuffer());
-  let sh = await zip.file('xl/worksheets/sheet2.xml').async('string');
-  // Dates au format Cargill MM/DD/YYYY quel que soit le réglage régional d'Excel : format de date explicite, ajouté aux styles du modèle.
+  let sh = await zip.file('xl/worksheets/sheet3.xml').async('string');
+  // Dates au format Cargill MM/DD/YYYY quel que soit le réglage régional d'Excel : les styles de date du modèle (n° 9 = dates, n° 16 = date du BL) passent au format mm/dd/yyyy.
   let styles = await zip.file('xl/styles.xml').async('string');
-  const nXf = Number(/<cellXfs count="(\d+)">/.exec(styles)[1]), sDate = String(nXf), sDate13 = String(nXf+1);
-  styles = styles.replace('<numFmts count="2">','<numFmts count="3">').replace('</numFmts>','<numFmt numFmtId="165" formatCode="mm/dd/yyyy"/></numFmts>')
-    .replace('<cellXfs count="'+nXf+'">','<cellXfs count="'+(nXf+2)+'">')
-    .replace('</cellXfs>','<xf numFmtId="165" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyAlignment="1"><alignment horizontal="left" vertical="top"/></xf><xf numFmtId="165" fontId="6" fillId="0" borderId="15" xfId="0" applyNumberFormat="1" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="top"/></xf></cellXfs>');
+  styles = styles.replace('<numFmts count="2">','<numFmts count="3">').replace('</numFmts>','<numFmt numFmtId="166" formatCode="mm/dd/yyyy"/></numFmts>');
+  styles = styles.replace(/(<cellXfs count="\d+">)([\s\S]*?)(<\/cellXfs>)/, (m0, a, corps, c)=>{ let i = -1;
+    return a+corps.replace(/<xf [^>]*?(?:\/>|>[\s\S]*?<\/xf>)/g, x=>{ i++; return (i===9 || i===16) ? x.replace('numFmtId="14"','numFmtId="166"') : x; })+c; });
   zip.file('xl/styles.xml', styles);
   const txt = (ref, st, t)=>'<c r="'+ref+'" s="'+st+'" t="inlineStr"><is><t>'+escXmlTracabilite(t)+'</t></is></c>';
-  const poser = (ref, fabrique)=>{ const re = new RegExp('<c r="'+ref+'" s="(\\d+)"(?: t="s")?(?:/>|>[\\s\\S]*?</c>)'); const m = re.exec(sh); if (!m) throw new Error('Cellule '+ref+" introuvable dans le modèle Cargill."); sh = sh.slice(0,m.index)+fabrique(m[1])+sh.slice(m.index+m[0].length); };
+  const poser = (ref, fabrique)=>{ const re = new RegExp('<c r="'+ref+'" s="(\\d+)"(?: t="s")?(?:/>|>[\\s\\S]*?</c>)'); const m = re.exec(sh); if (!m) throw new Error('Cellule '+ref+" introuvable dans le modèle ACT."); sh = sh.slice(0,m.index)+fabrique(m[1])+sh.slice(m.index+m[0].length); };
   poser('F7',  s=>txt('F7', s, CARGILL_REGLAGES.destination));
-  if (contrat && contrat.reference) poser('F9', s=>txt('F9', s, contrat.reference));
+  if (contratAct) poser('F9', s=>txt('F9', s, contratAct));
   poser('F10', s=>txt('F10', s, CARGILL_REGLAGES.pays));
-  poser('F11', s=>txt('F11', s, ocCargillMatiere(contrat)));
-  poser('F12', s=>txt('F12', s, String(o.bl)));
-  if (o.dateBl) poser('F13', s=>'<c r="F13" s="'+sDate13+'"><v>'+ocSerialExcel(String(o.dateBl).slice(0,10))+'</v></c>');
-  poser('F14', s=>txt('F14', s, ocCargillCampagne(dateRef)));
+  poser('F11', s=>txt('F11', s, mat.bean));
+  poser('F12', s=>txt('F12', s, mat.description));
+  poser('F13', s=>txt('F13', s, String(o.bl)));
+  if (o.dateBl) poser('F14', s=>'<c r="F14" s="'+s+'"><v>'+ocSerialExcel(String(o.dateBl).slice(0,10))+'</v></c>');
+  poser('F15', s=>txt('F15', s, saison));
   const nv = {};
-  lignes.forEach((l,i)=>{ const r = 18+i, bord = r<=254;
-    nv[r] = '<row r="'+r+'" spans="1:7" x14ac:dyDescent="0.25">'+(bord?'<c r="A'+r+'" s="46"/><c r="B'+r+'" s="46"/>':'')
-      + '<c r="C'+r+'" s="'+sDate+'"><v>'+ocSerialExcel(l.date)+'</v></c>'+txt('D'+r,'0',l.farmer)+txt('E'+r,'0',l.farm)+'<c r="F'+r+'" s="15"><v>'+l.kg+'</v></c>'+(bord?'<c r="G'+r+'" s="46"/>':'')+'</row>'; });
+  lignes.forEach((l,i)=>{ const r = 19+i, bord = r<=255;
+    nv[r] = '<row r="'+r+'" spans="'+(bord?'1:7':'3:6')+'" x14ac:dyDescent="0.25">'+(bord?'<c r="A'+r+'" s="43"/><c r="B'+r+'" s="43"/>':'')
+      + '<c r="C'+r+'" s="9"><v>'+ocSerialExcel(l.date)+'</v></c>'+txt('D'+r,'0',l.farmer)+txt('E'+r,'0',l.farm)+'<c r="F'+r+'" s="14"><v>'+l.kg+'</v></c>'+(bord?'<c r="G'+r+'" s="43"/>':'')+'</row>'; });
   sh = sh.replace(/<row r="(\d+)"[^>]*>[\s\S]*?<\/row>/g, (m0, r)=>{ const k = Number(r); if (nv[k]){ const x = nv[k]; delete nv[k]; return x; } return m0; });
   const reste = Object.keys(nv).map(Number).sort((a,b)=>a-b).map(k=>nv[k]).join('');
-  sh = sh.replace('</sheetData>', reste+'</sheetData>').replace('<dimension ref="A1:I254"/>', '<dimension ref="A1:I'+Math.max(254, 17+lignes.length)+'"/>');
-  zip.file('xl/worksheets/sheet2.xml', sh);
+  sh = sh.replace('</sheetData>', reste+'</sheetData>');
+  zip.file('xl/worksheets/sheet3.xml', sh);
+  // Onglet « Delivery Ingestion » (celui que lit Cargill) : valeurs calculées écrites aussi dans le fichier, pour qu'un lecteur qui ne recalcule pas les voie (Excel les recalcule à l'ouverture).
+  let ing = await zip.file('xl/worksheets/sheet5.xml').async('string');
+  const dBl = o.dateBl ? ocSerialExcel(String(o.dateBl).slice(0,10)) : null;
+  ing = ing.replace(/<row r="(\d+)"[^>]*>[\s\S]*?<\/row>/g, (m0, rs)=>{
+    const i = Number(rs)-2; if (i<0 || i>=lignes.length) return m0;
+    const l = lignes[i], v = { A:[ocSerialExcel(l.date),false], B:[l.farmer,true], C:[l.farm,true], D:[l.kg,false], E:['6500368191',true], F:[contratAct,true], G:['CIV',true], H:[mat.sap,false], I:[String(o.bl),true], K:['Transit',true], L:[saison,true] };
+    if (dBl!==null) v.J = [dBl,false];
+    return m0.replace(/<c r="([A-L])\d+" s="(\d+)" t="str"((?: cm="1")?>(?:<f[^>]*>[\s\S]*?<\/f>))<v\/><\/c>/g, (c0, col, st, resto)=>{
+      const x = v[col]; if (!x) return c0;
+      return '<c r="'+col+rs+'" s="'+st+'"'+(x[1]?' t="str"':'')+resto+'<v>'+(x[1]?escXmlTracabilite(String(x[0])):x[0])+'</v></c>'; });
+  });
+  zip.file('xl/worksheets/sheet5.xml', ing);
   let wb = await zip.file('xl/workbook.xml').async('string');
   zip.file('xl/workbook.xml', wb.replace('<calcPr calcId="191028"/>', '<calcPr calcId="191028" fullCalcOnLoad="1"/>'));
   const blob = await zip.generateAsync({ type:'blob', mimeType:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', compression:'DEFLATE', compressionOptions:{ level:6 } });
@@ -26078,9 +26107,9 @@ async function ocConstruireFicheCargill(coopId, code, opts){
 }
 // ---- Format « par BL » (17/12/2026, demande d'ACT : « le dossier de traçabilité doit être transmis séparément pour chaque BL, un seul BL par fichier ») ----
 // Un fichier par BL maritime : toutes les lignes producteurs des camions consommés par les lots de l'OT dont c'est le BL (lien lot ↔ OT ↔ BL saisi dans Lots d'usinage / Shipping).
-// Un camion qui chevauche deux BL du même dossier est réparti entre les deux fichiers au prorata du poids consommé par chaque BL (jamais déclaré deux fois). Au-delà de ~3 300 lignes
-// (capacité de l'onglet « Delivery Ingestion » du modèle), un même BL est coupé en plusieurs fichiers (partie 1/2…).
-const CARGILL_LIGNES_MAX = 3300;
+// Un camion qui chevauche deux BL du même dossier est réparti entre les deux fichiers au prorata du poids consommé par chaque BL (jamais déclaré deux fois). Au-delà de 4 700 lignes
+// (capacité de l'onglet « Delivery Ingestion » du modèle ACT IVC, 4 723 lignes), un même BL est coupé en plusieurs fichiers (partie 1/2…).
+const CARGILL_LIGNES_MAX = 4700;
 function ocCargillBlGroupes(R, saisie){
   // saisie=true : applique les BL saisis dans la fenêtre « Fiches Cargill » (state.cargillSaisie) ; sinon BL des OT tels quels.
   const sai = saisie ? (state.cargillSaisie || {}) : {}, sansBlSaisi = !!(sai.sans && sai.sans.bl);
