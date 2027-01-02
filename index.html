@@ -6534,7 +6534,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2027-01-02-1500';
+const APP_VERSION = '2027-01-02-1545';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -15708,6 +15708,261 @@ async function fcCoopsToutes(){
   render(); showToast(libres.length+' coopératives ajoutées au client '+F.client+'.', 'success');
 }
 // ---- Affichage ----
+// ---- Modèle Excel de la fiche client : le shipping le remplit (client, contrats, CV, prix, usines, coopératives), ORIGEN le lit et remplit la fiche ----
+const FC_DEVISES_XL = [['USD / tonne','USD/T'],['EUR / tonne','EUR/T'],['FCFA / kg','FCFA/kg']];
+const FC_NB_LIGNES_XL = 100;
+function fcNum(v){
+  if (typeof v==='number') return isFinite(v) ? v : null;
+  const t = String(v==null?'':v).replace(/[\s\u00a0]/g,'').replace(',','.').replace(/[^0-9.\-]/g,'');
+  const n = parseFloat(t); return isFinite(n) ? n : null;
+}
+async function fcModeleTelecharger(){
+  let ExcelJS; try{ ExcelJS = await qcChargerExcelJS(); }catch(e){ showToast('Impossible de préparer le modèle : '+e.message, 'error'); return; }
+  const F = state.ccFiche;
+  const wb = new ExcelJS.Workbook(); wb.creator = 'ORIGEN · ECORIGINE'; wb.created = new Date();
+  const saisie = c=>qcStyleCellule(c, { fill:QC_XL.blanc });
+  const entete = (ws, ligne, titres)=>{ titres.forEach((h,i)=>{ const c = ws.getCell(ligne,i+1); c.value = h; qcStyleCellule(c, { fill:QC_XL.tealMid, couleur:QC_XL.blanc, gras:true, h:'center', retour:true }); }); ws.getRow(ligne).height = 38; };
+  const liste = (c, formule, message)=>{ c.dataValidation = { type:'list', allowBlank:true, formulae:[formule], showErrorMessage:true, errorStyle:'warning', errorTitle:'Valeur inhabituelle', error:message||'Choisissez une valeur de la liste.' }; };
+  // Listes (feuille masquée) : campagnes, périodes d'embarquement, coopératives d'ORIGEN
+  const campagnes = (state.campagnes||[]).map(c=>c.nom).filter(Boolean);
+  const periodes = []; campagnes.forEach(n=>{ const m = String(n).match(/(\d{4}).*?(\d{4})/); if (m){ periodes.push('OD '+m[1]); periodes.push('JM '+m[2]); } });
+  const coops = (state.cooperatives||[]).map(c=>c.nom).filter(Boolean).sort((a,b)=>a.localeCompare(b,'fr'));
+  // Feuille 1 : le client
+  const S1 = wb.addWorksheet('Client', { properties:{ defaultRowHeight:22 } });
+  qcBandeauTitre(S1, 3, 'FICHE CLIENT — modèle à remplir', 'Remplissez les cellules blanches des feuilles Client, Contrats, Usines et Coopératives. Ce que vous ne connaissez pas peut rester vide : il se renseignera ensuite dans ORIGEN. Supprimez les lignes d\'exemple en gris.');
+  entete(S1, 4, ['Information','À remplir','Aide']);
+  const idt = [['Nom du client *', F && !F.nouveau ? F.client : '', 'Obligatoire, tel qu\'il doit apparaître dans ORIGEN.'], ['Personne à contacter','',''], ['E-mail','',''], ['Téléphone','',''],
+    ['Nature du cacao','','Ordinaire, Rainforest Alliance, Cocoa Horizons ou Fairtrade.']];
+  idt.forEach(([a,b,c],i)=>{ const r = 5+i; const x = S1.getCell(r,1); x.value = a; qcStyleCellule(x, { fill:QC_XL.accentSoft, gras:true }); const y = S1.getCell(r,2); if (b) y.value = b; saisie(y); const z = S1.getCell(r,3); z.value = c; qcStyleCellule(z, { fill:QC_XL.bg, italique:true, taille:10, couleur:QC_XL.grisTxt, retour:true }); });
+  liste(S1.getCell(9,2), '"'+FC_NATURES.join(',')+'"');
+  S1.columns = [{ width:26 }, { width:42 }, { width:60 }];
+  // Feuille 2 : contrats et CV
+  const S2 = wb.addWorksheet('Contrats', { views:[{ state:'frozen', ySplit:4 }] });
+  const colsC = [['Référence du contrat *',24],['Campagne *',14],['Type de cacao',16],['Niveau de traçabilité',20],['Volume (tonnes)',14],['Prix du contrat',14],['Devise du prix',14],['Incoterm',11],['Période d\'embarquement',16],['Conditions de paiement',26],['N° des CV (séparés par une virgule)',30],['Statut',10],['Notes',32]];
+  qcBandeauTitre(S2, colsC.length, 'CONTRATS ET CV', 'Une ligne par contrat. Le prix du contrat est celui utilisé pour la facturation (généralement le FOB). Un contrat peut couvrir plusieurs CV : écrivez leurs numéros dans la même cellule, séparés par une virgule.');
+  entete(S2, 4, colsC.map(x=>x[0])); S2.columns = colsC.map(x=>({ width:x[1] }));
+  const exemple = ['EXEMPLE — à effacer', campagnes[0]||'2026-2027', 'Rainforest Alliance', 'Ségrégation', 1200, 2500, 'USD / tonne', 'FOB', periodes[0]||'OD 2026', 'Comptant contre documents', '009-2129, 009-2130', 'Actif', ''];
+  for (let k=0; k<FC_NB_LIGNES_XL; k++){
+    const r = 5+k;
+    for (let i=0; i<colsC.length; i++){
+      const c = S2.getCell(r,i+1);
+      if (k===0){ c.value = exemple[i]; qcStyleCellule(c, { fill:QC_XL.gris, italique:true, couleur:QC_XL.grisTxt }); } else saisie(c);
+      if (i===4) c.numFmt = '#,##0.###'; if (i===5) c.numFmt = '#,##0.00';
+    }
+    if (campagnes.length) liste(S2.getCell(r,2), 'Listes!$A$2:$A$'+(campagnes.length+1));
+    liste(S2.getCell(r,3), '"'+LOTS_TYPES_CACAO.join(',')+'"'); liste(S2.getCell(r,4), '"'+OC_NIVEAUX_TRACABILITE.join(',')+'"');
+    liste(S2.getCell(r,7), '"'+FC_DEVISES_XL.map(x=>x[0]).join(',')+'"'); liste(S2.getCell(r,8), '"FOB,CIF"');
+    if (periodes.length) liste(S2.getCell(r,9), 'Listes!$B$2:$B$'+(periodes.length+1));
+    liste(S2.getCell(r,12), '"Actif,Clos"');
+  }
+  // Feuille 3 : usines de déchargement
+  const S3 = wb.addWorksheet('Usines', { views:[{ state:'frozen', ySplit:4 }] });
+  qcBandeauTitre(S3, 3, 'USINES DE DÉCHARGEMENT', 'Les usines où se déchargent les camions de ce client : quand un camion décharge dans l\'une d\'elles, ORIGEN sait pour quel client il est.');
+  entete(S3, 4, ['Nom de l\'usine *','Code de l\'usine *','Ville (facultatif)']); S3.columns = [{ width:36 }, { width:18 }, { width:24 }];
+  for (let k=0; k<30; k++) for (let i=0; i<3; i++){ const c = S3.getCell(5+k,i+1); if (k===0){ c.value = ['EXEMPLE — à effacer','UX00','Abidjan'][i]; qcStyleCellule(c, { fill:QC_XL.gris, italique:true, couleur:QC_XL.grisTxt }); } else saisie(c); }
+  // Feuille 4 : coopératives affiliées
+  const S4 = wb.addWorksheet('Coopératives', { views:[{ state:'frozen', ySplit:4 }] });
+  qcBandeauTitre(S4, 1, 'COOPÉRATIVES AFFILIÉES', 'Les coopératives qui livrent ce client. Choisissez le nom dans la liste (noms tels qu\'ils sont dans ORIGEN).');
+  entete(S4, 4, ['Nom de la coopérative *']); S4.columns = [{ width:50 }];
+  for (let k=0; k<200; k++){ const c = S4.getCell(5+k,1); if (k===0){ c.value = 'EXEMPLE — à effacer'; qcStyleCellule(c, { fill:QC_XL.gris, italique:true, couleur:QC_XL.grisTxt }); } else saisie(c); if (coops.length) liste(c, 'Listes!$C$2:$C$'+(coops.length+1), 'Ce nom n\'est pas dans la liste d\'ORIGEN : il ne pourra pas être relié automatiquement.'); }
+  const L = wb.addWorksheet('Listes', { state:'hidden' });   // dernière feuille, masquée : alimente les listes déroulantes
+  L.getCell('A1').value = 'Campagnes'; L.getCell('B1').value = 'Périodes'; L.getCell('C1').value = 'Coopératives';
+  campagnes.forEach((v,i)=>{ L.getCell(i+2,1).value = v; }); periodes.forEach((v,i)=>{ L.getCell(i+2,2).value = v; }); coops.forEach((v,i)=>{ L.getCell(i+2,3).value = v; });
+  await qcTelechargerClasseur(wb, 'MODELE_FICHE_CLIENT.xlsx');
+  showToast('Modèle téléchargé : remettez-le au shipping pour qu\'il le remplisse.', 'success');
+}
+function fcModeleChoisirFichier(){ const i = document.getElementById('fc-import-xlsx'); if (i){ i.value=''; i.click(); } }
+async function fcModeleImporter(input){
+  const f = input.files && input.files[0]; const F = state.ccFiche; if (!f || !F) return;
+  if (typeof XLSX==='undefined'){ showToast('La bibliothèque Excel ne s\'est pas chargée (connexion internet requise).'); return; }
+  let wb; try{ wb = XLSX.read(await f.arrayBuffer(), { type:'array' }); }catch(e){ showToast('Fichier illisible : '+e.message, 'error'); return; }
+  const P = fcModeleAnalyser(wb, f.name); if (!P) return;
+  F.import = P; F.importResultat = null; render();
+}
+// Lit le classeur rempli et prépare ce qui sera fait (rien n'est écrit tant que l'on n'a pas cliqué « Appliquer »).
+function fcModeleAnalyser(wb, nomFichier){
+  const F = state.ccFiche;
+  const feuille = cle=>{ const n = wb.SheetNames.find(x=>qcNormaliserTexte(x)===cle); return n ? XLSX.utils.sheet_to_json(wb.Sheets[n], { header:1, defval:'' }) : null; };
+  const sc = feuille('client'), sct = feuille('contrats'), su = feuille('usines'), sco = feuille('cooperatives');
+  if (!sc && !sct && !su && !sco){ showToast('Ce fichier n\'est pas le modèle de fiche client (feuilles Client, Contrats, Usines, Coopératives introuvables).'); return null; }
+  const P = { fichier:nomFichier, identite:{}, contrats:[], usines:[], coops:[], avert:[], bloque:'' };
+  const txt = v=>String(v==null?'':v).trim();
+  const vide = v=>!txt(v) || /^exemple/i.test(txt(v));
+  // Client
+  (sc||[]).forEach(r=>{
+    const k = qcNormaliserTexte(r[0]), v = txt(r[1]); if (!v) return;
+    if (k.startsWith('nom du client')) P.identite.nom = v;
+    else if (k.startsWith('personne')) P.identite.contact_nom = v;
+    else if (k.startsWith('e mail') || k==='email') P.identite.contact_email = v;
+    else if (k.startsWith('telephone')) P.identite.contact_telephone = v;
+    else if (k.startsWith('nature')){
+      const nv = qcNormaliserTexte(v), n = FC_NATURES.find(x=>qcNormaliserTexte(x)===nv || qcNormaliserTexte(x)===nv+'s');
+      if (n) P.identite.nature = n; else P.avert.push('Nature du cacao « '+v+' » non reconnue : ignorée.');
+    }
+  });
+  const nomClient = F.nouveau ? (P.identite.nom||'') : F.client;
+  if (!F.nouveau && P.identite.nom && ccClefClient(P.identite.nom)!==ccClefClient(F.client)) P.bloque = 'Ce fichier est au nom de « '+P.identite.nom+' » alors que cette fiche est celle de « '+F.client+' » : import bloqué.';
+  if (F.nouveau && !P.identite.nom) P.bloque = 'Le fichier ne contient pas de nom de client (feuille Client).';
+  // Contrats
+  if (sct){
+    const li = sct.findIndex(r=>r.some(c=>qcNormaliserTexte(c).startsWith('reference')));
+    if (li<0) P.avert.push('Feuille Contrats : ligne d\'en-têtes introuvable.');
+    else {
+      const H = sct[li].map(c=>qcNormaliserTexte(c)), col = f=>H.findIndex(f);
+      const C = { ref:col(h=>h.startsWith('reference')), camp:col(h=>h.startsWith('campagne')), type:col(h=>h.startsWith('type')), niv:col(h=>h.startsWith('niveau')), vol:col(h=>h.startsWith('volume')),
+        prix:col(h=>h.startsWith('prix')), dev:col(h=>h.startsWith('devise')), inc:col(h=>h.startsWith('incoterm')), per:col(h=>h.startsWith('periode')), cond:col(h=>h.startsWith('conditions')),
+        cv:col(h=>h.includes('cv')), st:col(h=>h.startsWith('statut')), notes:col(h=>h.startsWith('notes')) };
+      const g = (r,i)=>i>=0 ? r[i] : '';
+      const unique = (state.campagnes||[]).length===1 ? state.campagnes[0] : null;
+      for (let i=li+1; i<sct.length; i++){
+        const r = sct[i]; if (r.every(c=>!txt(c)) || /^exemple/i.test(txt(g(r,C.ref)))) continue;
+        const o = { ligne:i+1, ref:txt(g(r,C.ref)), erreurs:[], avert:[] };
+        if (!o.ref) o.erreurs.push('référence manquante');
+        const cn = txt(g(r,C.camp)); let camp = null;
+        if (cn) camp = (state.campagnes||[]).find(x=>qcNormaliserTexte(x.nom)===qcNormaliserTexte(cn)); else camp = unique;
+        if (!camp) o.erreurs.push(cn ? 'campagne « '+cn+' » inconnue' : 'campagne manquante'); else { o.campagne_id = camp.id; o.campagne = camp.nom; }
+        const t = qcNormaliserTexte(g(r,C.type));
+        if (t){ o.type = (t==='ra'||t==='rainforest alliance') ? 'RA' : t==='ordinaire' ? 'Ordinaire' : t==='fairtrade' ? 'Fairtrade' : t.startsWith('cocoa horizon') ? 'Cocoa Horizon' : null; if (!o.type) o.avert.push('type « '+txt(g(r,C.type))+' » non reconnu'); }
+        else o.avert.push('type de cacao non indiqué');
+        const nv = qcNormaliserTexte(g(r,C.niv)); if (nv){ o.niveau = OC_NIVEAUX_TRACABILITE.find(x=>qcNormaliserTexte(x)===nv) || null; if (!o.niveau) o.avert.push('niveau « '+txt(g(r,C.niv))+' » non reconnu'); }
+        const vol = fcNum(g(r,C.vol)); if (vol>0) o.volume_kg = Math.round(vol*1000);
+        const px = fcNum(g(r,C.prix)); if (px>0){
+          o.prix = px; const dv = qcNormaliserTexte(g(r,C.dev)).replace(/\s/g,'');
+          const d = FC_DEVISES_XL.find(x=>qcNormaliserTexte(x[0]).replace(/\s/g,'')===dv || qcNormaliserTexte(x[1]).replace(/\s/g,'')===dv);
+          if (d) o.devise = d[1]; else { o.erreurs.push(dv ? 'devise « '+txt(g(r,C.dev))+' » inconnue' : 'devise du prix manquante'); }
+        }
+        const inc = txt(g(r,C.inc)).toUpperCase(); if (inc){ if (CC_INCOTERMS[inc]) o.incoterm = inc; else o.avert.push('incoterm « '+inc+' » non reconnu'); }
+        const per = txt(g(r,C.per)); if (per) o.periode = cvPeriodeExcelVersCode(per);
+        const cd = txt(g(r,C.cond)); if (cd) o.conditions = cd;
+        const cvs = txt(g(r,C.cv)).split(/[,;\n]+/).map(s=>s.trim()).filter(Boolean); if (cvs.length) o.cv = cvs.join(', ');
+        const st = qcNormaliserTexte(g(r,C.st)); if (st) o.statut = st.startsWith('clos') ? 'clos' : 'actif';
+        const nt = txt(g(r,C.notes)); if (nt) o.notes = nt;
+        if (nomClient && !o.erreurs.length){
+          const ex = (state.contratsClients||[]).find(c=>ccClefClient(c.client||'')===ccClefClient(nomClient) && qcNormaliserTexte(c.reference||'')===qcNormaliserTexte(o.ref) && c.campagne_id===o.campagne_id);
+          if (ex) o.existantId = ex.id;
+        }
+        P.contrats.push(o);
+      }
+    }
+  }
+  // Usines
+  if (su){
+    const li = su.findIndex(r=>r.some(c=>qcNormaliserTexte(c).startsWith('nom de l usine')));
+    for (let i=(li<0?0:li+1); i<su.length; i++){
+      const r = su[i]; if (vide(r[0]) && vide(r[1])) continue; if (/^exemple/i.test(txt(r[0]))) continue;
+      const nom = txt(r[0]), code = txt(r[1]).toUpperCase(), ville = txt(r[2]); const o = { ligne:i+1, nom, code, ville };
+      if (!code){ o.statut = 'erreur'; o.msg = 'code manquant'; }
+      else {
+        const s = lotsSiteParCode(code);
+        if (!s){ if (!nom){ o.statut = 'erreur'; o.msg = 'usine inconnue : indiquez aussi son nom'; } else o.statut = 'creer'; }
+        else { o.nom = s.nom; if (s.contrat && nomClient && ccClefClient(s.contrat)===ccClefClient(nomClient)) o.statut = 'deja'; else if (s.contrat){ o.statut = 'conflit'; o.msg = 'déjà l\'usine de '+s.contrat+' (à changer à la main)'; } else o.statut = 'rattacher'; }
+      }
+      P.usines.push(o);
+    }
+  }
+  // Coopératives
+  if (sco){
+    const li = sco.findIndex(r=>qcNormaliserTexte(r[0]).startsWith('nom de la cooperative'));
+    for (let i=(li<0?0:li+1); i<sco.length; i++){
+      const nom = txt(sco[i][0]); if (!nom || /^exemple/i.test(nom)) continue;
+      const n = qcNormaliserTexte(nom), tous = state.cooperatives||[];
+      let co = tous.find(c=>qcNormaliserTexte(c.nom)===n);
+      if (!co){ const p = tous.filter(c=>qcNormaliserTexte(c.nom).includes(n)||n.includes(qcNormaliserTexte(c.nom))); if (p.length===1) co = p[0]; }
+      const o = { ligne:i+1, nom, id: co ? co.id : null };
+      if (!co){ o.statut = 'introuvable'; o.msg = 'nom absent d\'ORIGEN'; }
+      else {
+        o.nom = co.nom;
+        if ((co.client && nomClient && ccClefClient(co.client)===ccClefClient(nomClient)) || (nomClient && fcCoopsAussiIds(nomClient).includes(String(co.id)))) o.statut = 'deja';
+        else if (co.client){ o.statut = 'aussi'; o.msg = 'déjà chez '+co.client; }
+        else o.statut = 'affilier';
+      }
+      P.coops.push(o);
+    }
+  }
+  if (!P.contrats.length && !P.usines.length && !P.coops.length && !Object.keys(P.identite).length) P.avert.push('Le fichier ne contient aucune information à reprendre (lignes vides ou exemples).');
+  return P;
+}
+function fcModeleAnnuler(){ if (state.ccFiche){ state.ccFiche.import = null; render(); } }
+function fcModeleFermerResultat(){ if (state.ccFiche){ state.ccFiche.importResultat = null; render(); } }
+async function fcModeleAppliquer(){
+  const F = state.ccFiche, P = F && F.import; if (!P || P.bloque || P.enCours) return;
+  P.enCours = true;
+  const R = { contratsNouveaux:0, contratsMaj:0, usines:0, coops:0, aussi:0, aFaire:[] };
+  const d = F.draft, idt = P.identite, nouveau = F.nouveau;
+  ['nom','contact_nom','contact_email','contact_telephone','nature'].forEach(k=>{ if (idt[k] && (k!=='nom' || nouveau)) d[k] = idt[k]; });
+  if (nouveau || Object.keys(idt).length){
+    await fcEnregistrer();
+    if (state.ccFiche!==F || F.nouveau){ P.enCours = false; return; }   // échec, ou client déjà existant (sa fiche s'est ouverte) : on s'arrête là
+  }
+  const client = F.client, maintenant = new Date().toISOString();
+  for (const c of P.contrats){
+    if (c.erreurs.length){ R.aFaire.push('Contrat ligne '+c.ligne+' : '+c.erreurs.join(', ')); continue; }
+    const ligne = { client, reference:c.ref, campagne_id:c.campagne_id, updated_at:maintenant };
+    if (c.type) ligne.type_cacao = c.type; if (c.niveau) ligne.niveau_tracabilite = c.niveau; if (c.volume_kg) ligne.volume_contractuel_kg = c.volume_kg;
+    if (c.prix){ ligne.prix_valeur = c.prix; ligne.prix_devise = c.devise; } if (c.incoterm) ligne.incoterm = c.incoterm; if (c.periode) ligne.periode_embarquement = c.periode;
+    if (c.conditions) ligne.conditions_paiement = c.conditions; if (c.cv) ligne.cv_couverts = c.cv; if (c.statut) ligne.statut = c.statut; if (c.notes) ligne.notes = c.notes;
+    const { error } = c.existantId ? await supabaseClient.from('contrats_clients').update(ligne).eq('id', c.existantId)
+      : await supabaseClient.from('contrats_clients').insert(Object.assign({ id:genId('cc'), statut:'actif' }, ligne));
+    if (error){ R.aFaire.push('Contrat '+c.ref+' : '+error.message); continue; }
+    if (c.existantId) R.contratsMaj++; else R.contratsNouveaux++;
+  }
+  for (const u of P.usines){
+    if (u.statut==='rattacher'){
+      const { error } = await supabaseClient.from('sites_usinage').update({ contrat:client }).eq('code', u.code);
+      if (error) R.aFaire.push('Usine '+u.code+' : '+error.message); else { const s = lotsSiteParCode(u.code); if (s) s.contrat = client; R.usines++; }
+    } else if (u.statut==='creer'){
+      const ligne = { code:u.code, nom:u.nom, ville:u.ville||null, actif:true, contrat:client };
+      const { error } = await supabaseClient.from('sites_usinage').insert(ligne);
+      if (error) R.aFaire.push('Usine '+u.code+' : '+error.message); else { state.sitesUsinage = (state.sitesUsinage||[]).concat([ligne]); R.usines++; }
+    } else if (u.statut==='conflit' || u.statut==='erreur') R.aFaire.push('Usine '+(u.code||('ligne '+u.ligne))+' : '+u.msg);
+  }
+  const ids = [], aussi = [];
+  P.coops.forEach(o=>{ if (o.statut==='affilier') ids.push(o.id); else if (o.statut==='aussi') aussi.push(o.id); else if (o.statut==='introuvable') R.aFaire.push('Coopérative « '+o.nom+' » : '+o.msg); });
+  for (let i=0; i<ids.length; i+=100){
+    const lot = ids.slice(i,i+100), { error } = await supabaseClient.from('cooperatives').update({ client }).in('id', lot);
+    if (error) R.aFaire.push('Coopératives : '+error.message); else { lot.forEach(id=>{ const co = (state.cooperatives||[]).find(x=>String(x.id)===String(id)); if (co) co.client = client; }); R.coops += lot.length; }
+  }
+  if (aussi.length){
+    const ok = await fcSpecifsEcrire(client, sp=>{ const l = Array.isArray(sp.coops_aussi) ? sp.coops_aussi.map(String) : []; aussi.forEach(id=>{ if (!l.includes(String(id))) l.push(String(id)); }); sp.coops_aussi = l; });
+    if (ok) R.aussi = aussi.length; else R.aFaire.push('Coopératives « aussi » non enregistrées.');
+  }
+  try{ await chargerLots(); if (R.contratsNouveaux || R.contratsMaj){ const nb = await cvRelierAuxContrats(); if (nb) await chargerLots(); } }catch(e){ console.warn('import fiche client', e); }
+  _fcCoopClientsCache = null;
+  F.import = null; F.importResultat = R;
+  render();
+  showToast('Import terminé.', 'success');
+}
+function fcModeleBlocHtml(){
+  const F = state.ccFiche; if (!F) return '';
+  const P = F.import, R = F.importResultat;
+  const badge = (st)=>{ const m = { nouveau:['ok','Nouveau'], maj:['info','Mise à jour'], erreur:['danger','Erreur'], creer:['ok','À créer'], rattacher:['ok','À rattacher'], deja:['neutral','Déjà fait'], conflit:['warn','À changer à la main'], affilier:['ok','À affilier'], aussi:['warn','Ajoutée aussi'], introuvable:['danger','Introuvable'] }[st] || ['neutral',st]; return '<span class="badge '+m[0]+'">'+m[1]+'</span>'; };
+  let html = '<div class="cc-client-carte" style="padding:16px 18px;margin-bottom:14px"><div style="font-weight:700;font-size:15px">Remplir la fiche avec un fichier Excel</div>'
+    + '<div class="hint" style="margin:2px 0 10px">Téléchargez le modèle et remettez-le au shipping. Une fois rempli, importez-le ici : le client, les contrats (CV, prix), les usines et les coopératives sont repris automatiquement. Ce qui n\'est pas dans le fichier se renseigne à la main.</div>'
+    + '<div style="display:flex;gap:10px;flex-wrap:wrap"><button class="btn" onclick="fcModeleTelecharger()">Télécharger le modèle Excel</button>'
+    + '<button class="btn btn-primary" onclick="fcModeleChoisirFichier()">Importer le modèle rempli</button>'
+    + '<input type="file" id="fc-import-xlsx" accept=".xlsx,.xlsm" style="display:none" onchange="fcModeleImporter(this)"></div>';
+  if (R){
+    html += '<div style="margin-top:12px;background:#E8F5EE;border-radius:10px;padding:10px 12px;font-size:13px"><b>Import terminé.</b> '
+      + [R.contratsNouveaux?R.contratsNouveaux+' contrat'+(R.contratsNouveaux>1?'s créés':' créé'):'', R.contratsMaj?R.contratsMaj+' mis à jour':'', R.usines?R.usines+' usine'+(R.usines>1?'s':''):'', R.coops?R.coops+' coopérative'+(R.coops>1?'s affiliées':' affiliée'):'', R.aussi?R.aussi+' ajoutée'+(R.aussi>1?'s':'')+' en second client':''].filter(Boolean).join(' · ')
+      + (R.aFaire.length ? '<div style="margin-top:6px;color:#8a4b00"><b>À faire à la main :</b><ul style="margin:4px 0 0 18px;padding:0">'+R.aFaire.map(x=>'<li>'+esc(x)+'</li>').join('')+'</ul></div>' : '')
+      + ' <a href="javascript:void(0)" onclick="fcModeleFermerResultat()">Fermer</a></div>';
+  }
+  if (P){
+    const tbl = (titre, tete, lignes)=>lignes.length ? '<div style="margin-top:12px;font-weight:600;font-size:13px">'+titre+'</div><table class="tbl-fiches" style="width:100%"><thead><tr>'+tete.map(h=>'<th>'+h+'</th>').join('')+'</tr></thead><tbody>'+lignes.join('')+'</tbody></table>' : '';
+    const nbOk = P.contrats.filter(c=>!c.erreurs.length).length;
+    html += '<div style="margin-top:14px;border-top:1px solid var(--border);padding-top:12px"><div style="font-weight:700">Aperçu de l\'import — '+esc(P.fichier)+'</div>'
+      + '<div class="hint" style="margin:2px 0 6px">Rien n\'est encore enregistré. Vérifiez, puis cliquez sur « Appliquer l\'import ».</div>'
+      + (P.bloque ? '<div style="background:#FBE9E7;border-radius:10px;padding:10px 12px;font-size:13px"><b>'+esc(P.bloque)+'</b></div>' : '')
+      + (Object.keys(P.identite).length ? '<div style="margin-top:8px;font-size:13px"><b>Identité :</b> '+esc(Object.entries(P.identite).map(([k,v])=>({nom:'nom',contact_nom:'contact',contact_email:'e-mail',contact_telephone:'téléphone',nature:'nature'}[k])+' '+v).join(' · '))+'</div>' : '')
+      + tbl('Contrats ('+nbOk+' sur '+P.contrats.length+' prêts)', ['Ligne','Référence','Campagne','Volume','Prix','CV','Action'], P.contrats.map(c=>'<tr><td>'+c.ligne+'</td><td><b>'+esc(c.ref||'—')+'</b></td><td>'+esc(c.campagne||'—')+'</td><td>'+(c.volume_kg?fmtKg(c.volume_kg):'—')+'</td><td>'+(c.prix?esc(c.prix.toLocaleString('fr-FR',{maximumFractionDigits:2})+' '+c.devise):'—')+'</td><td>'+esc(c.cv||'—')+'</td>'
+        +'<td>'+(c.erreurs.length ? badge('erreur')+' <span class="hint" style="margin:0">'+esc(c.erreurs.join(', '))+'</span>' : badge(c.existantId?'maj':'nouveau')+(c.avert.length?' <span class="hint" style="margin:0">'+esc(c.avert.join(' · '))+'</span>':''))+'</td></tr>'))
+      + tbl('Usines', ['Nom','Code','Action'], P.usines.map(u=>'<tr><td>'+esc(u.nom||'—')+'</td><td>'+esc(u.code||'—')+'</td><td>'+badge(u.statut)+(u.msg?' <span class="hint" style="margin:0">'+esc(u.msg)+'</span>':'')+'</td></tr>'))
+      + tbl('Coopératives ('+P.coops.length+')', ['Nom','Action'], P.coops.map(o=>'<tr><td>'+esc(o.nom)+'</td><td>'+badge(o.statut)+(o.msg?' <span class="hint" style="margin:0">'+esc(o.msg)+'</span>':'')+'</td></tr>'))
+      + (P.avert.length ? '<ul class="hint" style="margin:8px 0 0 18px;padding:0">'+P.avert.map(x=>'<li>'+esc(x)+'</li>').join('')+'</ul>' : '')
+      + '<div style="margin-top:12px;display:flex;gap:10px"><button class="btn btn-primary"'+(P.bloque?' disabled':'')+' onclick="fcModeleAppliquer()">Appliquer l\'import</button><button class="btn" onclick="fcModeleAnnuler()">Annuler</button></div></div>';
+  }
+  return html + '</div>';
+}
 function fcFicheHtml(){
   const F = state.ccFiche; if (!F) return '';
   const d = F.draft, client = F.client, k = ccClefClient(client);
@@ -15721,6 +15976,7 @@ function fcFicheHtml(){
     + '<div style="flex:1;min-width:200px"><div style="font-size:20px;font-weight:700">'+(F.nouveau ? 'Nouveau client' : esc(client))+'</div>'
     + '<div class="hint" style="margin:0">Fiche client : tout ce qui est propre à ce client, modifiable à tout moment.</div></div>'
     + '<button class="btn btn-primary" onclick="fcEnregistrer()">'+(F.nouveau ? 'Créer le client' : 'Enregistrer la fiche')+'</button></div>';
+  html += fcModeleBlocHtml();
   html += bloc('Identité et contact', 'Le contact est repris sur les coopératives de ce client suivies en diligence externe.',
     grille(champ('Nom du client','nom',d.nom,F.nouveau?'placeholder="ex : NOM DU CLIENT"':'readonly style="background:var(--surface-2)" title="Le nom ne se change pas : il relie les contrats, usines et coopératives"')
       + champ('Personne à contacter','contact_nom',d.contact_nom) + champ('E-mail','contact_email',d.contact_email) + champ('Téléphone','contact_telephone',d.contact_telephone)));
