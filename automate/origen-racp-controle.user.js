@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Elijah — contrôle des déclarations RACP (ORIGEN)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.5.7
+// @version      0.5.8
 // @description  Fait des tours réguliers sur MultiTrace (RACP), envoie ses verdicts à ORIGEN (onglet Déclaration) et confirme sur RACP uniquement les lignes que Nabi a demandées. Lit les transactions affichées dans MultiTrace (RACP), ouvre leur détail et les compare avec ORIGEN selon le guide de déclaration (poids net payé, prime, code RA, camion/remorque, dates, pièces jointes, doublons) et dit quelles lignes valider. Lecture seule : ne clique jamais sur Confirmer/Rejeter.
 // @author       ECORIGINE — ORIGEN
 // @match        https://portal.ra.org/*
@@ -19,11 +19,16 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.5.7';
+  const VERSION = '0.5.8';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/multitrace-controle';
   const API2 = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/racp-declarations';   // tours, ordres de validation
   const PHRASE_PRIME = 'Prime utilisée pour la déclaration : 121,06 USD/t (= 70 FCFA/kg), au taux du 1er octobre 2026 : 1 USD = 578,248 FCFA.';  // doit figurer dans le commentaire de la déclaration (demande de Nabi, 30/11)
   const PRIME_USD_TONNE = 121.06, PRIME_FCFA_KG = 70;  // prime = 121,06 USD/tonne (= 70 F/kg au cours du 01/10/2026) — vérifié sur RACP : 42 073 kg → 5 093,36 USD
+  // Campagne démarrée le 1er septembre 2026 (demande de Nabi, 02/01/2027 : coopératives Sucden) : ces coopératives convertissent la prime au taux du 1er septembre 2026.
+  // Référence (BCE, vérifiée) : 1 EUR = 1,1590 USD le 01/09/2026, parité fixe 1 EUR = 655,957 FCFA → 1 USD ≈ 565,96 FCFA ; 70 FCFA/kg ≈ 123,69 USD/t.
+  // Règle : si la phrase du commentaire cite « 70 FCFA/kg » ET septembre 2026, elle passe, et les montants en USD qui diffèrent de 121,06 USD/t ne bloquent pas.
+  const TAUX_USD_SEPT = 565.96;
+  const estPhraseSept = (txt) => { const t = NS(txt); return t.indexOf('70FCFAKG') >= 0 && /SEPTEMBRE2026|092026/.test(t); };
   const TOLERANCE_KG = 1;                              // écart d'arrondi accepté (le poids net payé est exact, RACP arrondit parfois d'1 kg)
 
   const N = (s) => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toUpperCase().replace(/[^A-Z0-9]+/g, ' ').trim();
@@ -191,10 +196,12 @@
     ctrl(/identity preserved|segregated|identit/i.test(d.niveau), 'Niveau de traçabilité : ' + d.niveau, 'Niveau de traçabilité « ' + d.niveau + ' » : attendu Segregated ou Identité Préservée');
     // Empreinte : prime = 121,06 USD/tonne sur le poids net payé
     const attendu = usd(d.volume);
-    ctrl(d.premium !== null && Math.abs(d.premium - attendu) <= 0.011, 'Prime ' + d.premium + ' USD = ' + PRIME_USD_TONNE + ' USD/t × ' + fmt(d.volume) + ' kg', 'Prime ' + d.premium + ' USD ≠ attendu ' + attendu.toFixed(2) + ' USD (' + PRIME_USD_TONNE + ' USD/t × ' + fmt(d.volume) + ' kg déclarés)');
+    const sept = estPhraseSept(d.commentaire);
+    if (sept && d.premium !== null) OK.push('Prime ' + d.premium + ' USD : déclarée au taux du 1er septembre 2026 (70 FCFA/kg ; référence ≈ ' + (Math.round(d.volume * PRIME_FCFA_KG / TAUX_USD_SEPT * 100) / 100).toFixed(2) + ' USD) : montant différent de 121,06 USD/t toléré');
+    else ctrl(d.premium !== null && Math.abs(d.premium - attendu) <= 0.011, 'Prime ' + d.premium + ' USD = ' + PRIME_USD_TONNE + ' USD/t × ' + fmt(d.volume) + ' kg', 'Prime ' + d.premium + ' USD ≠ attendu ' + attendu.toFixed(2) + ' USD (' + PRIME_USD_TONNE + ' USD/t × ' + fmt(d.volume) + ' kg déclarés)');
     ctrl(d.totalID === 0, 'Total ID (USD) = 0', 'Total ID (USD) = ' + d.totalID + ' au lieu de 0');
     // Commentaire de la déclaration : la phrase sur la prime utilisée doit y figurer (espaces, accents et ponctuation ne comptent pas)
-    ctrl(NS(d.commentaire).indexOf(NS(PHRASE_PRIME)) >= 0, 'Commentaire : phrase sur la prime utilisée présente', d.commentaire ? 'Commentaire « ' + d.commentaire + ' » : la phrase sur la prime utilisée est absente' : 'Commentaire vide : la phrase sur la prime utilisée est absente (« ' + PHRASE_PRIME + ' »)');
+    ctrl(sept || NS(d.commentaire).indexOf(NS(PHRASE_PRIME)) >= 0, sept ? 'Commentaire : phrase sur la prime au taux du 1er septembre 2026 (70 FCFA/kg) : acceptée' : 'Commentaire : phrase sur la prime utilisée présente', d.commentaire ? 'Commentaire « ' + d.commentaire + ' » : la phrase sur la prime utilisée est absente' : 'Commentaire vide : la phrase sur la prime utilisée est absente (« ' + PHRASE_PRIME + ' »)');
     // Pièces jointes : liasse = connaissement + ticket de pesée
     const pj = d.pieces || [];
     // Décision de Nabi (13/12) : ce qui compte, c'est qu'un document soit déposé. Le nom du fichier peut être différent de celui d'ORIGEN (« B16.pdf », « C1.pdf »…) : il n'est plus exigé.
@@ -204,7 +211,7 @@
       OK.push(pj.length + ' pièce' + (pj.length > 1 ? 's' : '') + ' jointe' + (pj.length > 1 ? 's' : '') + ' : ' + pj.join(' + ') + (aPes ? (aCon ? ' (ticket + connaissement reconnus)' : ' (ticket de pesée reconnu)') : ' (noms libres, acceptés : l\u2019important est que le document soit déposé)'));
     }
     if (d.redevance !== null) OK.push('Redevance de participation : ' + d.redevance + ' USD (calculée par RACP)');
-    return { E, X, OK };
+    return { E, X, OK, primeSept: (sept && d.premium !== null) ? d.premium : null };
   }
 
   // Page « Confirmer la transaction » : on ne clique que si elle correspond exactement à la ligne ordonnée (connaissement, volume, prime, acheteur).
@@ -462,7 +469,7 @@
         for (let t = 0; t < 2 && !(det.activite || det.vendeurRef || det.vendeurNom); t++) { await attendre(1500); det = await chargerDetail(l.href); }
         if (!(det.activite || det.vendeurRef || det.vendeurNom)) { pannes++; v.niveau = 'examiner'; v.illisible = true; v.raisons = ['Fiche RACP illisible (champs vides) : relue au prochain tour, ne pas valider tant qu\u2019elle n\u2019est pas lue']; continue; }
         const res = controleDetail(det, l, parConn[l.refVendeur]);
-        v.ok = res.OK;
+        v.ok = res.OK; if (res.primeSept !== null && res.primeSept !== undefined) v.primeDeclaree = res.primeSept;
         if (res.E.length) { v.niveau = 'erreur'; const volDetail = res.E.some((e) => /^Volume commercé/.test(e)); v.raisons = res.E.concat(v.raisons.filter((x) => !/^Conforme/.test(x) && !(volDetail && /^(Écart de|Volume :)/.test(x)))); }
         else if (res.X.length || (v.niveau !== 'ok' && v.niveau !== 'arrondi')) { v.niveau = v.niveau === 'erreur' ? 'erreur' : 'examiner'; v.raisons = v.raisons.filter((x) => !/^Conforme/.test(x)).concat(res.X); }
         else v.raisons = ['Conforme au guide et à ORIGEN (' + res.OK.length + ' points) : ' + fmt(parConn[l.refVendeur].net) + ' kg net payé, prime ' + usd(parConn[l.refVendeur].net).toFixed(2) + ' USD' + (v.niveau === 'arrondi' ? ' — écart d\u2019arrondi de 1 kg toléré' : '')];
@@ -550,7 +557,7 @@
   async function pousser(dc) {
     const lignes = dc.lignes.filter((l) => l.statut === 'A confirmer' || l.statut === 'Confirmé').map((l) => {
       const v = dc.ev.verdicts[l.id];
-      return v && ['ok', 'arrondi', 'examiner', 'erreur'].indexOf(v.niveau) >= 0 ? { id: l.id, connaissement: l.refVendeur, cooperative: l.de, acheteur: l.vers, volume: l.volume, prime: usd(l.volume), statut: l.statut, niveau: v.niveau, raisons: v.raisons } : null;
+      return v && ['ok', 'arrondi', 'examiner', 'erreur'].indexOf(v.niveau) >= 0 ? { id: l.id, connaissement: l.refVendeur, cooperative: l.de, acheteur: l.vers, volume: l.volume, prime: (v.primeDeclaree !== undefined ? v.primeDeclaree : usd(l.volume)), statut: l.statut, niveau: v.niveau, raisons: v.raisons } : null;
     }).filter(Boolean).slice(0, 500);
     const n = (x) => lignes.filter((l) => l.niveau === x && l.statut === 'A confirmer').length;
     messageRobot = 'Tour : ' + lignes.length + ' ligne(s), ' + (n('ok') + n('arrondi')) + ' à valider, ' + n('examiner') + ' à examiner, ' + n('erreur') + ' erreur(s)'
@@ -580,9 +587,9 @@
 
   // Ouvre la page « Confirmer la transaction » dans un onglet en arrière-plan : cet onglet (même script) la vérifie puis clique « Confirmer ».
   // Ici on attend son compte rendu, puis on relit le statut de la transaction sur RACP.
-  function confirmerLigne(l, href, essai) {
+  function confirmerLigne(l, href, essai, primeDeclaree) {
     return new Promise((resolve) => {
-      const job = { id: l.id, conn: l.refVendeur, volume: Math.round(l.volume), prime: usd(l.volume), essai, etat: 'a_faire', t0: Date.now(), msg: '' };
+      const job = { id: l.id, conn: l.refVendeur, volume: Math.round(l.volume), prime: (primeDeclaree !== undefined && primeDeclaree !== null ? primeDeclaree : usd(l.volume)), essai, etat: 'a_faire', t0: Date.now(), msg: '' };
       GM_setValue('job', JSON.stringify(job));
       let tab = null; try { tab = GM_openInTab(href, { active: false, insert: true, setParent: true }); } catch (e) { /* ignoré */ }
       const fermer = () => { try { if (tab && tab.close) tab.close(); } catch (e) { /* ignoré */ } };
@@ -623,7 +630,7 @@
       if (!href) { await resultat(l.id, 'echec', 'Bouton « Confirm » introuvable sur la ligne (rien cliqué)'); continue; }
       dire('<b>' + (essai ? '🧪 Essai à blanc' : 'Validation') + ' : ' + esc(l.refVendeur) + '…</b>');
       await resultat(l.id, 'en_cours', essai ? 'Essai à blanc en cours…' : 'Validation en cours…');
-      const res = await confirmerLigne(l, href, essai);
+      const res = await confirmerLigne(l, href, essai, v.primeDeclaree);
       await resultat(l.id, res.etat, res.message); faits++;
       if (res.stop) break;   // un doute : on arrête tout, rien d’autre n’est cliqué
       await attendre(1500);
