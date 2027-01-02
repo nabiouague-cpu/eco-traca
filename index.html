@@ -6534,7 +6534,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2027-01-02-1730';
+const APP_VERSION = '2027-01-02-1815';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -8854,7 +8854,7 @@ async function ocTracageAnnulerDerniereOk(){
 const LOTS_TYPES_CACAO = ['Ordinaire', 'RA', 'Fairtrade', 'Cocoa Horizon'];
 // Libelle affiche pour un type de cacao dans les listes deroulantes -- le code reste la valeur stockee
 // (inchangee pour ne pas casser les contrats/series/lots deja enregistres avec 'RA').
-function lotsLibelleTypeCacao(t){ return t==='RA' ? 'Rainforest Alliance' : (t||''); }
+function lotsLibelleTypeCacao(t){ return t==='RA' ? 'Rainforest Alliance' : (t==='Cocoa Horizon' ? 'Cocoa Horizons' : (t||'')); }
 // Logo de la certification d'un type de cacao (RA, Fairtrade), petit, devant le libelle ; rien pour les autres types.
 function lotsLogoTypeCacao(t, taille){
   taille = taille||22;
@@ -8947,8 +8947,11 @@ async function lotsSiteAjouterDepuisSelect(sel, apres){
   if (sel.value!=='__autre') { if (apres) apres(); return; }
   const nom = (prompt('Nom du site d\'usinage :')||'').trim(); if (!nom){ sel.value=''; if (apres) apres(); return; }
   const code = (prompt('Code du site (Conseil Café-Cacao, ex. US34) :')||'').trim().toUpperCase(); if (!code){ sel.value=''; if (apres) apres(); return; }
-  const ville = (prompt('Ville (facultatif) :')||'').trim();
-  const ligne = { code, nom, ville: ville||null, actif:true };
+  const portSaisi = (prompt('Port de l\'usine (Abidjan ou San-Pédro) :', usinePortDuCode(code))||'').trim();
+  const port = usinePortNorm(portSaisi);
+  if (!port){ showToast('Port non reconnu : écris Abidjan ou San-Pédro.'); sel.value=''; if (apres) apres(); return; }
+  const incoh = usineCodeVsPort(code, port); if (incoh){ showToast(incoh); sel.value=''; if (apres) apres(); return; }
+  const ligne = { code, nom, ville: port, actif:true };
   const { error } = await supabaseClient.from('sites_usinage').upsert(ligne);
   if (error){ showToast('Échec : '+error.message); sel.value=''; if (apres) apres(); return; }
   state.sitesUsinage = (state.sitesUsinage||[]).filter(x=>x.code!==code).concat([ligne]);
@@ -15528,6 +15531,41 @@ function ccBasculerClient(client){ state.ccClientsOuverts = state.ccClientsOuver
 // sites_usinage.contrat (usine → client), cooperatives.client (coopérative → client) ; une coopérative qui livre AUSSI pour un autre
 // client est notée dans clients_meta.specifs.coops_aussi de cet autre client.
 const FC_NATURES = ['Ordinaire','Rainforest Alliance','Cocoa Horizons','Fairtrade'];
+// Choix communs à tous les formulaires : un seul type de cacao (pas de « certifié » à part), le port de l'usine, la campagne et le délai par défaut.
+const TYPES_CACAO_CHOIX = [['Ordinaire','Ordinaire'],['RA','Rainforest Alliance'],['Fairtrade','Fairtrade'],['Cocoa Horizon','Cocoa Horizons']];
+const UX_PORTS = ['Abidjan','San-Pédro'];
+function typeCacaoDepuisTexte(txt){ const t = qcNormaliserTexte(txt); if (!t) return ''; return (t==='ra'||t==='rainforest alliance'||t==='rainforest') ? 'RA' : t==='ordinaire' ? 'Ordinaire' : (t==='fairtrade'||t==='fair trade') ? 'Fairtrade' : (t==='coh'||t.startsWith('cocoa horizon')) ? 'Cocoa Horizon' : null; }
+function campagneParDefaut(){
+  const f = finCampagneId(); if (f) return f;
+  const now = new Date(), y = now.getFullYear(), camps = (state.campagnes||[]).slice();
+  const c = camps.find(x=>{ const m = String(x.nom).match(/(\d{4}).*?(\d{4})/); return m && (now.getMonth()>=9 ? Number(m[1])===y : Number(m[2])===y); });
+  return (c || camps.sort((a,b)=>String(b.nom).localeCompare(String(a.nom)))[0] || {}).id || '';
+}
+function periodeParDefaut(campagneId){ const p = ttPeriodes(campagneId); if (!p.length) return ''; return (new Date().getMonth()+1)<=3 ? p[1] : p[0]; }   // janvier-mars : JM ; sinon OD
+function usinePortNorm(v){ const t = qcNormaliserTexte(v).replace(/\s+/g,''); if (!t) return ''; if (t==='abidjan'||t==='abj') return 'Abidjan'; if (t==='sanpedro'||t==='sp') return 'San-Pédro'; return null; }
+function usinePortDuCode(code){ const c = String(code||'').trim().toUpperCase(); return c.startsWith('UA') ? 'Abidjan' : c.startsWith('US') ? 'San-Pédro' : ''; }
+// Message d'erreur si le code de l'usine ne correspond pas au port (UA = Abidjan, US = San-Pédro), sinon ''.
+function usineCodeVsPort(code, port){
+  const att = usinePortDuCode(code), p = usinePortNorm(port); if (!att || !p || att===p) return '';
+  const c = String(code).trim().toUpperCase();
+  return 'Le code '+c+' commence par '+c.slice(0,2)+' (usine '+(att==='Abidjan'?'d\'Abidjan':'de San-Pédro')+') mais le port indiqué est '+p+'. Vérifiez le code (UA = Abidjan, US = San-Pédro) ou le port.';
+}
+function usinePortOptionsHtml(valeur){ return '<option value="">Port…</option>'+UX_PORTS.map(x=>'<option'+(x===valeur?' selected':'')+'>'+x+'</option>').join(''); }
+function usineNouvFormHtml(N, pref){
+  return '<div style="margin-top:10px;background:var(--surface-2);border-radius:10px;padding:12px 14px"><div style="font-weight:600;font-size:13px;margin-bottom:6px">Nouvelle usine</div>'
+    + '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:0 12px">'
+    + '<label class="field">Nom de l\'usine<input type="text" value="'+esc(N.nom)+'" oninput="'+pref+'Set(\'nom\',this.value)"></label>'
+    + '<label class="field">Code (ex. US34 ou UA10)<input type="text" value="'+esc(N.code)+'" oninput="'+pref+'Set(\'code\',this.value)" onchange="'+pref+'CodeFini()"></label>'
+    + '<label class="field">Port<select onchange="'+pref+'Set(\'port\',this.value);render()">'+usinePortOptionsHtml(N.port)+'</select></label></div>'
+    + '<div style="display:flex;gap:8px"><button class="btn btn-primary btn-compact" onclick="'+pref+'Valider()">Ajouter l\'usine</button><button class="btn btn-compact" onclick="'+pref+'Annuler()">Annuler</button></div></div>';
+}
+// Vérifie une nouvelle usine saisie à la main ; renvoie '' si tout va bien, sinon le message à montrer.
+function usineNouvVerifier(N){
+  const nom = String(N.nom||'').trim(), code = String(N.code||'').trim().toUpperCase();
+  if (!nom) return 'Indique le nom de l\'usine.'; if (!code) return 'Indique le code de l\'usine.'; if (!N.port) return 'Choisis le port (Abidjan ou San-Pédro).';
+  if (lotsSiteParCode(code)) return 'Le code '+code+' existe déjà : choisis-le dans la liste.';
+  return usineCodeVsPort(code, N.port);
+}
 let _fcCoopClientsCache = null;
 // Clients servis par une coopérative : son client d'affiliation, ceux où elle est notée « aussi », celui choisi sur chacun de ses camions,
 // et celui de l'usine où elle décharge. Deux clients ou plus = chaque camion de cette coopérative sans client choisi est « à confirmer ».
@@ -15639,17 +15677,7 @@ async function fcUsineAjouter(sel){
   const F = state.ccFiche; const code = sel.value; sel.value = '';
   if (!F || F.nouveau || !code) return;
   const client = F.client;
-  if (code==='__nouvelle'){
-    const nom = (prompt('Nom de l\'usine :')||'').trim(); if (!nom) return;
-    const nouveau = (prompt('Code de l\'usine (Conseil Café-Cacao, ex. US34) :')||'').trim().toUpperCase(); if (!nouveau) return;
-    if (lotsSiteParCode(nouveau)){ showToast('Le code '+nouveau+' existe déjà : choisis-le dans la liste.'); return; }
-    const ville = (prompt('Ville (facultatif) :')||'').trim();
-    const ligne = { code:nouveau, nom, ville:ville||null, actif:true, contrat:client };
-    const { error } = await supabaseClient.from('sites_usinage').insert(ligne);
-    if (error){ showToast('Échec : '+error.message); return; }
-    state.sitesUsinage = (state.sitesUsinage||[]).concat([ligne]);
-    render(); showToast('Usine '+nom+' ajoutée au client '+client+'.', 'success'); return;
-  }
+  if (code==='__nouvelle'){ F.usineNouv = { nom:'', code:'', port:'' }; render(); return; }
   const site = lotsSiteParCode(code); if (!site) return;
   if (site.contrat && ccClefClient(site.contrat)!==ccClefClient(client)){
     // Usine déjà à un autre client : on la PARTAGE (l'autre client la garde) ; les camions qui y déchargent sont alors « à confirmer ».
@@ -15662,6 +15690,18 @@ async function fcUsineAjouter(sel){
   if (error){ showToast('Échec : '+error.message); return; }
   site.contrat = client; _fcCoopClientsCache = null;
   render(); showToast(site.nom+' : les camions déchargés ici iront chez '+client+'.', 'success');
+}
+function fcUsineNouvSet(k,v){ const F = state.ccFiche; if (F && F.usineNouv) F.usineNouv[k] = v; }
+function fcUsineNouvCodeFini(){ const F = state.ccFiche, N = F && F.usineNouv; if (N && !N.port && usinePortDuCode(N.code)){ N.port = usinePortDuCode(N.code); render(); } }
+function fcUsineNouvAnnuler(){ const F = state.ccFiche; if (F){ F.usineNouv = null; render(); } }
+async function fcUsineNouvValider(){
+  const F = state.ccFiche, N = F && F.usineNouv; if (!N) return;
+  const msg = usineNouvVerifier(N); if (msg){ showToast(msg); return; }
+  const ligne = { code:String(N.code).trim().toUpperCase(), nom:String(N.nom).trim(), ville:N.port, actif:true, contrat:F.client };
+  const { error } = await supabaseClient.from('sites_usinage').insert(ligne);
+  if (error){ showToast('Échec : '+error.message); return; }
+  state.sitesUsinage = (state.sitesUsinage||[]).concat([ligne]); F.usineNouv = null; _fcCoopClientsCache = null;
+  render(); showToast('Usine '+ligne.nom+' ajoutée au client '+F.client+'.', 'success');
 }
 async function fcUsineRetirer(code){
   const F = state.ccFiche; const site = lotsSiteParCode(code); if (!F || !site) return;
@@ -15779,7 +15819,7 @@ async function fcModeleTelecharger(){
       if (i===4) c.numFmt = '#,##0.###'; if (i===5) c.numFmt = '#,##0.00';
     }
     if (campagnes.length) liste(S2.getCell(r,2), 'Listes!$A$2:$A$'+(campagnes.length+1));
-    liste(S2.getCell(r,3), '"'+LOTS_TYPES_CACAO.join(',')+'"'); liste(S2.getCell(r,4), '"'+OC_NIVEAUX_TRACABILITE.join(',')+'"');
+    liste(S2.getCell(r,3), '"'+TYPES_CACAO_CHOIX.map(x=>x[1]).join(',')+'"'); liste(S2.getCell(r,4), '"'+OC_NIVEAUX_TRACABILITE.join(',')+'"');
     liste(S2.getCell(r,7), '"'+FC_DEVISES_XL.map(x=>x[0]).join(',')+'"'); liste(S2.getCell(r,8), '"FOB,CIF"');
     if (periodes.length) liste(S2.getCell(r,9), 'Listes!$B$2:$B$'+(periodes.length+1));
     liste(S2.getCell(r,12), '"Actif,Clos"');
@@ -15787,14 +15827,14 @@ async function fcModeleTelecharger(){
   // Feuille 3 : usines de déchargement
   const S3 = wb.addWorksheet('Usines', { views:[{ state:'frozen', ySplit:4 }] });
   qcBandeauTitre(S3, 3, 'USINES DE DÉCHARGEMENT', 'Les usines où se déchargent les camions de ce client : quand un camion décharge dans l\'une d\'elles, ORIGEN sait pour quel client il est. Si l\'usine sert déjà un autre client, elle sera partagée.');
-  entete(S3, 4, ['Nom de l\'usine *','Code de l\'usine *','Ville (facultatif)']); S3.columns = [{ width:36 }, { width:18 }, { width:24 }];
-  for (let k=0; k<30; k++) for (let i=0; i<3; i++){ const c = S3.getCell(5+k,i+1); if (k===0){ c.value = ['EXEMPLE — à effacer','UX00','Abidjan'][i]; qcStyleCellule(c, { fill:QC_XL.gris, italique:true, couleur:QC_XL.grisTxt }); } else saisie(c); }
+  entete(S3, 4, ['Nom de l\'usine *','Code de l\'usine *','Port (Abidjan ou San-Pédro)']); S3.columns = [{ width:36 }, { width:18 }, { width:28 }];
+  for (let k=0; k<30; k++){ for (let i=0; i<3; i++){ const c = S3.getCell(5+k,i+1); if (k===0){ c.value = ['EXEMPLE — à effacer','US00','San-Pédro'][i]; qcStyleCellule(c, { fill:QC_XL.gris, italique:true, couleur:QC_XL.grisTxt }); } else saisie(c); } liste(S3.getCell(5+k,3), '"'+UX_PORTS.join(',')+'"'); }
   // Feuille 4 : séries de numéros de lot (par campagne, usine et type de cacao)
   const S4 = wb.addWorksheet('Séries de lots', { views:[{ state:'frozen', ySplit:4 }] });
   const colsS = [['Campagne *',22],['Code de l\'usine',16],['Type de cacao *',18],['Projet (facultatif)',20],['Premier n° de lot *',18],['Dernier n° de lot (facultatif)',20]];
   qcBandeauTitre(S4, colsS.length, 'SÉRIES DE NUMÉROS DE LOT', 'Une ligne par série : la campagne, l\'usine, le type de cacao et le premier numéro de lot (par exemple 3301). Le dernier numéro est facultatif : laissez-le vide si la série se poursuit.');
   entete(S4, 4, colsS.map(x=>x[0])); S4.columns = colsS.map(x=>({ width:x[1] }));
-  const exS = ['EXEMPLE — à effacer', 'UX00', 'RA', '', 3301, 3320];
+  const exS = ['EXEMPLE — à effacer', 'US00', 'Rainforest Alliance', '', 3301, 3320];
   for (let k=0; k<60; k++){
     const r = 5+k;
     for (let i=0; i<colsS.length; i++){
@@ -15804,7 +15844,7 @@ async function fcModeleTelecharger(){
     }
     if (campagnes.length) liste(S4.getCell(r,1), 'Listes!$A$2:$A$'+(campagnes.length+1));
     if (codesUsines.length) liste(S4.getCell(r,2), 'Listes!$C$2:$C$'+(codesUsines.length+1), 'Ce code n\'est pas dans ORIGEN : ajoutez l\'usine dans la feuille Usines.');
-    liste(S4.getCell(r,3), '"'+LOTS_TYPES_CACAO.join(',')+'"');
+    liste(S4.getCell(r,3), '"'+TYPES_CACAO_CHOIX.map(x=>x[1]).join(',')+'"');
   }
   const L = wb.addWorksheet('Listes', { state:'hidden' });   // dernière feuille, masquée : alimente les listes déroulantes
   L.getCell('A1').value = 'Campagnes'; L.getCell('B1').value = 'Périodes'; L.getCell('C1').value = 'Codes usines';
@@ -15854,7 +15894,7 @@ function fcModeleAnalyser(wb, nomFichier){
         prix:col(h=>h.startsWith('prix')), dev:col(h=>h.startsWith('devise')), inc:col(h=>h.startsWith('incoterm')), per:col(h=>h.startsWith('periode')), cond:col(h=>h.startsWith('conditions')),
         cv:col(h=>h.includes('cv')), st:col(h=>h.startsWith('statut')), notes:col(h=>h.startsWith('notes')) };
       const g = (r,i)=>i>=0 ? r[i] : '';
-      const unique = (state.campagnes||[]).length===1 ? state.campagnes[0] : null;
+      const unique = (state.campagnes||[]).find(x=>x.id===campagneParDefaut()) || null;
       for (let i=li+1; i<sct.length; i++){
         const r = sct[i]; if (r.every(c=>!txt(c)) || /^exemple/i.test(txt(g(r,C.ref)))) continue;
         const o = { ligne:i+1, ref:txt(g(r,C.ref)), erreurs:[], avert:[] };
@@ -15863,8 +15903,7 @@ function fcModeleAnalyser(wb, nomFichier){
         if (cn) camp = (state.campagnes||[]).find(x=>qcNormaliserTexte(x.nom)===qcNormaliserTexte(cn)); else camp = unique;
         if (!camp) o.erreurs.push(cn ? 'campagne « '+cn+' » inconnue' : 'campagne manquante'); else { o.campagne_id = camp.id; o.campagne = camp.nom; }
         const t = qcNormaliserTexte(g(r,C.type));
-        if (t){ o.type = (t==='ra'||t==='rainforest alliance') ? 'RA' : t==='ordinaire' ? 'Ordinaire' : t==='fairtrade' ? 'Fairtrade' : t.startsWith('cocoa horizon') ? 'Cocoa Horizon' : null; if (!o.type) o.avert.push('type « '+txt(g(r,C.type))+' » non reconnu'); }
-        else o.avert.push('type de cacao non indiqué');
+        if (t){ o.type = typeCacaoDepuisTexte(g(r,C.type)); if (!o.type) o.avert.push('type « '+txt(g(r,C.type))+' » non reconnu'); }
         const nv = qcNormaliserTexte(g(r,C.niv)); if (nv){ o.niveau = OC_NIVEAUX_TRACABILITE.find(x=>qcNormaliserTexte(x)===nv) || null; if (!o.niveau) o.avert.push('niveau « '+txt(g(r,C.niv))+' » non reconnu'); }
         const vol = fcNum(g(r,C.vol)); if (vol>0) o.volume_kg = Math.round(vol*1000);
         const px = fcNum(g(r,C.prix)); if (px>0){
@@ -15882,6 +15921,7 @@ function fcModeleAnalyser(wb, nomFichier){
           const ex = (state.contratsClients||[]).find(c=>ccClefClient(c.client||'')===ccClefClient(nomClient) && qcNormaliserTexte(c.reference||'')===qcNormaliserTexte(o.ref) && c.campagne_id===o.campagne_id);
           if (ex) o.existantId = ex.id;
         }
+        if (!o.erreurs.length && !o.existantId){ if (!o.type && !t) o.type = 'RA'; if (!o.periode) o.periode = periodeParDefaut(o.campagne_id) || undefined; }   // nouveau contrat : choix par défaut (Rainforest Alliance, OD/JM du moment)
         P.contrats.push(o);
       }
     }
@@ -15891,11 +15931,16 @@ function fcModeleAnalyser(wb, nomFichier){
     const li = su.findIndex(r=>r.some(c=>qcNormaliserTexte(c).startsWith('nom de l usine')));
     for (let i=(li<0?0:li+1); i<su.length; i++){
       const r = su[i]; if (vide(r[0]) && vide(r[1])) continue; if (/^exemple/i.test(txt(r[0]))) continue;
-      const nom = txt(r[0]), code = txt(r[1]).toUpperCase(), ville = txt(r[2]); const o = { ligne:i+1, nom, code, ville };
+      const nom = txt(r[0]), code = txt(r[1]).toUpperCase(), portTxt = txt(r[2]); const o = { ligne:i+1, nom, code, ville:'' };
       if (!code){ o.statut = 'erreur'; o.msg = 'code manquant'; }
       else {
-        const s = lotsSiteParCode(code);
-        if (!s){ if (!nom){ o.statut = 'erreur'; o.msg = 'usine inconnue : indiquez aussi son nom'; } else o.statut = 'creer'; }
+        const s = lotsSiteParCode(code), pn = usinePortNorm(portTxt);
+        if (!s){
+          if (!nom){ o.statut = 'erreur'; o.msg = 'usine inconnue : indiquez aussi son nom'; }
+          else if (pn===null){ o.statut = 'erreur'; o.msg = 'port « '+portTxt+' » non reconnu (Abidjan ou San-Pédro)'; }
+          else if (usineCodeVsPort(code, pn||portTxt)){ o.statut = 'erreur'; o.msg = usineCodeVsPort(code, pn); }
+          else { o.ville = pn || usinePortDuCode(code); if (!o.ville){ o.statut = 'erreur'; o.msg = 'port manquant (Abidjan ou San-Pédro)'; } else o.statut = 'creer'; }
+        }
         else { o.nom = s.nom; if (s.contrat && nomClient && ccClefClient(s.contrat)===ccClefClient(nomClient)) o.statut = 'deja'; else if (nomClient && fcUsinesAussiCodes(nomClient).includes(code)) o.statut = 'deja'; else if (s.contrat){ o.statut = 'partager'; o.msg = 'déjà l\'usine de '+clientCanonique(s.contrat)+' : elle sera partagée'; } else o.statut = 'rattacher'; }
       }
       P.usines.push(o);
@@ -15909,17 +15954,17 @@ function fcModeleAnalyser(wb, nomFichier){
       const H = ssl[li].map(c=>qcNormaliserTexte(c)), col = f=>H.findIndex(f);
       const C = { camp:col(h=>h.startsWith('campagne')), usine:col(h=>h.includes('usine')), type:col(h=>h.startsWith('type')), prog:col(h=>h.startsWith('projet')), deb:col(h=>h.startsWith('premier')), fin:col(h=>h.startsWith('dernier')) };
       const g = (r,i)=>i>=0 ? r[i] : '';
-      const unique = (state.campagnes||[]).length===1 ? state.campagnes[0] : null, vus = new Set();
+      const unique = (state.campagnes||[]).find(x=>x.id===campagneParDefaut()) || null, vus = new Set();
       for (let i=li+1; i<ssl.length; i++){
         const r = ssl[i]; if (r.every(c=>!txt(c)) || /^exemple/i.test(txt(g(r,C.camp)))) continue;
         const o = { ligne:i+1, code:txt(g(r,C.usine)).toUpperCase(), programme:txt(g(r,C.prog)), statut:'creer' };
         const cn = txt(g(r,C.camp)); let camp = cn ? (state.campagnes||[]).find(x=>qcNormaliserTexte(x.nom)===qcNormaliserTexte(cn)) : unique;
         if (camp){ o.campagne_id = camp.id; o.campagne = camp.nom; }
-        const t = qcNormaliserTexte(g(r,C.type)); o.type = (t==='ra'||t==='rainforest alliance') ? 'RA' : t==='ordinaire' ? 'Ordinaire' : t==='fairtrade' ? 'Fairtrade' : t.startsWith('cocoa horizon') ? 'Cocoa Horizon' : null;
+        const t = qcNormaliserTexte(g(r,C.type)); o.type = t ? typeCacaoDepuisTexte(g(r,C.type)) : 'RA';
         o.debut = Math.round(fcNum(g(r,C.deb))); o.fin = Math.round(fcNum(g(r,C.fin))) || null;
         const err = [];
         if (!camp) err.push(cn ? 'campagne « '+cn+' » inconnue' : 'campagne manquante');
-        if (!o.type) err.push(t ? 'type « '+txt(g(r,C.type))+' » non reconnu' : 'type de cacao manquant');
+        if (!o.type) err.push('type « '+txt(g(r,C.type))+' » non reconnu');
         if (!(o.debut>0)) err.push('premier numéro manquant');
         else if (o.fin && o.fin<o.debut) err.push('dernier numéro plus petit que le premier');
         if (o.code && !lotsSiteParCode(o.code) && !P.usines.some(u=>u.code===o.code && (u.statut==='creer'||u.statut==='rattacher'||u.statut==='deja'||u.statut==='partager'))) err.push('usine « '+o.code+' » inconnue (ajoutez-la dans la feuille Usines)');
@@ -16080,10 +16125,10 @@ function fcFicheHtml(){
   const optsUsines = '<option value="">+ Ajouter une usine…</option>'+(state.sitesUsinage||[]).filter(s=>s.actif!==false && !codesPris.has(s.code)).slice().sort((a,b)=>String(a.nom).localeCompare(String(b.nom),'fr'))
     .map(s=>'<option value="'+esc(s.code)+'">'+esc(s.nom)+' ('+esc(s.code)+')'+(s.contrat?' — déjà : '+esc(s.contrat):'')+'</option>').join('')+'<option value="__nouvelle">Nouvelle usine (nom + code)…</option>';
   html += bloc('Usines de déchargement', 'Quand un camion décharge dans une de ces usines, ORIGEN sait déjà pour quel client il est.',
-    (usines.length ? '<table class="tbl-fiches" style="width:100%"><thead><tr><th>Nom de l\'usine</th><th>Code</th><th></th></tr></thead><tbody>'
-      + usines.map(s=>'<tr><td>'+esc(s.nom)+(s.ville?' <span class="hint" style="margin:0">'+esc(s.ville)+'</span>':'')+(usineClientsTous(s.code).size>=2?' <span class="badge warn" title="Cette usine sert plusieurs clients : chaque camion déchargé ici est à confirmer">partagée avec '+esc(Array.from(usineClientsTous(s.code).values()).filter(n=>ccClefClient(n)!==ccClefClient(client)).join(', '))+'</span>':'')+'</td><td>'+esc(s.code)+'</td><td style="text-align:right"><button class="btn-ghost btn-compact" onclick="fcUsineRetirer(\''+escJs(s.code)+'\')" title="Retirer cette usine du client">✕</button></td></tr>').join('')+'</tbody></table>'
+    (usines.length ? '<table class="tbl-fiches" style="width:100%"><thead><tr><th>Nom de l\'usine (port)</th><th>Code</th><th></th></tr></thead><tbody>'
+      + usines.map(s=>'<tr><td>'+esc(s.nom)+(s.ville?' <span class="hint" style="margin:0">'+esc(s.ville)+'</span>':'')+(usineCodeVsPort(s.code,s.ville)?' <span class="badge danger" title="'+esc(usineCodeVsPort(s.code,s.ville))+'">code ≠ port</span>':'')+(usineClientsTous(s.code).size>=2?' <span class="badge warn" title="Cette usine sert plusieurs clients : chaque camion déchargé ici est à confirmer">partagée avec '+esc(Array.from(usineClientsTous(s.code).values()).filter(n=>ccClefClient(n)!==ccClefClient(client)).join(', '))+'</span>':'')+'</td><td>'+esc(s.code)+'</td><td style="text-align:right"><button class="btn-ghost btn-compact" onclick="fcUsineRetirer(\''+escJs(s.code)+'\')" title="Retirer cette usine du client">✕</button></td></tr>').join('')+'</tbody></table>'
       : '<div class="hint">Aucune usine rattachée à ce client.</div>')
-    + '<div style="margin-top:10px"><select onchange="fcUsineAjouter(this)">'+optsUsines+'</select></div>');
+    + '<div style="margin-top:10px"><select onchange="fcUsineAjouter(this)">'+optsUsines+'</select></div>'+(F.usineNouv ? usineNouvFormHtml(F.usineNouv,'fcUsineNouv') : ''));
   // Coopératives affiliées
   const coops = fcCoopsDuClient(client), aussi = new Set(fcCoopsAussiIds(client));
   let nbAConf = 0;
@@ -16985,7 +17030,7 @@ function renderAchatsClientsDashboard(){
 }
 function contratClientOuvrir(id, clientPrefill){
   const c = id ? contratClientParId(id) : null;
-  state.modal = { type:'contratClient', payload: c ? Object.assign({}, c) : { campagne_id:(state.campagneFilter && state.campagneFilter!=='all')?state.campagneFilter:'', type_cacao:'RA', statut:'actif', client: clientPrefill||'' } };
+  state.modal = { type:'contratClient', payload: c ? Object.assign({}, c) : { campagne_id:campagneParDefaut(), type_cacao:'RA', periode_embarquement:periodeParDefaut(campagneParDefaut()), statut:'actif', client: clientPrefill||'' } };
   render();
 }
 async function contratClientEnregistrer(){
@@ -27425,7 +27470,7 @@ function ttOuvrir(cle){
   const lignes = (state.traitantCoops||[]).filter(r=>r.traitant===nom).map(r=>({ coop_id:r.cooperative_id, volume_t: Number(r.volume_kg)>0 ? Number(r.volume_kg)/1000 : '', type:r.type_cacao||'', periode:r.periode||'', campagne_id:r.campagne_id||'' }));
   const usines = (state.sitesUsinage||[]).filter(s=>s.actif!==false && nom && ocPartenaireCle(s)===nom).map(s=>({ code:s.code, nom:s.nom, ville:s.ville||'', base:true, rattache: !!s.traitant }));
   const g = nom ? ocPartenairesGroupes().find(x=>x.cle===nom) : null;
-  const camp = (lignes.find(l=>l.campagne_id)||{}).campagne_id || finCampagneId() || ((state.campagnes||[])[0]||{}).id || '';
+  const camp = (lignes.find(l=>l.campagne_id)||{}).campagne_id || campagneParDefaut() || ((state.campagnes||[])[0]||{}).id || '';
   state.ttFiche = { traitant:nom, nouveau:!nom, nom, campagne_id:camp, mode: (g && g.mode==='partenaire') ? 'partenaire' : 'nous', lignes, usines, retirees:[], avert:[], importResultat:null };
   render();
 }
@@ -27442,19 +27487,23 @@ function ttCoopRecherche(q){
 }
 function ttCoopAjouter(id){
   const F = state.ttFiche; if (!F || F.lignes.some(l=>String(l.coop_id)===String(id))) return;
-  F.lignes.push({ coop_id:id, volume_t:'', type:'', periode:'', campagne_id:F.campagne_id }); render();
+  F.lignes.push({ coop_id:id, volume_t:'', type:'RA', periode:periodeParDefaut(F.campagne_id), campagne_id:F.campagne_id }); render();
 }
 function ttUsineAjouter(sel){
   const F = state.ttFiche; const code = sel.value; sel.value = ''; if (!F || !code) return;
-  if (code==='__nouvelle'){
-    const nom = (prompt('Nom de l\'usine :')||'').trim(); if (!nom) return;
-    const c = (prompt('Code de l\'usine (Conseil Café-Cacao, ex. US34) :')||'').trim().toUpperCase(); if (!c) return;
-    if (lotsSiteParCode(c) || F.usines.some(u=>u.code===c)){ showToast('Le code '+c+' existe déjà : choisis-le dans la liste.'); return; }
-    const ville = (prompt('Ville (facultatif) :')||'').trim();
-    F.usines.push({ code:c, nom, ville, nouvelle:true }); render(); return;
-  }
+  if (code==='__nouvelle'){ F.usineNouv = { nom:'', code:'', port:'' }; render(); return; }
   const s = lotsSiteParCode(code); if (!s || F.usines.some(u=>u.code===code)) return;
   F.usines.push({ code, nom:s.nom, ville:s.ville||'', aRattacher:true }); render();
+}
+function ttUsineNouvSet(k,v){ const F = state.ttFiche; if (F && F.usineNouv) F.usineNouv[k] = v; }
+function ttUsineNouvCodeFini(){ const F = state.ttFiche, N = F && F.usineNouv; if (N && !N.port && usinePortDuCode(N.code)){ N.port = usinePortDuCode(N.code); render(); } }
+function ttUsineNouvAnnuler(){ const F = state.ttFiche; if (F){ F.usineNouv = null; render(); } }
+function ttUsineNouvValider(){
+  const F = state.ttFiche, N = F && F.usineNouv; if (!N) return;
+  const msg = usineNouvVerifier(N); if (msg){ showToast(msg); return; }
+  const code = String(N.code).trim().toUpperCase();
+  if (F.usines.some(u=>u.code===code)){ showToast('Le code '+code+' est déjà dans la liste.'); return; }
+  F.usines.push({ code, nom:String(N.nom).trim(), ville:N.port, nouvelle:true }); F.usineNouv = null; render();
 }
 function ttUsineRetirer(code){
   const F = state.ttFiche; if (!F) return; const u = F.usines.find(x=>x.code===code); if (!u) return;
@@ -27535,16 +27584,16 @@ async function ttModeleTelecharger(){
   S1.columns = [{ width:26 }, { width:42 }, { width:50 }];
   const S2 = wb.addWorksheet('Usines', { views:[{ state:'frozen', ySplit:4 }] });
   qcBandeauTitre(S2, 3, 'USINES DE DÉCHARGEMENT', 'Les usines où se déchargent les camions des coopératives de ce traitant.');
-  entete(S2, 4, ['Nom de l\'usine *','Code de l\'usine *','Ville (facultatif)']); S2.columns = [{ width:36 }, { width:18 }, { width:24 }];
-  for (let k=0; k<20; k++) for (let i=0; i<3; i++){ const c = S2.getCell(5+k,i+1); if (k===0){ c.value = ['EXEMPLE — à effacer','UX00','Abidjan'][i]; qcStyleCellule(c, { fill:QC_XL.gris, italique:true, couleur:QC_XL.grisTxt }); } else saisie(c); }
+  entete(S2, 4, ['Nom de l\'usine *','Code de l\'usine *','Port (Abidjan ou San-Pédro)']); S2.columns = [{ width:36 }, { width:18 }, { width:28 }];
+  for (let k=0; k<20; k++){ for (let i=0; i<3; i++){ const c = S2.getCell(5+k,i+1); if (k===0){ c.value = ['EXEMPLE — à effacer','US00','San-Pédro'][i]; qcStyleCellule(c, { fill:QC_XL.gris, italique:true, couleur:QC_XL.grisTxt }); } else saisie(c); } liste(S2.getCell(5+k,3), '"'+UX_PORTS.join(',')+'"'); }
   const S3 = wb.addWorksheet('Coopératives', { views:[{ state:'frozen', ySplit:4 }] });
   qcBandeauTitre(S3, 4, 'COOPÉRATIVES AFFILIÉES', 'Une ligne par coopérative : son nom (à choisir dans la liste), le volume affilié au traitant en tonnes, le type de cacao et le délai d\'exécution (OD ou JM).');
   entete(S3, 4, ['Coopérative *','Volume affilié (tonnes)','Type de cacao','Délai d\'exécution (OD / JM)']); S3.columns = [{ width:44 }, { width:18 }, { width:18 }, { width:22 }];
   for (let k=0; k<300; k++){
     const r = 5+k;
-    for (let i=0; i<4; i++){ const c = S3.getCell(r,i+1); if (k===0){ c.value = ['EXEMPLE — à effacer', 120, 'RA', periodes[0]||'OD 2026'][i]; qcStyleCellule(c, { fill:QC_XL.gris, italique:true, couleur:QC_XL.grisTxt }); } else saisie(c); if (i===1) c.numFmt = '#,##0.###'; }
+    for (let i=0; i<4; i++){ const c = S3.getCell(r,i+1); if (k===0){ c.value = ['EXEMPLE — à effacer', 120, 'Rainforest Alliance', periodes[0]||'OD 2026'][i]; qcStyleCellule(c, { fill:QC_XL.gris, italique:true, couleur:QC_XL.grisTxt }); } else saisie(c); if (i===1) c.numFmt = '#,##0.###'; }
     if (coops.length) liste(S3.getCell(r,1), 'Listes!$C$2:$C$'+(coops.length+1), 'Ce nom n\'est pas dans la liste d\'ORIGEN : il ne pourra pas être repris.');
-    liste(S3.getCell(r,3), '"'+LOTS_TYPES_CACAO.join(',')+'"');
+    liste(S3.getCell(r,3), '"'+TYPES_CACAO_CHOIX.map(x=>x[1]).join(',')+'"');
     liste(S3.getCell(r,4), periodes.length ? 'Listes!$B$2:$B$'+(periodes.length+1) : '"OD,JM"');
   }
   const L = wb.addWorksheet('Listes', { state:'hidden' });
@@ -27576,11 +27625,16 @@ function ttModeleAppliquerAuFormulaire(wb, nomFichier){
     const li = su.findIndex(r=>r.some(c=>qcNormaliserTexte(c).startsWith('nom de l usine')));
     for (let i=(li<0?0:li+1); i<su.length; i++){
       const r = su[i]; if (r.every(c=>!txt(c)) || /^exemple/i.test(txt(r[0]))) continue;
-      const un = txt(r[0]), code = txt(r[1]).toUpperCase(), ville = txt(r[2]);
+      const un = txt(r[0]), code = txt(r[1]).toUpperCase(), portTxt = txt(r[2]), pn = usinePortNorm(portTxt);
       if (!code){ avert.push('Usine ligne '+(i+1)+' : code manquant, ignorée.'); continue; }
       if (F.usines.some(u=>u.code===code)) continue;
       const s = lotsSiteParCode(code);
-      if (!s){ if (!un){ avert.push('Usine '+code+' : inconnue, indiquez aussi son nom : ignorée.'); continue; } F.usines.push({ code, nom:un, ville, nouvelle:true }); nbU++; }
+      if (!s){
+        if (!un){ avert.push('Usine '+code+' : inconnue, indiquez aussi son nom : ignorée.'); continue; }
+        if (pn===null){ avert.push('Usine '+code+' : port « '+portTxt+' » non reconnu (Abidjan ou San-Pédro) : ignorée.'); continue; }
+        const port = pn || usinePortDuCode(code); if (!port){ avert.push('Usine '+code+' : port manquant (Abidjan ou San-Pédro) : ignorée.'); continue; }
+        const incoh = usineCodeVsPort(code, port); if (incoh){ avert.push('Usine '+code+' : '+incoh+' Ignorée.'); continue; }
+        F.usines.push({ code, nom:un, ville:port, nouvelle:true }); nbU++; }
       else if (s.traitant && nom && s.traitant!==nom){ avert.push('Usine '+code+' : déjà rattachée au traitant '+s.traitant+' (à changer à la main) : ignorée.'); }
       else { F.usines.push({ code, nom:s.nom, ville:s.ville||'', aRattacher:true }); nbU++; }
     }
@@ -27593,9 +27647,9 @@ function ttModeleAppliquerAuFormulaire(wb, nomFichier){
       let co = tous.find(c=>qcNormaliserTexte(c.nom)===n);
       if (!co){ const p = tous.filter(c=>qcNormaliserTexte(c.nom).includes(n)||n.includes(qcNormaliserTexte(c.nom))); if (p.length===1) co = p[0]; }
       if (!co){ avert.push('Coopérative « '+cn+' » : nom absent d\'ORIGEN, ignorée.'); continue; }
-      let l = F.lignes.find(x=>String(x.coop_id)===String(co.id)); if (!l){ l = { coop_id:co.id, volume_t:'', type:'', periode:'', campagne_id:F.campagne_id }; F.lignes.push(l); }
+      let l = F.lignes.find(x=>String(x.coop_id)===String(co.id)); if (!l){ l = { coop_id:co.id, volume_t:'', type:'RA', periode:periodeParDefaut(F.campagne_id), campagne_id:F.campagne_id }; F.lignes.push(l); }
       const vol = fcNum(r[1]); if (vol>0) l.volume_t = vol;
-      const t = qcNormaliserTexte(r[2]); if (t){ const ty = (t==='ra'||t==='rainforest alliance') ? 'RA' : t==='ordinaire' ? 'Ordinaire' : t==='fairtrade' ? 'Fairtrade' : t.startsWith('cocoa horizon') ? 'Cocoa Horizon' : null; if (ty) l.type = ty; else avert.push('Coopérative « '+co.nom+' » : type « '+txt(r[2])+' » non reconnu.'); }
+      const t = qcNormaliserTexte(r[2]); if (t){ const ty = typeCacaoDepuisTexte(r[2]); if (ty) l.type = ty; else avert.push('Coopérative « '+co.nom+' » : type « '+txt(r[2])+' » non reconnu.'); }
       const p = txt(r[3]).toUpperCase().replace(/\s+/g,' '); if (p){ const code = p.slice(0,2), pr = periodes.find(x=>x.startsWith(code)); if ((code==='OD'||code==='JM') && pr) l.periode = pr; else avert.push('Coopérative « '+co.nom+' » : délai « '+txt(r[3])+' » non reconnu (OD ou JM).'); }
       nbC++;
     }
@@ -27629,14 +27683,14 @@ function ttFicheHtml(){
   const sansTraitant = (state.sitesUsinage||[]).filter(s=>s.actif!==false && !s.traitant && !F.usines.some(u=>u.code===s.code)).sort((a,b)=>String(a.nom).localeCompare(String(b.nom),'fr'));
   html += bloc('Usines de déchargement', 'Les usines où se déchargent les camions de ce traitant.',
     (F.usines.length ? '<table class="tbl-fiches" style="width:100%"><thead><tr><th>Nom de l\'usine</th><th>Code</th><th></th></tr></thead><tbody>'
-      + F.usines.map(u=>'<tr><td>'+esc(u.nom)+(u.ville?' <span class="hint" style="margin:0">'+esc(u.ville)+'</span>':'')+(u.nouvelle?' <span class="badge ok">nouvelle</span>':(u.aRattacher?' <span class="badge info">à rattacher</span>':''))+'</td><td>'+esc(u.code)+'</td><td style="text-align:right"><button class="btn-ghost btn-compact" onclick="ttUsineRetirer(\''+escJs(u.code)+'\')" title="Retirer">✕</button></td></tr>').join('')+'</tbody></table>'
+      + F.usines.map(u=>'<tr><td>'+esc(u.nom)+(u.ville?' <span class="hint" style="margin:0">'+esc(u.ville)+'</span>':'')+(usineCodeVsPort(u.code,u.ville)?' <span class="badge danger" title="'+esc(usineCodeVsPort(u.code,u.ville))+'">code ≠ port</span>':'')+(u.nouvelle?' <span class="badge ok">nouvelle</span>':(u.aRattacher?' <span class="badge info">à rattacher</span>':''))+'</td><td>'+esc(u.code)+'</td><td style="text-align:right"><button class="btn-ghost btn-compact" onclick="ttUsineRetirer(\''+escJs(u.code)+'\')" title="Retirer">✕</button></td></tr>').join('')+'</tbody></table>'
       : '<div class="hint">Aucune usine rattachée à ce traitant.</div>')
-    + '<div style="margin-top:10px"><select onchange="ttUsineAjouter(this)"><option value="">+ Ajouter une usine…</option>'+sansTraitant.map(s=>'<option value="'+esc(s.code)+'">'+esc(s.nom)+' ('+esc(s.code)+')</option>').join('')+'<option value="__nouvelle">Nouvelle usine (nom + code)…</option></select></div>');
+    + '<div style="margin-top:10px"><select onchange="ttUsineAjouter(this)"><option value="">+ Ajouter une usine…</option>'+sansTraitant.map(s=>'<option value="'+esc(s.code)+'">'+esc(s.nom)+' ('+esc(s.code)+')</option>').join('')+'<option value="__nouvelle">Nouvelle usine (nom, code, port)…</option></select></div>'+(F.usineNouv ? usineNouvFormHtml(F.usineNouv,'ttUsineNouv') : ''));
   const tot = F.lignes.reduce((t,l)=>t+(Number(l.volume_t)||0),0), aCompleter = F.lignes.filter(l=>!(Number(l.volume_t)>0) || !l.type || !l.periode).length;
   const opts = (liste, v, vide)=>'<option value="">'+vide+'</option>'+liste.map(x=>'<option'+(x===v?' selected':'')+'>'+esc(x)+'</option>').join('');
   const lignes = F.lignes.map((l,i)=>{ const c = coopById(l.coop_id); return '<tr><td>'+esc(c?c.nom:String(l.coop_id))+'</td>'
     + '<td><input type="text" inputmode="decimal" value="'+esc(l.volume_t===''?'':String(l.volume_t).replace('.',','))+'" placeholder="tonnes" style="width:92px" onchange="ttSetLigne('+i+',\'volume_t\',this.value)"></td>'
-    + '<td><select onchange="ttSetLigne('+i+',\'type\',this.value)">'+opts(LOTS_TYPES_CACAO, l.type, 'Type…')+'</select></td>'
+    + '<td><select onchange="ttSetLigne('+i+',\'type\',this.value)"><option value="">Type…</option>'+TYPES_CACAO_CHOIX.map(([v,lb])=>'<option value="'+esc(v)+'"'+(v===l.type?' selected':'')+'>'+esc(lb)+'</option>').join('')+'</select></td>'
     + '<td><select onchange="ttSetLigne('+i+',\'periode\',this.value)">'+opts(periodes, l.periode, 'OD / JM…')+'</select></td>'
     + '<td style="text-align:right"><button class="btn-ghost btn-compact" onclick="ttCoopRetirer('+i+')" title="Retirer">✕</button></td></tr>'; }).join('');
   html += bloc('Coopératives affiliées et volumes', 'Pour chaque coopérative : le volume affilié au traitant (en tonnes), le type de cacao et le délai d\'exécution (OD ou JM). Les champs vides ne bloquent pas l\'enregistrement.',
