@@ -6540,7 +6540,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2027-01-02-2020';
+const APP_VERSION = '2027-01-02-2040';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -15635,13 +15635,14 @@ function fcUsinesDuClient(client){
 // Usines où ce client a DÉJÀ reçu des camions (client choisi sur le camion), même si l'usine n'est pas encore rattachée à sa fiche : ORIGEN les propose tout seul.
 function fcUsinesDeduites(client){
   const k = ccClefClient(client), pris = new Set(fcUsinesDuClient(client).map(x=>x.code)), m = new Map();
+  const noter = (code, champ)=>{ if (!code || pris.has(code)) return; if (!m.has(code)) m.set(code, { lots:0, camions:0 }); m.get(code)[champ]++; };
+  (state.lotsUsinage||[]).forEach(l=>{ if (l.client && ccClefClient(l.client)===k) noter(l.site_code, 'lots'); });
   (state.achats||[]).forEach(a=>{
     if (a.producteur_id || a.refoulee || !a.client || ccClefClient(a.client)!==k) return;
     const site = (typeof sachSiteDe==='function') ? sachSiteDe(a.usine_dechargement) : null;
-    if (!site || pris.has(site.code)) return;
-    m.set(site.code, (m.get(site.code)||0)+1);
+    if (site) noter(site.code, 'camions');
   });
-  return Array.from(m.entries()).map(([code,n])=>({ site:lotsSiteParCode(code), n })).filter(x=>x.site).sort((a,b)=>b.n-a.n);
+  return Array.from(m.entries()).map(([code,v])=>({ site:lotsSiteParCode(code), lots:v.lots, camions:v.camions })).filter(x=>x.site).sort((a,b)=>(b.lots-a.lots)||(b.camions-a.camions));
 }
 function fcCvDuContrat(c){
   const nums = String(c.cv_couverts||'').split(',').map(s=>s.trim()).filter(Boolean);
@@ -16197,8 +16198,8 @@ function fcFicheHtml(){
     (usines.length ? '<table class="tbl-fiches" style="width:100%"><thead><tr><th>Nom de l\'usine (port)</th><th>Code</th><th></th></tr></thead><tbody>'
       + usines.map(s=>'<tr><td>'+esc(s.nom)+(s.ville?' <span class="hint" style="margin:0">'+esc(s.ville)+'</span>':'')+(usineCodeVsPort(s.code,s.ville)?' <span class="badge danger" title="'+esc(usineCodeVsPort(s.code,s.ville))+'">code ≠ port</span>':'')+(usineClientsTous(s.code).size>=2?' <span class="badge warn" title="Cette usine sert plusieurs clients : chaque camion déchargé ici est à confirmer">partagée avec '+esc(Array.from(usineClientsTous(s.code).values()).filter(n=>ccClefClient(n)!==ccClefClient(client)).join(', '))+'</span>':'')+'</td><td>'+esc(s.code)+'</td><td style="text-align:right"><button class="btn-ghost btn-compact" onclick="fcUsineRetirer(\''+escJs(s.code)+'\')" title="Retirer cette usine du client">✕</button></td></tr>').join('')+'</tbody></table>'
       : '<div class="hint">Aucune usine rattachée à ce client.</div>')
-    + (()=>{ const d = fcUsinesDeduites(client); return d.length ? '<div style="margin-top:10px;padding:10px 12px;background:var(--surface-2);border-radius:10px"><div style="font-weight:600;font-size:13px;margin-bottom:6px">Vu dans les camions</div><div class="hint" style="margin:0 0 6px">Des camions de ce client ont déchargé dans ces usines, qui ne sont pas encore rattachées à sa fiche.</div>'
-        + d.map(x=>'<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:4px 0"><span><b>'+esc(x.site.nom)+'</b> <span class="hint" style="margin:0">'+esc(x.site.code)+(x.site.ville?' · '+esc(x.site.ville):'')+'</span></span><span class="badge info">'+x.n+' camion'+(x.n>1?'s':'')+'</span><button class="btn btn-compact" onclick="fcUsineAjouterCode(\''+escJs(x.site.code)+'\')">Rattacher</button></div>').join('') + '</div>' : ''; })()
+    + (()=>{ const d = fcUsinesDeduites(client); return d.length ? '<div style="margin-top:10px;padding:10px 12px;background:var(--surface-2);border-radius:10px"><div style="font-weight:600;font-size:13px;margin-bottom:6px">Vu dans les camions</div><div class="hint" style="margin:0 0 6px">Des lots ou des camions de ce client viennent de ces usines, qui ne sont pas encore rattachées à sa fiche.</div>'
+        + d.map(x=>'<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:4px 0"><span><b>'+esc(x.site.nom)+'</b> <span class="hint" style="margin:0">'+esc(x.site.code)+(x.site.ville?' · '+esc(x.site.ville):'')+'</span></span><span class="badge info">'+[x.lots?x.lots+' lot'+(x.lots>1?'s':''):'', x.camions?x.camions+' camion'+(x.camions>1?'s':''):''].filter(Boolean).join(' · ')+'</span><button class="btn btn-compact" onclick="fcUsineAjouterCode(\''+escJs(x.site.code)+'\')">Rattacher</button></div>').join('') + '</div>' : ''; })()
     + '<div style="margin-top:10px"><select onchange="fcUsineAjouter(this)">'+optsUsines+'</select></div>'+(F.usineNouv ? usineNouvFormHtml(F.usineNouv,'fcUsineNouv') : ''));
   // Traitants rattachés : toutes leurs coopératives deviennent celles de ce client
   const trAussi = fcTraitantsAussi(client);
@@ -17630,6 +17631,7 @@ function renderLotsUsinage(){
       + '<button class="btn btn-primary btn-compact" onclick="lotsUsinageReaffecterOuvrir()">Réaffecter à un autre client</button>'
       + '<button class="btn-ghost btn-compact" onclick="lotsUsinageSelectionVider()">Annuler la sélection</button></div>';
   }
+  html += '<div class="controls" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px"><span class="hint" style="margin:0">Choisir des lots à réaffecter : du N°</span><input id="lu_plage_de" type="number" style="width:90px" placeholder="3501"><span class="hint" style="margin:0">au N°</span><input id="lu_plage_a" type="number" style="width:90px" placeholder="3530"><button class="btn btn-compact" onclick="lotsUsinageCocherPlage()">Cocher cette plage</button></div>';
   html += '<div class="achats-defile"><table class="tbl-fiches tbl-dense"><thead><tr><th><input type="checkbox" '+(luSel.length && luSel.length===lots.length?'checked':'')+' onchange="lotsUsinageToutCocher(this.checked)"></th><th>N° lot</th><th>Campagne</th><th>Client</th><th>Période</th><th>Site · traitant</th><th>Entrepôt</th><th>Type</th><th>Niveau</th><th>Livraisons</th><th>Entrée</th><th>Sortie usine</th><th>Pesé entrepôt</th><th>Dispo. export</th><th>Statut</th><th></th></tr></thead><tbody>';
   lots.forEach(l=>{
     const compo = lotsUsinageCompo(l.id), entree = lotsUsinageEntree(l), sortie = lotsUsinageSortie(l), solde = lotsUsinageSoldeExport(l);
@@ -17654,6 +17656,15 @@ function lotsUsinageCocher(id, v){
 function lotsUsinageToutCocher(v){
   state.luSelection = v ? (state.lotsUsinage||[]).map(l=>l.id) : [];
   render();
+}
+function lotsUsinageCocherPlage(){
+  const gv = id=>{ const e = document.getElementById(id); return e ? e.value : ''; };
+  const de = Number(gv('lu_plage_de')), a = Number(gv('lu_plage_a'));
+  if (!de || !a || a<de){ showToast('Indique le premier et le dernier numéro de lot.'); return; }
+  const ids = (state.lotsUsinage||[]).filter(l=>{ const n = Number(l.numero); return n>=de && n<=a; }).map(l=>l.id);
+  if (!ids.length){ showToast('Aucun lot entre ces deux numéros.'); return; }
+  const sel = luSelectionActive(); ids.forEach(id=>{ if (sel.indexOf(id)<0) sel.push(id); });
+  render(); showToast(ids.length+' lot'+(ids.length>1?'s':'')+' coché'+(ids.length>1?'s':'')+'.', 'success');
 }
 function lotsUsinageSelectionVider(){ state.luSelection = []; render(); }
 function lotsUsinageReaffecterOuvrir(){
