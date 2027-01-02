@@ -203,6 +203,7 @@
   .coop-card-list{padding:16px 16px;}
   .achat-client-sel{font-size:12px;padding:2px 4px;border:1px solid var(--border);border-radius:8px;background:#fff;max-width:150px;color:var(--ink);}
   .achat-client-sel.a-attribuer{border-color:#E0B000;background:#FFF9E6;}
+  .achat-client-sel.a-confirmer{border-color:#D9480F;background:#FFF0E6;font-weight:600;max-width:220px;}
   .series-accordeon{display:flex;flex-direction:column;gap:12px;margin-top:8px}
   .modal .hint{margin-left:2px;margin-right:2px;line-height:1.45}
   .serie-client{border:1px solid var(--border);border-radius:12px;background:var(--surface);overflow:hidden}
@@ -6533,7 +6534,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2026-12-31-1000';
+const APP_VERSION = '2027-01-02-1500';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -15521,13 +15522,280 @@ function ccBasculerClient(client){ state.ccClientsOuverts = state.ccClientsOuver
 // certains clients tardent a l'envoyer. Le regroupement par client se fait donc sur l'union des noms
 // presents dans contrats_clients ET dans cv_ventes : un client sans contrat obtient quand meme sa carte,
 // avec ses CV en attente, et un bouton pour rattacher le contrat des qu'il arrive.
+// ======================= FICHE CLIENT =======================
+// Tout ce qui est propre à un client, au même endroit : identité et contact, nature du cacao, contrats (prix du contrat, CV rattachés),
+// usines de déchargement, coopératives affiliées. Rien de nouveau en base : clients_meta (identité, spécificités), contrats_clients,
+// sites_usinage.contrat (usine → client), cooperatives.client (coopérative → client) ; une coopérative qui livre AUSSI pour un autre
+// client est notée dans clients_meta.specifs.coops_aussi de cet autre client.
+const FC_NATURES = ['Ordinaire','Rainforest Alliance','Cocoa Horizons','Fairtrade'];
+let _fcCoopClientsCache = null;
+// Clients servis par une coopérative : son client d'affiliation, ceux où elle est notée « aussi », celui choisi sur chacun de ses camions,
+// et celui de l'usine où elle décharge. Deux clients ou plus = chaque camion de cette coopérative sans client choisi est « à confirmer ».
+function coopClientsServis(coopId){
+  const now = Date.now(); let c = _fcCoopClientsCache;
+  const achats = state.achats || [];
+  if (!c || c.ref!==achats || c.n!==achats.length || now-c.t>3000){
+    c = _fcCoopClientsCache = { ref:achats, n:achats.length, t:now, m:new Map() };
+    const ajouter = (id, nom)=>{ const k = ccClefClient(nom); if (!k) return; const cle = String(id); let s = c.m.get(cle); if (!s){ s = new Map(); c.m.set(cle, s); } if (!s.has(k)) s.set(k, clientCanonique(nom)); };
+    (state.cooperatives||[]).forEach(co=>{ if (co.client) ajouter(co.id, co.client); });
+    (state.clientsMeta||[]).forEach(m=>{ const sp = m.specifs; (sp && Array.isArray(sp.coops_aussi) ? sp.coops_aussi : []).forEach(id=>ajouter(id, m.client)); });
+    achats.forEach(a=>{ if (a.producteur_id || a.refoulee || !a.cooperative_id) return; const nom = a.client || achatClientParUsine(a); if (nom) ajouter(a.cooperative_id, nom); });
+  }
+  return c.m.get(String(coopId)) || new Map();
+}
+// Noms des clients entre lesquels choisir pour ce camion, ou null s'il n'y a rien à confirmer (client déjà choisi, ou coopérative d'un seul client).
+function achatClientAConfirmer(a){
+  if (!a || a.producteur_id || a.client || a.refoulee || !a.cooperative_id) return null;
+  const s = coopClientsServis(a.cooperative_id);
+  return s.size>=2 ? Array.from(s.values()) : null;
+}
+function fcMetaSpecifs(client){ const m = clientMetaDe(client) || {}; return (m.specifs && typeof m.specifs==='object') ? m.specifs : {}; }
+function fcCoopsAussiIds(client){ const sp = fcMetaSpecifs(client); return Array.isArray(sp.coops_aussi) ? sp.coops_aussi.map(String) : []; }
+function fcCoopsDuClient(client){
+  const k = ccClefClient(client), aussi = new Set(fcCoopsAussiIds(client));
+  return (state.cooperatives||[]).filter(c=>(c.client && ccClefClient(c.client)===k) || aussi.has(String(c.id))).sort((a,b)=>String(a.nom).localeCompare(String(b.nom),'fr'));
+}
+function fcUsinesDuClient(client){
+  const k = ccClefClient(client);
+  return (state.sitesUsinage||[]).filter(s=>s.contrat && ccClefClient(s.contrat)===k).sort((a,b)=>String(a.nom).localeCompare(String(b.nom),'fr'));
+}
+function fcCvDuContrat(c){
+  const nums = String(c.cv_couverts||'').split(',').map(s=>s.trim()).filter(Boolean);
+  return (state.cvVentes||[]).filter(v=>v.contrat_client_id===c.id || (v.numero_cv && nums.includes(v.numero_cv)));
+}
+function fcOuvrir(client){
+  const nom = String(client||'').trim();
+  const ct = clientContactDe(nom), sp = clientSpecifsDe(nom);
+  state.ccFiche = { client: nom, nouveau: !nom, draft: { nom, contact_nom:ct.contact_nom, contact_email:ct.contact_email, contact_telephone:ct.contact_telephone,
+    nature:sp.nature, type:sp.type, programme:sp.programme, autres: sp.autres.map(x=>({ libelle:x.libelle, valeur:x.valeur })), mentionsOuvert: !!(sp.type||sp.programme||sp.autres.length) } };
+  render();
+}
+function fcFermer(){ state.ccFiche = null; render(); }
+function fcSet(champ, valeur){ if (state.ccFiche) state.ccFiche.draft[champ] = valeur; }
+function fcAutreSet(i, champ, valeur){ if (state.ccFiche && state.ccFiche.draft.autres[i]) state.ccFiche.draft.autres[i][champ] = valeur; }
+function fcAutreAjouter(){ if (!state.ccFiche) return; state.ccFiche.draft.autres.push({ libelle:'', valeur:'' }); state.ccFiche.draft.mentionsOuvert = true; render(); }
+function fcAutreRetirer(i){ if (!state.ccFiche) return; state.ccFiche.draft.autres.splice(i,1); render(); }
+async function fcEnregistrer(){
+  const F = state.ccFiche; if (!F) return; const d = F.draft;
+  const nom = String(d.nom||'').trim();
+  if (!nom){ showToast('Indique le nom du client.'); return; }
+  if (F.nouveau){
+    const deja = _achatClientsConnusBrut(null).find(c=>ccClefClient(c)===ccClefClient(nom));
+    if (deja){ showToast('Ce client existe déjà : '+deja+'. Ouverture de sa fiche.'); fcOuvrir(deja); return; }
+  }
+  const existant = F.nouveau ? null : clientMetaDe(F.client);
+  const spPrec = existant && existant.specifs && typeof existant.specifs==='object' ? existant.specifs : {};
+  const specifs = Object.assign({}, spPrec, { nature:String(d.nature||'').trim(), type:String(d.type||'').trim(), programme:String(d.programme||'').trim(),
+    autres:(d.autres||[]).map(x=>({ libelle:String(x.libelle||'').trim(), valeur:String(x.valeur||'').trim() })).filter(x=>x.libelle||x.valeur) });
+  const contact_nom = String(d.contact_nom||'').trim(), contact_email = String(d.contact_email||'').trim(), contact_telephone = String(d.contact_telephone||'').trim();
+  const nomLigne = existant && existant.client ? existant.client : (F.nouveau ? nom : F.client);
+  const ligne = { client: nomLigne, contact_nom, contact_email, contact_telephone, specifs, updated_at: new Date().toISOString() };
+  const { error } = existant
+    ? await supabaseClient.from('clients_meta').update(ligne).eq('client', nomLigne)
+    : await supabaseClient.from('clients_meta').insert(ligne);
+  if (error){ showToast('Échec : '+error.message); return; }
+  // Le contact du client est reporté sur ses coopératives en diligence externe (comme dans la fenêtre « Contact »).
+  const cibles = (state.cooperatives||[]).filter(c=>c.diligence_externe && c.client && ccClefClient(c.client)===ccClefClient(nomLigne));
+  if (cibles.length){
+    const maj = { contact_nom, contact_contact: contact_telephone, contact_email };
+    const { error: e2 } = await supabaseClient.from('cooperatives').update(maj).in('id', cibles.map(c=>c.id));
+    if (e2) showToast('Fiche enregistrée, mais contact non reporté sur les coopératives : '+e2.message);
+    else cibles.forEach(c=>Object.assign(c, maj));
+  }
+  await chargerLots();
+  F.client = nomLigne; F.nouveau = false; F.draft.nom = nomLigne;
+  render();
+  showToast('Fiche de '+nomLigne+' enregistrée.', 'success');
+}
+// Écrit une modification dans clients_meta.specifs sans toucher au reste (le client est créé s'il n'a pas encore de ligne).
+async function fcSpecifsEcrire(client, modifier){
+  const existant = clientMetaDe(client);
+  const sp = existant && existant.specifs && typeof existant.specifs==='object' ? JSON.parse(JSON.stringify(existant.specifs)) : {};
+  modifier(sp);
+  const nomLigne = existant && existant.client ? existant.client : client;
+  const ligne = { client: nomLigne, specifs: sp, updated_at: new Date().toISOString() };
+  const { error } = existant ? await supabaseClient.from('clients_meta').update(ligne).eq('client', nomLigne) : await supabaseClient.from('clients_meta').insert(ligne);
+  if (error){ showToast('Échec : '+error.message); return false; }
+  if (existant) existant.specifs = sp; else await chargerLots();
+  return true;
+}
+// ---- Usines de déchargement ----
+async function fcUsineAjouter(sel){
+  const F = state.ccFiche; const code = sel.value; sel.value = '';
+  if (!F || F.nouveau || !code) return;
+  const client = F.client;
+  if (code==='__nouvelle'){
+    const nom = (prompt('Nom de l\'usine :')||'').trim(); if (!nom) return;
+    const nouveau = (prompt('Code de l\'usine (Conseil Café-Cacao, ex. US34) :')||'').trim().toUpperCase(); if (!nouveau) return;
+    if (lotsSiteParCode(nouveau)){ showToast('Le code '+nouveau+' existe déjà : choisis-le dans la liste.'); return; }
+    const ville = (prompt('Ville (facultatif) :')||'').trim();
+    const ligne = { code:nouveau, nom, ville:ville||null, actif:true, contrat:client };
+    const { error } = await supabaseClient.from('sites_usinage').insert(ligne);
+    if (error){ showToast('Échec : '+error.message); return; }
+    state.sitesUsinage = (state.sitesUsinage||[]).concat([ligne]);
+    render(); showToast('Usine '+nom+' ajoutée au client '+client+'.', 'success'); return;
+  }
+  const site = lotsSiteParCode(code); if (!site) return;
+  if (site.contrat && ccClefClient(site.contrat)!==ccClefClient(client)
+      && !confirm('« '+site.nom+' » est déjà l\'usine de '+site.contrat+'.\nLa rattacher à '+client+' à la place ?')) return;
+  const { error } = await supabaseClient.from('sites_usinage').update({ contrat: client }).eq('code', code);
+  if (error){ showToast('Échec : '+error.message); return; }
+  site.contrat = client; _fcCoopClientsCache = null;
+  render(); showToast(site.nom+' : les camions déchargés ici iront chez '+client+'.', 'success');
+}
+async function fcUsineRetirer(code){
+  const F = state.ccFiche; const site = lotsSiteParCode(code); if (!F || !site) return;
+  if (!site.contrat || ccClefClient(site.contrat)!==ccClefClient(F.client)) return;
+  const { error } = await supabaseClient.from('sites_usinage').update({ contrat: null }).eq('code', code);
+  if (error){ showToast('Échec : '+error.message); return; }
+  site.contrat = null; _fcCoopClientsCache = null;
+  render(); showToast(site.nom+' n\'est plus rattachée à '+F.client+'.', 'success');
+}
+// ---- Coopératives affiliées ----
+function fcCoopRecherche(q){
+  const F = state.ccFiche, el = document.getElementById('fc-coop-res'); if (!F || !el) return;
+  const n = qcNormaliserTexte(q); if (!n){ el.innerHTML = ''; return; }
+  const dedans = new Set(fcCoopsDuClient(F.client).map(c=>String(c.id)));
+  const res = (state.cooperatives||[]).filter(c=>!dedans.has(String(c.id)) && qcNormaliserTexte(c.nom).includes(n)).slice(0,12);
+  el.innerHTML = res.length
+    ? res.map(c=>'<button class="btn-ghost btn-compact" type="button" onclick="fcCoopAjouter(\''+escJs(c.id)+'\')">+ '+esc(c.nom)+(c.client?' <span class="hint" style="margin:0">(déjà chez '+esc(c.client)+')</span>':'')+'</button>').join(' ')
+    : '<span class="hint" style="margin:0">Aucune coopérative trouvée.</span>';
+}
+async function fcCoopAjouter(id){
+  const F = state.ccFiche; if (!F || F.nouveau) return;
+  const co = (state.cooperatives||[]).find(c=>String(c.id)===String(id)); if (!co) return;
+  const client = F.client;
+  if (co.client && ccClefClient(co.client)!==ccClefClient(client)){
+    if (!confirm(co.nom+' est déjà affiliée à '+co.client+'.\nElle livrera donc pour les deux clients : chaque camion de cette coopérative pour lequel aucun client n\'est choisi devra être confirmé.\n\nL\'ajouter aussi chez '+client+' ?')) return;
+    const ok = await fcSpecifsEcrire(client, sp=>{ const l = Array.isArray(sp.coops_aussi) ? sp.coops_aussi.map(String) : []; if (!l.includes(String(co.id))) l.push(String(co.id)); sp.coops_aussi = l; });
+    if (!ok) return;
+  } else if (!co.client){
+    const { error } = await supabaseClient.from('cooperatives').update({ client }).eq('id', co.id);
+    if (error){ showToast('Échec : '+error.message); return; }
+    co.client = client;
+  }
+  _fcCoopClientsCache = null;
+  const champ = document.getElementById('fc-coop-q'); if (champ) champ.value = '';
+  render(); showToast(co.nom+' ajoutée au client '+client+'.', 'success');
+}
+async function fcCoopRetirer(id){
+  const F = state.ccFiche; if (!F || F.nouveau) return;
+  const co = (state.cooperatives||[]).find(c=>String(c.id)===String(id)); if (!co) return;
+  if (co.client && ccClefClient(co.client)===ccClefClient(F.client)){
+    if (co.diligence_externe){ showToast('Cette coopérative est suivie en diligence externe par ce client : change-le depuis sa propre fiche.'); return; }
+    const { error } = await supabaseClient.from('cooperatives').update({ client: null }).eq('id', co.id);
+    if (error){ showToast('Échec : '+error.message); return; }
+    co.client = null;
+  } else {
+    const ok = await fcSpecifsEcrire(F.client, sp=>{ sp.coops_aussi = (Array.isArray(sp.coops_aussi) ? sp.coops_aussi.map(String) : []).filter(x=>x!==String(co.id)); });
+    if (!ok) return;
+  }
+  _fcCoopClientsCache = null;
+  render(); showToast(co.nom+' n\'est plus affiliée à '+F.client+'.', 'success');
+}
+async function fcCoopsToutes(){
+  const F = state.ccFiche; if (!F || F.nouveau) return;
+  const libres = (state.cooperatives||[]).filter(c=>!c.client);
+  if (!libres.length){ showToast('Toutes les coopératives ont déjà un client.'); return; }
+  if (!confirm('Affilier à '+F.client+' les '+libres.length+' coopératives qui n\'ont encore aucun client ?')) return;
+  const ids = libres.map(c=>c.id);
+  for (let i=0; i<ids.length; i+=100){
+    const { error } = await supabaseClient.from('cooperatives').update({ client: F.client }).in('id', ids.slice(i,i+100));
+    if (error){ showToast('Échec : '+error.message); return; }
+  }
+  libres.forEach(c=>{ c.client = F.client; });
+  _fcCoopClientsCache = null;
+  render(); showToast(libres.length+' coopératives ajoutées au client '+F.client+'.', 'success');
+}
+// ---- Affichage ----
+function fcFicheHtml(){
+  const F = state.ccFiche; if (!F) return '';
+  const d = F.draft, client = F.client, k = ccClefClient(client);
+  const bloc = (titre, aide, corps)=>'<div class="cc-client-carte" style="padding:16px 18px;margin-bottom:14px"><div style="font-weight:700;font-size:15px">'+titre+'</div>'+(aide?'<div class="hint" style="margin:2px 0 10px">'+aide+'</div>':'<div style="height:8px"></div>')+corps+'</div>';
+  const grille = c=>'<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:0 12px">'+c+'</div>';
+  const champ = (lib, nom, val, extra)=>'<label class="field">'+lib+'<input type="text" value="'+esc(val||'')+'" oninput="fcSet(\''+nom+'\',this.value)" '+(extra||'')+'></label>';
+  let html = '<div style="max-width:1040px">'
+    + '<div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:14px">'
+    + '<button class="btn-ghost btn-compact" onclick="fcFermer()">← Tous les clients</button>'
+    + (F.nouveau ? '' : ccAvatarHtml(client, 44))
+    + '<div style="flex:1;min-width:200px"><div style="font-size:20px;font-weight:700">'+(F.nouveau ? 'Nouveau client' : esc(client))+'</div>'
+    + '<div class="hint" style="margin:0">Fiche client : tout ce qui est propre à ce client, modifiable à tout moment.</div></div>'
+    + '<button class="btn btn-primary" onclick="fcEnregistrer()">'+(F.nouveau ? 'Créer le client' : 'Enregistrer la fiche')+'</button></div>';
+  html += bloc('Identité et contact', 'Le contact est repris sur les coopératives de ce client suivies en diligence externe.',
+    grille(champ('Nom du client','nom',d.nom,F.nouveau?'placeholder="ex : NOM DU CLIENT"':'readonly style="background:var(--surface-2)" title="Le nom ne se change pas : il relie les contrats, usines et coopératives"')
+      + champ('Personne à contacter','contact_nom',d.contact_nom) + champ('E-mail','contact_email',d.contact_email) + champ('Téléphone','contact_telephone',d.contact_telephone)));
+  if (F.nouveau) return html + '<div class="hint">Crée d\'abord le client : tu pourras ensuite lui ajouter ses contrats, ses usines de déchargement et ses coopératives.</div></div>';
+  // Document de traçabilité
+  const natureOpts = '<option value="">—</option>'+FC_NATURES.concat(d.nature && FC_NATURES.indexOf(d.nature)<0 ? [d.nature] : []).map(n=>'<option value="'+esc(n)+'"'+(n===d.nature?' selected':'')+'>'+esc(n)+'</option>').join('');
+  const autres = (d.autres||[]).map((x,i)=>'<div style="display:flex;gap:8px;align-items:flex-end;margin-bottom:6px;flex-wrap:wrap"><label class="field" style="flex:1;min-width:150px;margin:0">Libellé<input type="text" value="'+esc(x.libelle||'')+'" oninput="fcAutreSet('+i+',\'libelle\',this.value)"></label>'
+    + '<label class="field" style="flex:2;min-width:180px;margin:0">Valeur<input type="text" value="'+esc(x.valeur||'')+'" oninput="fcAutreSet('+i+',\'valeur\',this.value)"></label>'
+    + '<button class="btn btn-compact" type="button" title="Retirer" onclick="fcAutreRetirer('+i+')">✕</button></div>').join('');
+  html += bloc('Documents de traçabilité', 'La fiche de traçabilité que ce client reçoit avec chaque livraison. Le format (normal, Cargill, ACT, Touton) se choisit à chaque dossier ; un format par défaut par client viendra ensuite.',
+    grille('<label class="field">Nature du cacao<select onchange="fcSet(\'nature\',this.value)">'+natureOpts+'</select></label>')
+    + '<details style="margin-top:8px"'+(d.mentionsOuvert?' open':'')+' ontoggle="if(state.ccFiche)state.ccFiche.draft.mentionsOuvert=this.open"><summary style="cursor:pointer;font-weight:600;font-size:13px">Mentions complémentaires <span class="hint" style="display:inline;margin:0 0 0 6px">facultatif</span></summary>'
+    + '<div style="margin-top:8px">'+grille(champ('Type','type',d.type)+champ('Programme (projet de durabilité du client)','programme',d.programme))
+    + '<div style="margin:8px 0 4px;font-size:13px;font-weight:600">Autres mentions à garder avec la fiche du client</div>'+autres
+    + '<button class="btn btn-compact" type="button" onclick="fcAutreAjouter()">+ Ajouter une mention</button></div></details>');
+  // Contrats
+  const contrats = (state.contratsClients||[]).filter(c=>ccClefClient(c.client||'')===k).sort((a,b)=>String(b.created_at||'').localeCompare(String(a.created_at||'')));
+  let tc;
+  if (contrats.length){
+    tc = '<table class="tbl-fiches" style="width:100%"><thead><tr><th>Contrat · CV</th><th>Campagne · embarquement</th><th>Volume</th><th>Prix du contrat</th><th>Statut</th><th></th></tr></thead><tbody>'
+      + contrats.map(c=>{
+        const cvs = fcCvDuContrat(c), refsCv = String(c.cv_couverts||'').split(',').map(s=>s.trim()).filter(Boolean);
+        const lignesCv = cvs.length ? '<table class="tbl-fiches" style="width:100%;margin:6px 0"><thead><tr><th>N° CV</th><th>Prix CAF</th><th>Fret</th><th>Surveillance</th><th>Assurance</th><th>Freinte</th><th>Prix FOB</th></tr></thead><tbody>'
+          + cvs.map(v=>{ const x = cvCalculs(v); const f = n=>Number(n)?fmtNum(n):'—'; return '<tr><td><b>'+esc(v.numero_cv||'—')+'</b></td><td>'+f(x.prixCaf)+'</td><td>'+f(x.fret)+'</td><td>'+f(x.surveillance)+'</td><td>'+f(x.assurance)+'</td><td>'+f(x.freinte)+'</td><td>'+f(x.prixFob)+'</td></tr>'; }).join('')
+          + '</tbody></table><div class="hint" style="margin:0">En FCFA/kg. Pour information : le prix du contrat reste celui utilisé pour la facturation.</div>'
+          : '<div class="hint" style="margin:6px 0">Aucun CV enregistré pour ce contrat : ses frais apparaîtront dès qu\'un CV y sera rattaché (champ « CV couverts » du contrat).</div>';
+        return '<tr><td><b>'+esc(c.reference||'—')+'</b>'+(refsCv.length?'<div class="hint" style="margin:0">CV '+esc(refsCv.join(', '))+'</div>':'<div class="hint" style="margin:0;color:var(--warn)">Aucun CV indiqué</div>')+'</td>'
+          + '<td>'+esc(lotsCampagneNom(c.campagne_id)||'—')+'<div class="hint" style="margin:0">'+esc(c.periode_embarquement||'—')+'</div></td>'
+          + '<td>'+(Number(c.volume_contractuel_kg)>0?fmtKg(c.volume_contractuel_kg):'—')+'</td><td>'+(Number(c.prix_valeur)>0?'<b>'+esc(contratClientPrixTexte(c))+'</b>':'')+'<div class="hint" style="margin:0">'+contratClientPrixFcfaKgHtml(c)+(c.incoterm?' · '+esc(c.incoterm):'')+'</div>'+'</td>'
+          + '<td>'+lotsBadge(CONTRATS_CLIENTS_STATUTS, c.statut)+'</td>'
+          + '<td style="white-space:nowrap">'+(c.fichier_path?'<button class="btn-ghost btn-compact" onclick="ccContratTelechargerFichier(\''+esc(c.id)+'\')">Contrat</button> ':'')+'<button class="btn-ghost btn-compact" onclick="contratClientOuvrir(\''+esc(c.id)+'\')">Modifier</button></td></tr>'
+          + '<tr><td colspan="6" style="padding-top:0"><details><summary style="cursor:pointer;font-size:12px;color:var(--muted,#6b7280)">Frais et prix FOB des CV <span style="opacity:.7">(facultatif)</span></summary>'+lignesCv+'</details></td></tr>';
+      }).join('') + '</tbody></table>';
+  } else tc = '<div class="hint">Aucun contrat enregistré pour ce client.</div>';
+  const cvSans = (state.cvVentes||[]).filter(v=>v.client && ccClefClient(v.client)===k && !v.contrat_client_id && !contrats.some(c=>fcCvDuContrat(c).includes(v)));
+  html += bloc('Contrats', 'Le prix du contrat est le prix utilisé pour la facturation (généralement le FOB). Un contrat peut couvrir plusieurs CV : leurs numéros se saisissent dans le contrat, champ « CV couverts ».',
+    tc + (cvSans.length ? '<div class="hint" style="margin:10px 0 4px">CV en attente de contrat : '+cvSans.map(v=>'<a href="javascript:void(0)" onclick="cvOuvrir(\''+esc(v.id)+'\')">'+esc(v.numero_cv||'—')+'</a>').join(' · ')+'</div>' : '')
+    + '<div style="margin-top:10px"><button class="btn btn-primary btn-compact" onclick="contratClientOuvrir(null,\''+escJs(client)+'\')">+ Nouveau contrat</button></div>');
+  // Usines de déchargement
+  const usines = fcUsinesDuClient(client), codesPris = new Set(usines.map(s=>s.code));
+  const optsUsines = '<option value="">+ Ajouter une usine…</option>'+(state.sitesUsinage||[]).filter(s=>s.actif!==false && !codesPris.has(s.code)).slice().sort((a,b)=>String(a.nom).localeCompare(String(b.nom),'fr'))
+    .map(s=>'<option value="'+esc(s.code)+'">'+esc(s.nom)+' ('+esc(s.code)+')'+(s.contrat?' — déjà : '+esc(s.contrat):'')+'</option>').join('')+'<option value="__nouvelle">Nouvelle usine (nom + code)…</option>';
+  html += bloc('Usines de déchargement', 'Quand un camion décharge dans une de ces usines, ORIGEN sait déjà pour quel client il est.',
+    (usines.length ? '<table class="tbl-fiches" style="width:100%"><thead><tr><th>Nom de l\'usine</th><th>Code</th><th></th></tr></thead><tbody>'
+      + usines.map(s=>'<tr><td>'+esc(s.nom)+(s.ville?' <span class="hint" style="margin:0">'+esc(s.ville)+'</span>':'')+'</td><td>'+esc(s.code)+'</td><td style="text-align:right"><button class="btn-ghost btn-compact" onclick="fcUsineRetirer(\''+escJs(s.code)+'\')" title="Retirer cette usine du client">✕</button></td></tr>').join('')+'</tbody></table>'
+      : '<div class="hint">Aucune usine rattachée à ce client.</div>')
+    + '<div style="margin-top:10px"><select onchange="fcUsineAjouter(this)">'+optsUsines+'</select></div>');
+  // Coopératives affiliées
+  const coops = fcCoopsDuClient(client), aussi = new Set(fcCoopsAussiIds(client));
+  let nbAConf = 0;
+  const chips = coops.map(c=>{
+    const srv = coopClientsServis(c.id), multi = srv.size>=2, nConf = multi ? (state.achats||[]).filter(a=>String(a.cooperative_id)===String(c.id) && achatClientAConfirmer(a)).length : 0;
+    nbAConf += nConf;
+    const tag = multi ? ' <span class="badge warn" title="Cette coopérative livre pour : '+esc(Array.from(srv.values()).join(', '))+'">'+(nConf?nConf+' camion'+(nConf>1?'s':'')+' à confirmer':'plusieurs clients')+'</span>' : '';
+    return '<span style="display:inline-flex;align-items:center;gap:6px;background:var(--surface-2);border-radius:999px;padding:4px 6px 4px 12px;margin:0 6px 6px 0;font-size:13px">'+esc(c.nom)+(aussi.has(String(c.id))?' <span class="hint" style="margin:0">(aussi)</span>':'')+tag
+      +'<button class="btn-ghost btn-compact" style="padding:0 6px" onclick="fcCoopRetirer(\''+escJs(c.id)+'\')" title="Retirer">✕</button></span>';
+  }).join('');
+  html += bloc('Coopératives affiliées', 'Les coopératives qui livrent ce client : leurs prochains camions lui sont destinés par défaut.',
+    '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px"><input type="search" id="fc-coop-q" placeholder="Rechercher une coopérative à ajouter…" oninput="fcCoopRecherche(this.value)" style="flex:1;min-width:220px;max-width:420px">'
+    + '<button class="btn btn-compact" type="button" onclick="fcCoopsToutes()" title="Affilie à ce client toutes les coopératives qui n\'ont encore aucun client">Ajouter toutes les coopératives sans client</button></div>'
+    + '<div id="fc-coop-res" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px"></div>'
+    + (chips || '<div class="hint">Aucune coopérative affiliée.</div>')
+    + (nbAConf ? '<div style="margin-top:10px;background:#FFF0E6;border-radius:10px;padding:10px 12px;font-size:13px"><b>'+nbAConf+' camion'+(nbAConf>1?'s':'')+' à confirmer.</b> Ces coopératives livrent pour plusieurs clients : sous chaque camion, choisis le client dans son menu (« à confirmer »).</div>' : '')
+    + '<div style="margin-top:12px;background:#FFF9E5;border-radius:10px;padding:10px 12px;font-size:13px"><b>Quel client pour un camion ?</b> ORIGEN applique dans cet ordre : 1. le client choisi sur le camion ; 2. sinon le client de l\'usine de déchargement ; 3. sinon le client de la coopérative. '
+    + 'Dès qu\'une coopérative livre pour deux clients (ou plus), tous ses camions dont le client n\'est pas choisi sont signalés « à confirmer ».</div>');
+  return html + '</div>';
+}
 function renderContratsClients(){
+  if (state.ccFiche) return fcFicheHtml();
   const contrats = (state.contratsClients||[]);
   const cvsTous = (state.cvVentes||[]);
   const volumeGrandTotalCv = cvsTous.reduce((s,c)=>s+(Number(c.volume_kg)||0), 0);
   const volumeGrandTotalCvEnAttente = cvsTous.filter(c=>!c.contrat_client_id).reduce((s,c)=>s+(Number(c.volume_kg)||0), 0);
   let html = '<div class="controls" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px">'
-    + '<button class="btn btn-primary" onclick="contratClientOuvrir()">+ Nouveau contrat client</button>'
+    + '<button class="btn btn-primary" onclick="contratClientOuvrir()">+ Nouveau contrat client</button> <button class="btn" onclick="fcOuvrir()">+ Nouveau client</button>'
     + '<span class="hint" style="margin:0">Regroupés par client : clique sur un client pour dérouler l\'ensemble de ses contrats. Un client dont le contrat n\'est pas encore reçu apparaît déjà grâce à ses CV ; tu pourras lui rattacher le contrat plus tard. Le niveau de traçabilité exigé par le contrat dicte le choix des sites/coopératives (décidé hors ORIGEN) ; ce registre sert de référence.</span></div>'
     + '<input type="file" id="cc-logo-input" accept="image/*" style="display:none" onchange="ccLogoDepose(this)">'
     + '<div class="cc-total-global" style="margin-bottom:14px;padding:10px 14px;border-radius:10px;background:var(--surface-2);display:flex;gap:18px;flex-wrap:wrap;align-items:baseline">'
@@ -15538,6 +15806,7 @@ function renderContratsClients(){
   const ajouterVariante = (nom)=>{ const clef = ccClefClient(nom); if (!variantesParClef.has(clef)) variantesParClef.set(clef, new Set()); variantesParClef.get(clef).add(nom); };
   contrats.forEach(c=>ajouterVariante(c.client||'—'));
   cvsTous.forEach(c=>{ if (c.client) ajouterVariante(c.client); });
+  (state.clientsMeta||[]).forEach(m=>{ if (m.client) ajouterVariante(m.client); });
   if (!variantesParClef.size) return html + '<div class="hint">Aucun contrat client ni CV enregistré pour l\'instant.</div>';
   const nomCanonique = new Map();
   variantesParClef.forEach((variantes, clef)=>{
@@ -15572,7 +15841,7 @@ function renderContratsClients(){
     html += '<div class="cc-client-carte">'
       + '<div class="cc-client-tete" onclick="ccBasculerClient(\''+escJs(client)+'\')">'
       + ccAvatarHtml(client, 44)
-      + '<div class="cc-client-info"><b>'+esc(client)+'</b><span class="hint" style="margin:0">'+resume+'</span>'
+      + '<div class="cc-client-info"><b>'+esc(client)+' <a href="javascript:void(0)" style="font-weight:500;font-size:12px" onclick="event.stopPropagation();fcOuvrir(\''+escJs(client)+'\')">Fiche client</a></b><span class="hint" style="margin:0">'+resume+'</span>'
       + '<span class="hint" style="margin:0">Contact : '+esc(contactResume)+' <a href="javascript:void(0)" onclick="event.stopPropagation();ccContactOuvrir(\''+escJs(client)+'\')">Modifier</a></span>'
       + '<span class="hint" style="margin:0">Spécificités de livraison : '+esc(ccSpecifsResume(client))+' <a href="javascript:void(0)" onclick="event.stopPropagation();ccSpecifsOuvrir(\''+escJs(client)+'\')">Modifier</a></span></div>'
       + '<span class="cc-chevron'+(ouvert?' ouvert':'')+'">▸</span>'
@@ -15732,6 +16001,7 @@ function _achatClientsConnusBrut(campagneId){
 function achatClientSelectHtml(a){
   if (a.producteur_id) return '';
   const coop = coopById(a.cooperative_id);
+  const aConf = achatClientAConfirmer(a);
   const defaut = !a.client ? (achatClientParUsine(a) || ((coop && coop.client) ? String(coop.client).trim() : '')) : '';
   const clients = achatClientsConnus(null);
   const valeurActuelle = a.client ? (clients.find(c=>ccClefClient(c)===ccClefClient(a.client)) || a.client) : '';
@@ -15741,8 +16011,8 @@ function achatClientSelectHtml(a){
   const effectif = achatClientEffectif(a);
   return '<div class="sous achat-client" onclick="event.stopPropagation()" style="display:flex;align-items:center;gap:6px;margin-top:4px;cursor:default">'
     + (effectif ? ccAvatarHtml(effectif, 22) : '')
-    + '<select class="achat-client-sel'+(a.client?'':' a-attribuer')+'" onchange="achatSetClient(\''+escJs(a.id)+'\', this.value)" title="Client (et projet de durabilité) auquel ce connaissement est attribué">'
-    + '<option value="">'+(defaut ? '— défaut : '+esc(defaut)+' —' : '— client à attribuer —')+'</option>'
+    + '<select class="achat-client-sel'+(a.client?'':' a-attribuer')+(aConf?' a-confirmer':'')+'" onchange="achatSetClient(\''+escJs(a.id)+'\', this.value)" title="'+(aConf ? 'Cette coopérative livre pour plusieurs clients ('+esc(aConf.join(', '))+') : choisis le client de ce camion.' : 'Client (et projet de durabilité) auquel ce connaissement est attribué')+'">'
+    + '<option value="">'+(aConf ? '— à confirmer : '+esc(aConf.join(' ou '))+' ? —' : defaut ? '— défaut : '+esc(defaut)+' —' : '— client à attribuer —')+'</option>'
     + opts.map(([v,l])=>'<option value="'+esc(v)+'"'+(v===valeurActuelle?' selected':'')+'>'+esc(l)+'</option>').join('')
     + ((a.client && lotsProgrammesDuClient(a.client, null).length) ? '<option value="__projet">Changer le projet…</option>' : '')
     + '<option value="__autre">Autre client…</option></select></div>';
@@ -15776,7 +16046,7 @@ async function achatSetClient(achatId, client){
 async function achatEnregistrerClient(achatId, client, programme){
   const a = (state.achats||[]).find(x=>x.id===achatId); if (!a) return;
   const avant = { client: a.client || null, programme: a.programme || null };
-  a.client = client || null; a.programme = programme;
+  a.client = client || null; a.programme = programme; _fcCoopClientsCache = null;
   const { error } = await supabaseClient.from('achats').update({ client: a.client, programme: a.programme }).eq('id', achatId);
   if (error){ Object.assign(a, avant); showToast('Échec : '+error.message); render(); return; }
   // Client qui assure lui-même la diligence EUDR et les paiements (SUCDEN, TOUTON) : la coopérative passe automatiquement
@@ -20227,7 +20497,7 @@ async function ocEnregistrerClientCamion(coopId, code, client){
   const avant = { client: cam.client || null, programme: cam.programme || null };
   const maj = { client };
   if (ccClefClient(avant.client||'')!==ccClefClient(client)) maj.programme = null;   // le projet du client précédent ne suit pas
-  cam.client = client; if ('programme' in maj) cam.programme = null;
+  cam.client = client; if ('programme' in maj) cam.programme = null; _fcCoopClientsCache = null;
   const { error } = await supabaseClient.from('achats').update(maj).eq('id', cam.id);
   if (error){ Object.assign(cam, avant); return false; }
   try{ _dossCache = null; }catch(e){} return true;
