@@ -6540,7 +6540,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2027-01-02-2200';
+const APP_VERSION = '2027-01-02-2230';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -8887,7 +8887,7 @@ function ccPortsCocher(portsStr){
 }
 async function chargerLots(){
   if (!supabaseClient) return;
-  const [u, ua, e, eu, se, cc, cv, sa, cm, su] = await Promise.all([
+  const [u, ua, e, eu, se, cc, cv, sa, cm, su, cpx] = await Promise.all([
     supabaseClient.from('lots_usinage').select('*').order('created_at', { ascending:false }),
     supabaseClient.from('lots_usinage_achats').select('*'),
     supabaseClient.from('lots_export').select('*').order('created_at', { ascending:false }),
@@ -8898,6 +8898,7 @@ async function chargerLots(){
     supabaseClient.from('suivi_achats_clients').select('*'),
     supabaseClient.from('clients_meta').select('*'),
     supabaseClient.from('sites_usinage').select('*').order('nom'),
+    supabaseClient.from('contrats_clients_parts').select('*').order('created_at', { ascending:true }),
   ]);
   state.lotsUsinage = (u && !u.error) ? (u.data||[]) : (state.lotsUsinage||[]);
   state.lotsUsinageAchats = (ua && !ua.error) ? (ua.data||[]) : (state.lotsUsinageAchats||[]);
@@ -8909,6 +8910,7 @@ async function chargerLots(){
   state.suiviAchatsClients = (sa && !sa.error) ? (sa.data||[]) : (state.suiviAchatsClients||[]);
   state.clientsMeta = (cm && !cm.error) ? (cm.data||[]) : (state.clientsMeta||[]);
   state.sitesUsinage = (su && !su.error) ? (su.data||[]) : (state.sitesUsinage||[]);
+  state.contratsParts = (cpx && !cpx.error) ? (cpx.data||[]) : (state.contratsParts||[]);
   state.lotsCharges = true;
 }
 function lotsSousOnglet(){ return state.lotsSousOnglet || 'cv'; }
@@ -16180,9 +16182,9 @@ function fcFicheHtml(){
           : '<div class="hint" style="margin:6px 0">Aucun CV enregistré pour ce contrat : ses frais apparaîtront dès qu\'un CV y sera rattaché (champ « CV couverts » du contrat).</div>';
         return '<tr><td><b>'+esc(c.reference||'—')+'</b>'+(refsCv.length?'<div class="hint" style="margin:0">CV '+esc(refsCv.join(', '))+'</div>':'<div class="hint" style="margin:0;color:var(--warn)">Aucun CV indiqué</div>')+'</td>'
           + '<td>'+esc(lotsCampagneNom(c.campagne_id)||'—')+'<div class="hint" style="margin:0">'+esc(c.periode_embarquement||'—')+'</div></td>'
-          + '<td>'+(Number(c.volume_contractuel_kg)>0?fmtKg(c.volume_contractuel_kg):'—')+'</td><td>'+(Number(c.prix_valeur)>0?'<b>'+esc(contratClientPrixTexte(c))+'</b>':'')+'<div class="hint" style="margin:0">'+contratClientPrixFcfaKgHtml(c)+(c.incoterm?' · '+esc(c.incoterm):'')+'</div>'+'</td>'
+          + '<td>'+(Number(c.volume_contractuel_kg)>0?fmtKg(c.volume_contractuel_kg):'—')+ccPartsResumeHtml(c)+'</td><td>'+(Number(c.prix_valeur)>0?'<b>'+esc(contratClientPrixTexte(c))+'</b>':'')+'<div class="hint" style="margin:0">'+contratClientPrixFcfaKgHtml(c)+(c.incoterm?' · '+esc(c.incoterm):'')+'</div>'+'</td>'
           + '<td>'+lotsBadge(CONTRATS_CLIENTS_STATUTS, c.statut)+'</td>'
-          + '<td style="white-space:nowrap">'+(c.fichier_path?'<button class="btn-ghost btn-compact" onclick="ccContratTelechargerFichier(\''+esc(c.id)+'\')">Contrat</button> ':'')+'<button class="btn-ghost btn-compact" onclick="contratClientOuvrir(\''+esc(c.id)+'\')">Modifier</button></td></tr>'
+          + '<td style="white-space:nowrap">'+(c.fichier_path?'<button class="btn-ghost btn-compact" onclick="ccContratTelechargerFichier(\''+esc(c.id)+'\')">Contrat</button> ':'')+'<button class="btn-ghost btn-compact" onclick="contratPartsOuvrir(\''+esc(c.id)+'\')" title="Parts du contrat : volumes par type de cacao, programme et prime">Parts'+(ccParts(c.id).length?' ('+ccParts(c.id).length+')':'')+'</button> <button class="btn-ghost btn-compact" onclick="contratClientOuvrir(\''+esc(c.id)+'\')">Modifier</button></td></tr>'
           + '<tr><td colspan="6" style="padding-top:0"><details><summary style="cursor:pointer;font-size:12px;color:var(--muted,#6b7280)">Frais et prix FOB des CV <span style="opacity:.7">(facultatif)</span></summary>'+lignesCv+'</details></td></tr>';
       }).join('') + '</tbody></table>';
   } else tc = '<div class="hint">Aucun contrat enregistré pour ce client.</div>';
@@ -16292,8 +16294,8 @@ function renderContratsClients(){
       html += '<div class="cc-client-contrats">';
       if (liste.length){
         html += '<table class="tbl-fiches"><thead><tr><th>Réf.</th><th>Campagne</th><th>Type</th><th>Niveau</th><th>Volume</th><th>Prix</th><th>Embarquement</th><th>Statut</th><th></th></tr></thead><tbody>'
-          + liste.map(c=>'<tr><td><b>'+esc(c.reference||'—')+'</b></td><td>'+esc(lotsCampagneNom(c.campagne_id)||'—')+'</td><td>'+esc(c.type_cacao||'—')+'</td><td>'+esc(c.niveau_tracabilite||'—')+'</td><td>'+(Number(c.volume_contractuel_kg)>0?fmtKg(c.volume_contractuel_kg):'—')+'</td><td>'+contratClientPrixFcfaKgHtml(c)+'</td><td>'+esc(c.periode_embarquement||'—')+'</td><td>'+lotsBadge(CONTRATS_CLIENTS_STATUTS, c.statut)+'</td>'
-            + '<td style="white-space:nowrap">'+(c.fichier_path?'<button class="btn-ghost btn-compact" onclick="ccContratTelechargerFichier(\''+esc(c.id)+'\')" title="'+esc(c.fichier_nom||'')+'">Contrat</button> ':'')+'<button class="btn-ghost btn-compact" onclick="contratClientOuvrir(\''+esc(c.id)+'\')">Modifier</button> <button class="btn-danger-text btn-compact" onclick="contratClientSupprimer(\''+esc(c.id)+'\')">Supprimer</button></td></tr>').join('')
+          + liste.map(c=>'<tr><td><b>'+esc(c.reference||'—')+'</b></td><td>'+esc(lotsCampagneNom(c.campagne_id)||'—')+'</td><td>'+esc(c.type_cacao||'—')+'</td><td>'+esc(c.niveau_tracabilite||'—')+'</td><td>'+(Number(c.volume_contractuel_kg)>0?fmtKg(c.volume_contractuel_kg):'—')+ccPartsResumeHtml(c)+'</td><td>'+contratClientPrixFcfaKgHtml(c)+'</td><td>'+esc(c.periode_embarquement||'—')+'</td><td>'+lotsBadge(CONTRATS_CLIENTS_STATUTS, c.statut)+'</td>'
+            + '<td style="white-space:nowrap">'+(c.fichier_path?'<button class="btn-ghost btn-compact" onclick="ccContratTelechargerFichier(\''+esc(c.id)+'\')" title="'+esc(c.fichier_nom||'')+'">Contrat</button> ':'')+'<button class="btn-ghost btn-compact" onclick="contratPartsOuvrir(\''+esc(c.id)+'\')" title="Parts du contrat : volumes par type de cacao, programme et prime">Parts'+(ccParts(c.id).length?' ('+ccParts(c.id).length+')':'')+'</button> <button class="btn-ghost btn-compact" onclick="contratClientOuvrir(\''+esc(c.id)+'\')">Modifier</button> <button class="btn-danger-text btn-compact" onclick="contratClientSupprimer(\''+esc(c.id)+'\')">Supprimer</button></td></tr>').join('')
           + '</tbody></table>';
       } else {
         html += '<div class="hint" style="padding:10px 14px 0">Aucun contrat reçu pour ce client pour le moment — les CV ci-dessous attendent d\'y être rattachés dès réception.</div>';
@@ -17143,10 +17145,133 @@ async function contratClientEnregistrer(){
     await chargerLots(); closeModal(); showToast('Contrat client enregistré.', 'success');
   }catch(e){ showToast('Échec : '+e.message); }
 }
+// ===== Parts d'un contrat client (02/01/2027) =====
+// Un contrat = une boite avec un volume total. Les « parts » se posent dedans quand elles arrivent (avenant, detail envoye par le client) :
+// type de cacao + programme (MCP, Ferrero, Mars...) + volume + prime (si elle sort de l'ordinaire) + date / n° d'avenant / PDF.
+// Reste « non precise » = volume du contrat - somme des parts (calcule, jamais saisi). Rien n'est ecrase : une modification d'avenant = nouvelle part ou part modifiee.
+const CC_PRIME_DEFAUT = { 'RA': { valeur:70, unite:'FCFA/kg' } };   // RA : 70 FCFA/kg ; les autres types n'ont pas de prime par defaut
+const CC_PRIME_UNITES = ['FCFA/kg', 'USD/t', 'EUR/t'];
+function ccParts(contratId){ return (state.contratsParts||[]).filter(p=>p.contrat_id===contratId).sort((a,b)=>String(a.date_part||'9999').localeCompare(String(b.date_part||'9999')) || String(a.created_at||'').localeCompare(String(b.created_at||''))); }
+function ccPartParId(id){ return (state.contratsParts||[]).find(p=>p.id===id) || null; }
+function ccTonnesTxt(kg){ return ((Number(kg)||0)/1000).toLocaleString('fr-FR', { maximumFractionDigits:3 })+' t'; }
+function ccPartsSommeKg(contratId){ return ccParts(contratId).reduce((s,p)=>s+(Number(p.volume_kg)||0),0); }
+function ccPartPrimeTexte(p){
+  if (Number(p.prime_valeur)>0) return Number(p.prime_valeur).toLocaleString('fr-FR', { maximumFractionDigits:4 })+' '+(p.prime_unite||'');
+  const d = CC_PRIME_DEFAUT[p.type_cacao]; return d ? d.valeur+' '+d.unite+' (par défaut)' : '—';
+}
+function ccPartsResumeHtml(c){
+  const ps = ccParts(c.id); if (!ps.length) return '';
+  const tot = Number(c.volume_contractuel_kg)||0, reste = tot - ccPartsSommeKg(c.id);
+  const l = ps.map(p=>esc(ccTonnesTxt(p.volume_kg)+' '+lotsLibelleTypeCacao(p.type_cacao)+(p.programme?' · '+p.programme:'')));
+  if (tot>0) l.push(reste>=0 ? esc(ccTonnesTxt(reste))+' non précisé' : '<span style="color:var(--warn)">parts au-dessus du contrat de '+esc(ccTonnesTxt(-reste))+'</span>');
+  return '<div class="hint" style="margin:0;font-size:11px">'+l.join(' · ')+'</div>';
+}
+function ccPartNouvelle(){ const d = CC_PRIME_DEFAUT['RA']; return { type_cacao:'RA', programme:'', volume_t:'', prime_valeur:d.valeur, prime_unite:d.unite, date_part:new Date().toISOString().slice(0,10), numero_avenant:'', note:'', fichier_path:null, fichier_nom:null, _typePrec:'RA' }; }
+function contratPartsOuvrir(contratId){
+  if (!contratClientParId(contratId)) return;
+  state.modal = { type:'contratParts', payload:{ contrat_id:contratId, ed:ccPartNouvelle() } }; render();
+}
+function ccPartEditer(id){
+  const p = ccPartParId(id); if (!p) return;
+  state.modal.payload.ed = { id:p.id, type_cacao:p.type_cacao, programme:p.programme||'', volume_t:(Number(p.volume_kg)||0)/1000, prime_valeur:p.prime_valeur, prime_unite:p.prime_unite||'FCFA/kg', date_part:p.date_part||'', numero_avenant:p.numero_avenant||'', note:p.note||'', fichier_path:p.fichier_path||null, fichier_nom:p.fichier_nom||null, _typePrec:p.type_cacao };
+  render();
+}
+function ccPartAnnulerEdition(){ state.modal.payload.ed = ccPartNouvelle(); render(); }
+function ccPartTypeChange(sel){
+  const ed = state.modal.payload.ed, pr = document.querySelector('#modal-fields [name="ccp_prime"]'), un = document.querySelector('#modal-fields [name="ccp_unite"]'); if (!pr || !un) return;
+  const d = CC_PRIME_DEFAUT[sel.value], prec = CC_PRIME_DEFAUT[ed._typePrec||''];
+  if (pr.value==='' || (prec && Number(String(pr.value).replace(',','.'))===prec.valeur)){ pr.value = d ? d.valeur : ''; if (d) un.value = d.unite; }   // la prime par defaut suit le type tant qu'elle n'a pas ete modifiee a la main
+  ed._typePrec = sel.value;
+}
+function ccPartFichierChoisi(inputEl){
+  const f = inputEl.files && inputEl.files[0]; if (!f) return;
+  const ed = state.modal.payload.ed; ed._fichier = f; ed._fichierSupprime = false;
+  const el = document.getElementById('ccpFichierNom'); if (el) el.textContent = f.name;
+}
+function ccPartFichierRetirer(){
+  const ed = state.modal.payload.ed; ed._fichier = null; ed._fichierSupprime = true;
+  const el = document.getElementById('ccpFichierLigne'); if (el) el.style.display = 'none';
+}
+async function ccPartTelechargerFichier(id){
+  const p = ccPartParId(id); if (!p || !p.fichier_path) return;
+  const { data, error } = await supabaseClient.storage.from('documents-coop').download(p.fichier_path);
+  if (error){ showToast('Échec du téléchargement : '+error.message); return; }
+  const url = URL.createObjectURL(data); const a = document.createElement('a'); a.href = url; a.download = p.fichier_nom||'avenant.pdf';
+  document.body.appendChild(a); a.click(); document.body.removeChild(a); URL.revokeObjectURL(url);
+}
+async function ccPartEnregistrer(){
+  const pl = state.modal && state.modal.type==='contratParts' ? state.modal.payload : null; if (!pl) return;
+  const ed = pl.ed, c = contratClientParId(pl.contrat_id); if (!c) return;
+  const vol = Number(String(fv('ccp_volume')).replace(',','.'));
+  if (!(vol>0)){ showToast('Indique le volume de la part, en tonnes.'); return; }
+  const primeTxt = String(fv('ccp_prime')).trim().replace(',','.'); const prime = primeTxt==='' ? null : Number(primeTxt);
+  if (prime!==null && !(prime>=0)){ showToast('La prime doit être un nombre.'); return; }
+  const id = ed.id || genId('ccp');
+  const ligne = { contrat_id:pl.contrat_id, type_cacao:fv('ccp_type'), programme:fv('ccp_programme').trim()||null, volume_kg:Math.round(vol*1000),
+    prime_valeur:prime, prime_unite: prime!==null ? fv('ccp_unite') : null, date_part:fv('ccp_date')||null, numero_avenant:fv('ccp_avenant').trim()||null, note:fv('ccp_note').trim()||null, updated_at:new Date().toISOString() };
+  try{
+    if (ed._fichierSupprime && ed.fichier_path && !ed._fichier){ await supabaseClient.storage.from('documents-coop').remove([ed.fichier_path]); ligne.fichier_path = null; ligne.fichier_nom = null; }
+    else { ligne.fichier_path = ed.fichier_path||null; ligne.fichier_nom = ed.fichier_nom||null; }
+    if (ed._fichier){
+      const path = 'contrats-clients/'+pl.contrat_id+'/parts/'+Date.now()+'_'+assainirNomFichier(ed._fichier.name);
+      const { error: upErr } = await supabaseClient.storage.from('documents-coop').upload(path, ed._fichier, { upsert:true }); if (upErr) throw upErr;
+      if (ed.fichier_path && ed.fichier_path!==path) await supabaseClient.storage.from('documents-coop').remove([ed.fichier_path]);
+      ligne.fichier_path = path; ligne.fichier_nom = ed._fichier.name;
+    }
+    if (ed.id){ const { error } = await supabaseClient.from('contrats_clients_parts').update(ligne).eq('id', ed.id); if (error) throw error; }
+    else { ligne.id = id; const { error } = await supabaseClient.from('contrats_clients_parts').insert(ligne); if (error) throw error; }
+    await chargerLots();
+    pl.ed = ccPartNouvelle(); render();
+    const reste = (Number(c.volume_contractuel_kg)||0) - ccPartsSommeKg(pl.contrat_id);
+    showToast(Number(c.volume_contractuel_kg)>0 && reste<0 ? 'Part enregistrée — attention : les parts dépassent le volume du contrat.' : 'Part enregistrée.', 'success');
+  }catch(e){ showToast('Échec : '+e.message); }
+}
+function ccPartSupprimer(id){
+  const p = ccPartParId(id); if (!p) return;
+  askConfirm('Supprimer cette part ('+ccTonnesTxt(p.volume_kg)+' '+lotsLibelleTypeCacao(p.type_cacao)+(p.programme?' · '+p.programme:'')+') ?', async()=>{
+    if (p.fichier_path) await supabaseClient.storage.from('documents-coop').remove([p.fichier_path]);
+    const { error } = await supabaseClient.from('contrats_clients_parts').delete().eq('id', id);
+    if (error){ showToast('Échec : '+error.message); return; }
+    await chargerLots(); if (state.modal && state.modal.type==='contratParts') state.modal.payload.ed = ccPartNouvelle(); render(); showToast('Part supprimée.', 'success');
+  });
+}
+function ccPartsModalHtml(pl){
+  const c = contratClientParId(pl.contrat_id); if (!c) return '';
+  const ed = pl.ed || ccPartNouvelle(), ps = ccParts(pl.contrat_id);
+  const tot = Number(c.volume_contractuel_kg)||0, somme = ccPartsSommeKg(pl.contrat_id), reste = tot - somme;
+  const clef = ccClefClient(c.client);
+  const progs = Array.from(new Set([].concat((state.lotsSeries||[]).filter(x=>x.client && ccClefClient(x.client)===clef).map(x=>x.programme), (state.contratsParts||[]).map(x=>{ const cc = contratClientParId(x.contrat_id); return cc && ccClefClient(cc.client)===clef ? x.programme : null; })).filter(Boolean)));
+  const resume = '<div class="hint" style="margin:0 0 10px">Volume du contrat : <b>'+(tot>0?esc(ccTonnesTxt(tot)):'non renseigné')+'</b> · Parts posées : <b>'+esc(ccTonnesTxt(somme))+'</b>'
+    + (tot>0 ? ' · '+(reste>=0 ? 'Non précisé : <b>'+esc(ccTonnesTxt(reste))+'</b>' : '<span style="color:var(--warn)"><b>Les parts dépassent le contrat de '+esc(ccTonnesTxt(-reste))+'</b></span>') : '')+'</div>';
+  const table = ps.length
+    ? '<div style="overflow-x:auto"><table class="tbl-fiches" style="width:100%"><thead><tr><th>Date</th><th>Avenant</th><th>Type</th><th>Programme</th><th>Volume</th><th>Prime</th><th></th></tr></thead><tbody>'
+      + ps.map(p=>'<tr><td>'+esc(p.date_part?dateFr(p.date_part):'—')+'</td><td>'+esc(p.numero_avenant||'—')+(p.note?'<div class="hint" style="margin:0">'+esc(p.note)+'</div>':'')+'</td><td>'+esc(lotsLibelleTypeCacao(p.type_cacao))+'</td><td>'+esc(p.programme||'—')+'</td><td class="num">'+esc(ccTonnesTxt(p.volume_kg))+'</td><td>'+esc(ccPartPrimeTexte(p))+'</td>'
+        + '<td style="white-space:nowrap">'+(p.fichier_path?'<button class="btn-ghost btn-compact" onclick="ccPartTelechargerFichier(\''+esc(p.id)+'\')" title="'+esc(p.fichier_nom||'')+'">PDF</button> ':'')+'<button class="btn-ghost btn-compact" onclick="ccPartEditer(\''+esc(p.id)+'\')">Modifier</button> <button class="btn-danger-text btn-compact" onclick="ccPartSupprimer(\''+esc(p.id)+'\')">Supprimer</button></td></tr>').join('')
+      + '</tbody></table></div>'
+    : '<div class="hint" style="margin:0 0 10px">Aucune part pour l\'instant : tout le contrat est « non précisé ». Ajoute une part quand le client amende le contrat ou envoie le détail.</div>';
+  const fichierActuel = ed._fichierSupprime ? null : (ed._fichier ? ed._fichier.name : (ed.fichier_nom||null));
+  const form = '<div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border)"><b>'+(ed.id?'Modifier la part':'Ajouter une part')+'</b>'
+    + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:0 12px;margin-top:8px">'
+    + '<label class="field">Type de cacao<select name="ccp_type" onchange="ccPartTypeChange(this)">'+LOTS_TYPES_CACAO.map(t=>'<option value="'+t+'"'+(t===ed.type_cacao?' selected':'')+'>'+esc(lotsLibelleTypeCacao(t))+'</option>').join('')+'</select></label>'
+    + '<label class="field">Programme (facultatif)<input type="text" name="ccp_programme" list="ccp_programmes" value="'+esc(ed.programme||'')+'" placeholder="ex : MCP, Ferrero, Mars"><datalist id="ccp_programmes">'+progs.map(x=>'<option value="'+esc(x)+'">').join('')+'</datalist></label>'
+    + '<label class="field">Volume de la part (tonnes)<input type="number" step="any" min="0" name="ccp_volume" value="'+esc(ed.volume_t===''||ed.volume_t==null?'':ed.volume_t)+'" placeholder="ex : 250"></label>'
+    + '<label class="field">Date<input type="date" name="ccp_date" value="'+esc(ed.date_part||'')+'"></label>'
+    + '<label class="field">Prime<input type="number" step="any" min="0" name="ccp_prime" value="'+esc(ed.prime_valeur==null?'':ed.prime_valeur)+'" placeholder="vide = pas de prime"></label>'
+    + '<label class="field">Unité de la prime<select name="ccp_unite">'+CC_PRIME_UNITES.map(u=>'<option value="'+u+'"'+(u===(ed.prime_unite||'FCFA/kg')?' selected':'')+'>'+u+'</option>').join('')+'</select></label>'
+    + '<label class="field">N° d\'avenant (facultatif)<input type="text" name="ccp_avenant" value="'+esc(ed.numero_avenant||'')+'" placeholder="ex : Avenant 1"></label>'
+    + '<label class="field">Avenant signé (PDF, facultatif)<input type="file" accept=".pdf" onchange="ccPartFichierChoisi(this)"></label></div>'
+    + '<div class="hint" id="ccpFichierLigne" style="margin:0 0 8px'+(fichierActuel?'':';display:none')+'">Fichier joint : <b id="ccpFichierNom">'+esc(fichierActuel||'')+'</b> <a href="javascript:void(0)" onclick="ccPartFichierRetirer()">Retirer</a></div>'
+    + '<div class="hint" style="margin:0 0 8px">La prime se remplit toute seule selon le type (RA : 70 FCFA/kg). Change-la seulement si elle est différente pour cette part.</div>'
+    + '<label class="field">Note (facultatif)<input type="text" name="ccp_note" value="'+esc(ed.note||'')+'" placeholder="ex : cédé à Touton par avenant"></label></div>';
+  return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal" style="max-width:760px"><h3>Parts du contrat — '+esc(c.reference||'sans référence')+' · '+esc(c.client)+'</h3><div id="modal-fields">'
+    + resume + table + form
+    + '</div><div class="actions"><button class="btn" onclick="closeModal()">Fermer</button>'+(ed.id?'<button class="btn" onclick="ccPartAnnulerEdition()">Annuler la modification</button>':'')+'<button class="btn btn-primary" onclick="ccPartEnregistrer()">'+(ed.id?'Enregistrer la modification':'Ajouter la part')+'</button></div></div></div>';
+}
 function contratClientSupprimer(id){
   const c = contratClientParId(id); if (!c) return;
   askConfirm('Supprimer le contrat avec '+c.client+' ?', async()=>{
     if (c.fichier_path) await supabaseClient.storage.from('documents-coop').remove([c.fichier_path]);
+    { const fp = ccParts(id).map(p=>p.fichier_path).filter(Boolean); if (fp.length) await supabaseClient.storage.from('documents-coop').remove(fp); }
     const { error } = await supabaseClient.from('contrats_clients').delete().eq('id', id);
     if (error){ showToast('Échec : '+error.message); return; }
     await chargerLots(); render(); showToast('Contrat supprimé.', 'success');
@@ -19967,6 +20092,7 @@ function lotsModalsHtml(){
       + '<label class="field">Notes<textarea name="cc_notes" rows="2">'+esc(pl.notes||'')+'</textarea></label>'
       + '</div><div class="actions"><button class="btn" onclick="closeModal()">Annuler</button><button class="btn btn-primary" onclick="contratClientEnregistrer()">Enregistrer</button></div></div></div>';
   }
+  if (m.type==='contratParts') return ccPartsModalHtml(m.payload);
   if (m.type==='cv'){
     const pl = m.payload;
     const contrat = pl.contrat_client_id ? contratClientParId(pl.contrat_client_id) : null;
