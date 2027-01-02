@@ -6540,7 +6540,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2027-01-02-2350';
+const APP_VERSION = '2027-01-03-0010';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -17482,6 +17482,7 @@ function fcliNouvelle(contratId){
 }
 // Controle : compare la facture avec ce qu'ORIGEN connait (contrat, CV, BL, calculs).
 function fcliControle(ed, exceptId){
+  // Le CV ne compte pas (ils sont decoupes par 250 t, sans importance) : le lien facture <-> contrat se fait par le contrat cite et le BL.
   const R = [], add = (niveau, texte)=>R.push({ niveau, texte });
   const lignes = (ed.lignes||[]).filter(l=>l.cv||l.bl||l.poids_t);
   if (!String(ed.numero||'').trim()) add('erreur', 'Numéro de facture non lu : écris-le.');
@@ -17493,27 +17494,25 @@ function fcliControle(ed, exceptId){
     else add('info', 'Contrat '+(c.reference||'sans n°')+' — '+c.client+' : volume '+ccTonnesTxt(ccVolumeEffectifKg(c))+(ed.ref_contrat && fcliRefBase(ed.ref_contrat)!==String(c.reference||'').trim() ? ' (la facture cite '+ed.ref_contrat+')' : '')+'.');
     if (ed.client && ccClefClient(ed.client)!==ccClefClient(c.client)) add('erreur', 'La facture est au nom de '+ed.client+' mais le contrat est celui de '+c.client+'.');
   }
-  if (!lignes.length) add('erreur', 'Aucune ligne (CV, BL, poids) lue : ajoute au moins une ligne.');
+  if (!lignes.length) add('erreur', 'Aucune ligne (BL, poids) lue : ajoute au moins une ligne.');
   let sommeT = 0, sommeM = 0, nbM = 0;
   lignes.forEach(l=>{
-    const cv = String(l.cv||'').trim(), p = Number(l.poids_t);
-    if (!cv) add('erreur', 'Une ligne n\'a pas de numéro de CV.');
-    if (!(p>0)) add('erreur', 'Ligne '+(cv||'?')+' : poids manquant.'); else sommeT += p;
-    if (cv){
-      const rec = fcliCvParNumero(cv);
-      if (!rec) add('attention', 'CV '+cv+' : absent d\'ORIGEN (volume et client inconnus).');
-      else {
-        if (c && rec.client && ccClefClient(rec.client)!==ccClefClient(c.client)) add('erreur', 'CV '+cv+' : rattaché à '+rec.client+' dans ORIGEN, alors que la facture est pour '+c.client+'. Je ne le change pas.');
-        else if (c && rec.contrat_client_id && rec.contrat_client_id!==c.id) { const ancien = contratClientParId(rec.contrat_client_id); add('info', 'CV '+cv+' : était rattaché au contrat '+(ancien?ancien.reference||'sans n°':'?')+' ; la facture le rattache au contrat '+(c.reference||'sans n°')+'.'); }
-        const volCv = (Number(rec.volume_kg)||0)*1000, deja = fcliCvKgFacture(cv, exceptId), ici = (p>0?p:0)*1000;
-        if (volCv>0){ const reste = volCv-deja-ici; if (reste<-0.5) add('erreur', 'CV '+cv+' : facturé '+ccTonnesTxt(deja+ici)+' pour un volume de '+ccTonnesTxt(volCv)+'.'); else add('info', 'CV '+cv+' : après cette facture, reste '+ccTonnesTxt(Math.max(0,reste))+' sur '+ccTonnesTxt(volCv)+'.'); }
-      }
+    const bl = String(l.bl||'').trim().toUpperCase(), p = Number(l.poids_t), nom = bl||'sans BL';
+    if (!bl) add('erreur', 'Une ligne n\'a pas de numéro de BL.');
+    if (!(p>0)) add('erreur', 'Ligne '+nom+' : poids manquant.'); else sommeT += p;
+    if (bl){
+      const autre = (state.facturesClients||[]).find(f=>f.id!==exceptId && fcliBls(f).includes(bl));
+      if (autre) add('attention', 'BL '+bl+' : déjà sur la facture '+(autre.numero||'?')+'.');
+      const ot = (state.lotsExport||[]).find(o=>String(o.bl_numero||'').trim().toUpperCase()===bl);
+      add('info', ot ? 'BL '+bl+' : connu dans ORIGEN (OT '+(ot.numero||'?')+').' : 'BL '+bl+' : pas encore enregistré dans ORIGEN.');
     }
-    const bl = String(l.bl||'').trim().toUpperCase();
-    if (bl){ const ot = (state.lotsExport||[]).find(o=>String(o.bl_numero||'').trim().toUpperCase()===bl); add('info', ot ? 'BL '+bl+' : connu dans ORIGEN (OT '+(ot.numero||'?')+').' : 'BL '+bl+' : pas encore enregistré dans ORIGEN.'); }
     const pr = Number(l.prix), mo = Number(l.montant);
-    if (p>0 && pr>0 && mo>0){ nbM++; sommeM += mo; if (Math.abs(p*pr-mo)>1) add('attention', 'Ligne '+cv+' : '+p+' t × '+pr+' = '+(Math.round(p*pr*100)/100).toLocaleString('fr-FR')+', la facture indique '+mo.toLocaleString('fr-FR')+'.'); }
+    if (p>0 && pr>0 && mo>0){ nbM++; sommeM += mo; if (Math.abs(p*pr-mo)>1) add('attention', 'Ligne '+nom+' : '+p+' t × '+pr+' = '+(Math.round(p*pr*100)/100).toLocaleString('fr-FR')+', la facture indique '+mo.toLocaleString('fr-FR')+'.'); }
   });
+  if (c && sommeT>0){
+    const vol = ccVolumeEffectifKg(c), deja = (state.facturesClients||[]).filter(f=>f.id!==exceptId && f.contrat_client_id===c.id).reduce((t,f)=>t+fcliKgFacture(f),0), apres = deja + sommeT*1000;
+    if (vol>0){ if (apres>vol+0.5) add('attention', 'Avec cette facture, '+ccTonnesTxt(apres)+' facturées pour un contrat de '+ccTonnesTxt(vol)+' : dépassement de '+ccTonnesTxt(apres-vol)+'.'); else add('info', 'Après cette facture : facturé '+ccTonnesTxt(apres)+' sur '+ccTonnesTxt(vol)+(apres>=vol-0.5?' (contrat entièrement facturé).':', reste '+ccTonnesTxt(vol-apres)+'.')); }
+  }
   const mt = Number(ed.montant);
   if (mt>0 && nbM && Math.abs(sommeM-mt)>1) add('attention', 'Total des lignes '+sommeM.toLocaleString('fr-FR',{maximumFractionDigits:2})+' différent du montant à payer '+mt.toLocaleString('fr-FR',{maximumFractionDigits:2})+' (primes ou avance ?).');
   const tx = Number(ed.taux), mf = Number(ed.montant_fcfa);
@@ -17568,7 +17567,7 @@ async function fcliPdfLire(f){
     if (d.lignes.length) ed.lignes = d.lignes.map(l=>({ cv:l.cv, contrat:l.contrat, bl:l.bl, poids_t:l.poids_t==null?'':l.poids_t, prix:l.prix==null?'':l.prix, montant:l.montant==null?'':l.montant }));
     const cRef = fcliContratDeRef(ed.ref_contrat, ed.client); if (cRef && (!pl.contrat_id || cRef.id===pl.contrat_id)) ed.contrat_client_id = cRef.id; else if (!ed.contrat_client_id && pl.contrat_id) ed.contrat_client_id = pl.contrat_id;
     ed._fichier = f; ed.source = 'manuel'; pl.ed = ed; maj('');
-    const R = fcliControle(ed, ed.id), ok = !R.some(x=>x.niveau==='erreur') && ed.numero && ed.contrat_client_id && d.lignes.length && ed.lignes.every(l=>l.cv && Number(l.poids_t)>0);
+    const R = fcliControle(ed, ed.id), ok = !R.some(x=>x.niveau==='erreur') && ed.numero && ed.contrat_client_id && d.lignes.length && ed.lignes.every(l=>l.bl && Number(l.poids_t)>0);
     if (ok){ await fcliEnregistrer(true); return; }
     render(); showToast('Facture lue : vérifie les points signalés avant d\'enregistrer.');
   }catch(e){ maj(''); showToast('Lecture impossible : '+(e.message||e)+' — remplis les champs à la main.'); if (!pl.ed){ pl.ed = fcliNouvelle(pl.contrat_id); pl.ed._fichier = f; } render(); }
@@ -17580,7 +17579,7 @@ async function fcliEnregistrer(auto){
   const numero = fcliNumeroNorm(ed.numero);
   if (!numero){ showToast('Indique le numéro de la facture.'); return; }
   if ((state.facturesClients||[]).some(f=>f.id!==ed.id && fcliNumeroNorm(f.numero)===numero)){ showToast('La facture '+numero+' est déjà dans ORIGEN.'); return; }
-  if (!lignes.length || lignes.some(l=>!l.cv || !(l.poids_t>0))){ showToast('Chaque ligne doit avoir un numéro de CV et un poids (t).'); return; }
+  if (!lignes.length || lignes.some(l=>!l.bl || !(l.poids_t>0))){ showToast('Chaque ligne doit avoir un numéro de BL et un poids (t).'); return; }
   const contrat = ed.contrat_client_id ? contratClientParId(ed.contrat_client_id) : null;
   const num = x=>{ const n = fcliNombre(x); return n==null ? null : n; };
   const row = { campagne_id:contrat?contrat.campagne_id||null:null, contrat_client_id:contrat?contrat.id:null, client:String(ed.client||'').trim()||null, numero, date_facture:ed.date_facture||null, ot_numero:String(ed.ot_numero||'').trim()||null,
@@ -17597,31 +17596,17 @@ async function fcliEnregistrer(auto){
     }
     if (ed.id){ const { error } = await supabaseClient.from('factures_clients').update(row).eq('id', ed.id); if (error) throw error; }
     else { row.id = genId('fcl'); row.source = ed.source||'manuel'; const { error } = await supabaseClient.from('factures_clients').insert(row); if (error) throw error; }
-    // Attribution des CV : la facture fait foi. On ne touche jamais a un CV d'un autre client.
-    const attribues = [], refuses = [];
-    if (contrat){
-      for (const l of lignes){
-        const cv = fcliCvParNumero(l.cv); if (!cv) continue;
-        if (cv.client && ccClefClient(cv.client)!==ccClefClient(contrat.client)){ refuses.push(l.cv); continue; }
-        if (cv.contrat_client_id!==contrat.id){ const { error } = await supabaseClient.from('cv_ventes').update({ contrat_client_id:contrat.id, client:contrat.client, updated_at:new Date().toISOString() }).eq('id', cv.id); if (!error) attribues.push(l.cv); }
-      }
-    }
     await chargerLots();
-    const apures = await fcliApurementAuto(contrat, lignes.map(l=>l.cv));
+    const apures = await fcliApurementAuto(contrat);
     await chargerLots();
     pl.ed = null; pl.lecture = ''; render();
-    const msg = 'Facture '+numero+' ajoutée ('+fcliTonnes(row.volume_kg/1000)+')'+(attribues.length?' · CV attribué'+(attribues.length>1?'s':'')+' : '+attribues.join(', '):'')+(apures.length?' · apuré : '+apures.join(', '):'')+(refuses.length?' · ATTENTION CV '+refuses.join(', ')+' rattaché à un autre client, non modifié':'');
-    showToast(msg, refuses.length ? undefined : 'success');
+    const f = (state.facturesClients||[]).find(x=>fcliNumeroNorm(x.numero)===numero), man = f ? fcliManques(f) : [];
+    showToast('Facture '+numero+' ajoutée ('+fcliTonnes(row.volume_kg/1000)+')'+(apures.length?' · apuré : '+apures.join(', '):'')+(man.length?' · pièces à demander : '+man.map(m=>m.libelle).join(', '):''), 'success');
   }catch(e){ showToast('Échec : '+(e.message||e)); }
 }
-// Apurement automatique : un CV / un contrat dont tout le volume est facture est marque apure (date du jour). Sinon rien : on affiche le reste.
-async function fcliApurementAuto(contrat, cvNums){
+// Apurement automatique (par le volume facture, sans tenir compte des CV) : un contrat dont tout le volume est facture est marque apure (date du jour). Sinon rien : on affiche le reste.
+async function fcliApurementAuto(contrat){
   const res = [], auj = aujourdhuiIso();
-  for (const n of Array.from(new Set(cvNums||[]))){
-    const cv = fcliCvParNumero(n); if (!cv || cv.apure_le) continue;
-    const vol = (Number(cv.volume_kg)||0)*1000; if (!(vol>0)) continue;
-    if (fcliCvKgFacture(n) >= vol-0.5){ const { error } = await supabaseClient.from('cv_ventes').update({ apure_le:auj }).eq('id', cv.id); if (!error) res.push('CV '+n); }
-  }
   if (contrat && !contrat.apure_le){
     const c = contratClientParId(contrat.id) || contrat, vol = ccVolumeEffectifKg(c);
     if (vol>0 && fcliKgContrat(c.id) >= vol-0.5){ const { error } = await supabaseClient.from('contrats_clients').update({ apure_le:auj }).eq('id', c.id); if (!error) res.push('contrat '+(c.reference||'')); }
@@ -17629,12 +17614,11 @@ async function fcliApurementAuto(contrat, cvNums){
   return res;
 }
 function fcliApurerBascule(type, id){
-  const o = type==='cv' ? (state.cvVentes||[]).find(x=>x.id===id) : contratClientParId(id); if (!o) return;
-  const table = type==='cv' ? 'cv_ventes' : 'contrats_clients', etiquette = type==='cv' ? 'le CV '+o.numero_cv : 'le contrat '+(o.reference||'sans n°');
-  const go = async (val)=>{ const { error } = await supabaseClient.from(table).update({ apure_le:val }).eq('id', id); if (error){ showToast('Échec : '+error.message); return; } await chargerLots(); render(); showToast(val?'Marqué apuré.':'Apurement annulé.', 'success'); };
+  const o = contratClientParId(id); if (!o) return;
+  const etiquette = 'le contrat '+(o.reference||'sans n°');
+  const go = async (val)=>{ const { error } = await supabaseClient.from('contrats_clients').update({ apure_le:val }).eq('id', id); if (error){ showToast('Échec : '+error.message); return; } await chargerLots(); render(); showToast(val?'Marqué apuré.':'Apurement annulé.', 'success'); };
   if (o.apure_le){ go(null); return; }
-  let reste = 0;
-  if (type==='cv'){ reste = (Number(o.volume_kg)||0)*1000 - fcliCvKgFacture(o.numero_cv); } else { reste = ccVolumeEffectifKg(o) - fcliKgContrat(o.id); }
+  const reste = ccVolumeEffectifKg(o) - fcliKgContrat(o.id);
   if (reste>0.5) askConfirm('Il reste '+ccTonnesTxt(reste)+' non facturées sur '+etiquette+'. Le marquer quand même comme apuré ?', ()=>go(aujourdhuiIso())); else go(aujourdhuiIso());
 }
 async function fcliTelecharger(id){
@@ -17645,8 +17629,9 @@ async function fcliTelecharger(id){
 }
 function fcliSupprimer(id){
   const f = fcliFactureParId(id); if (!f) return;
-  askConfirm('Supprimer la facture '+(f.numero||'sans n°')+' ? Les CV déjà attribués par cette facture restent attribués.', async()=>{
-    if (f.fichier_path) await supabaseClient.storage.from('documents-coop').remove([f.fichier_path]);
+  askConfirm('Supprimer la facture '+(f.numero||'sans n°')+' et les pièces de son dossier (OT, BL) ?', async()=>{
+    const pcs = fcliPieces(f), chemins = [f.fichier_path, pcs.ot && pcs.ot.path].concat(Object.keys(pcs.bl).map(b=>pcs.bl[b].path)).filter(Boolean);
+    if (chemins.length) await supabaseClient.storage.from('documents-coop').remove(chemins);
     const { error } = await supabaseClient.from('factures_clients').delete().eq('id', id);
     if (error){ showToast('Échec : '+error.message); return; }
     await chargerLots(); render(); showToast('Facture supprimée.', 'success');
@@ -17659,7 +17644,7 @@ function fcliFormHtml(pl){
   const opts = '<option value="">— choisir —</option>'+contrats.map(c=>'<option value="'+esc(c.id)+'"'+(c.id===ed.contrat_client_id?' selected':'')+'>'+esc(c.client)+' — '+esc(c.reference||'sans n°')+'</option>').join('');
   const fichier = ed._fichier ? ed._fichier.name : (ed.fichier_nom||null);
   const lg = ed.lignes.map((l,i)=>'<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(100px,1fr));gap:6px;align-items:end;margin-bottom:6px">'
-    + fcliChamp('CV','fcl_cv_'+i,l.cv) + fcliChamp('Contrat','fcl_lc_'+i,l.contrat) + fcliChamp('BL','fcl_bl_'+i,l.bl) + fcliChamp('Poids (t)','fcl_p_'+i,l.poids_t,'text',' inputmode="decimal"') + fcliChamp('Prix / t','fcl_pr_'+i,l.prix,'text',' inputmode="decimal"') + fcliChamp('Montant','fcl_m_'+i,l.montant,'text',' inputmode="decimal"')
+    + fcliChamp('BL','fcl_bl_'+i,l.bl) + fcliChamp('Contrat','fcl_lc_'+i,l.contrat) + fcliChamp('CV (facultatif)','fcl_cv_'+i,l.cv) + fcliChamp('Poids (t)','fcl_p_'+i,l.poids_t,'text',' inputmode="decimal"') + fcliChamp('Prix / t','fcl_pr_'+i,l.prix,'text',' inputmode="decimal"') + fcliChamp('Montant','fcl_m_'+i,l.montant,'text',' inputmode="decimal"')
     + '<div><button type="button" class="btn-ghost btn-compact" onclick="fcliLigneRetirer('+i+')" title="Retirer cette ligne">Retirer</button></div></div>').join('');
   return '<div id="fcliForm" style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border)"><b>'+(ed.id?'Modifier la facture':'Facture à enregistrer')+'</b>'
     + '<div style="margin:8px 0 6px"><label class="field" style="margin:0">Contrat<select name="fcl_contrat" onchange="fcliVerifier()">'+opts+'</select></label></div>'
@@ -17667,7 +17652,7 @@ function fcliFormHtml(pl){
     + fcliChamp('N° de facture','fcl_numero',ed.numero) + fcliChamp('Date','fcl_date',ed.date_facture,'date') + fcliChamp('Client','fcl_client',ed.client) + fcliChamp('Contrat cité','fcl_ref',ed.ref_contrat) + fcliChamp('OT','fcl_ot',ed.ot_numero)
     + fcliChamp('Navire','fcl_navire',ed.navire) + fcliChamp('Port','fcl_port',ed.port_expedition) + fcliChamp('Destination','fcl_dest',ed.destination) + fcliChamp('Date d\'expédition','fcl_dexp',ed.date_expedition,'date') + fcliChamp('Lots','fcl_lots',ed.lots_texte) + '</div>'
     + fcliChamp('Produit','fcl_produit',ed.produit)
-    + '<div style="font-weight:600;margin:10px 0 4px">Lignes de la facture (une par CV / BL)</div>'+lg
+    + '<div style="font-weight:600;margin:10px 0 4px">Lignes de la facture (une par BL)</div>'+lg
     + '<button type="button" class="btn-ghost btn-compact" onclick="fcliLigneAjouter()">+ Ajouter une ligne</button>'
     + '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:6px 12px;margin-top:10px">'
     + fcliChamp('Montant à payer','fcl_montant',ed.montant,'text',' inputmode="decimal"') + '<label class="field" style="margin:0">Devise<select name="fcl_devise">'+['EUR','USD','FCFA'].map(d=>'<option'+(ed.devise===d?' selected':'')+'>'+d+'</option>').join('')+'</select></label>'
@@ -17677,18 +17662,120 @@ function fcliFormHtml(pl){
     + '<div id="fcliControleZone">'+fcliControleHtml(R)+'</div>'
     + '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px"><button class="btn btn-primary" onclick="fcliEnregistrer()">Enregistrer la facture</button><button class="btn" onclick="fcliVerifier()">Vérifier</button><button class="btn" onclick="fcliAnnuler()">Annuler</button></div></div>';
 }
-function fcliCvLignesHtml(c){
-  const nums = new Set(String(c.cv_couverts||'').split(',').map(x=>x.trim()).filter(Boolean));
-  fcliDuContrat(c.id).forEach(f=>fcliLignes(f).forEach(l=>{ if (l.cv) nums.add(l.cv); }));
-  if (!nums.size) return '';
-  const lignes = Array.from(nums).sort().map(n=>{
-    const cv = fcliCvParNumero(n), vol = cv ? (Number(cv.volume_kg)||0)*1000 : 0, fact = fcliCvKgFacture(n), reste = vol-fact;
-    const etat = !cv ? '<span class="hint" style="margin:0">CV absent d\'ORIGEN</span>' : (cv.apure_le ? '<b style="color:var(--ok)">Apuré</b> le '+esc(dateFr(cv.apure_le)) : (fact<=0 ? '<span class="hint" style="margin:0">pas encore facturé</span>' : (reste>0.5 ? 'reste <b>'+esc(ccTonnesTxt(reste))+'</b>' : (reste<-0.5 ? '<span style="color:var(--warn)">dépasse de '+esc(ccTonnesTxt(-reste))+'</span>' : 'tout facturé'))));
-    const att = cv && cv.contrat_client_id && cv.contrat_client_id!==c.id ? ' <span class="hint" style="margin:0">(attribué à un autre contrat)</span>' : '';
-    const btn = cv ? '<button class="btn-ghost btn-compact" onclick="fcliApurerBascule(\'cv\',\''+esc(cv.id)+'\')">'+(cv.apure_le?'Rouvrir':'Apuré')+'</button>' : '';
-    return '<tr><td><b>'+esc(n)+'</b>'+att+'</td><td class="num">'+(vol>0?esc(ccTonnesTxt(vol)):'—')+'</td><td class="num">'+(fact>0?esc(ccTonnesTxt(fact)):'—')+'</td><td>'+etat+'</td><td>'+btn+'</td></tr>';
-  }).join('');
-  return '<div style="font-weight:600;margin:14px 0 4px">CV du contrat</div><table class="tbl-fiches tbl-dense" style="width:100%"><thead><tr><th>CV</th><th class="num">Volume</th><th class="num">Facturé</th><th>État</th><th></th></tr></thead><tbody>'+lignes+'</tbody></table>';
+// ===== Dossier d'audit d'une facture : contrat + OT + BL + facture (02/01/2027) =====
+function fcliPieces(f){ const p = f && f.pieces && typeof f.pieces==='object' ? f.pieces : {}; return { ot:p.ot||null, bl:(p.bl && typeof p.bl==='object') ? p.bl : {}, demande_le:p.demande_le||null }; }
+function fcliBls(f){ return Array.from(new Set(fcliLignes(f).map(l=>String(l.bl||'').trim().toUpperCase()).filter(Boolean))); }
+// Pieces que la secretaire doit fournir : PDF de la facture, OT, un BL par ligne (le contrat est deja dans ORIGEN).
+function fcliManques(f){
+  const p = fcliPieces(f), m = [];
+  if (!f.fichier_path) m.push({ type:'facture', libelle:'la facture '+(f.numero||'')+' (PDF)' });
+  if (!p.ot) m.push({ type:'ot', libelle:'l\'OT '+(f.ot_numero||'') });
+  fcliBls(f).forEach(b=>{ if (!p.bl[b]) m.push({ type:'bl', bl:b, libelle:'le BL '+b }); });
+  return m;
+}
+function fcliNbPieces(f){
+  const c = f.contrat_client_id ? contratClientParId(f.contrat_client_id) : null, p = fcliPieces(f), bls = fcliBls(f);
+  return { total:3+bls.length, ok:(c&&c.fichier_path?1:0)+(f.fichier_path?1:0)+(p.ot?1:0)+bls.filter(b=>p.bl[b]).length };
+}
+async function fcliTelechargerChemin(path, nom){
+  const { data, error } = await supabaseClient.storage.from('documents-coop').download(path);
+  if (error){ showToast('Échec du téléchargement : '+error.message); return; }
+  const url = URL.createObjectURL(data), a = document.createElement('a'); a.href = url; a.download = nom||'piece.pdf'; document.body.appendChild(a); a.click(); document.body.removeChild(a); setTimeout(()=>URL.revokeObjectURL(url), 2000);
+}
+function fcliPieceOuvrir(fid, type, bl){
+  const f = fcliFactureParId(fid); if (!f) return; const p = fcliPieces(f);
+  const pc = type==='facture' ? (f.fichier_path ? { path:f.fichier_path, nom:f.fichier_nom } : null) : (type==='ot' ? p.ot : p.bl[bl]);
+  if (pc) fcliTelechargerChemin(pc.path, pc.nom);
+}
+async function fcliPieceAjouter(fid, type, bl, inputEl){
+  const f = fcliFactureParId(fid), fic = inputEl.files && inputEl.files[0]; if (!f || !fic) return;
+  const pieces = JSON.parse(JSON.stringify(f.pieces && typeof f.pieces==='object' ? f.pieces : {})); pieces.bl = pieces.bl || {};
+  try{
+    const path = 'contrats-clients/'+(f.contrat_client_id||'sans-contrat')+'/factures/'+f.id+'/'+type+(bl?'_'+assainirNomFichier(bl):'')+'_'+Date.now()+'_'+assainirNomFichier(fic.name);
+    const up = await supabaseClient.storage.from('documents-coop').upload(path, fic, { upsert:true }); if (up.error) throw up.error;
+    let ancien = null, maj = { updated_at:new Date().toISOString() };
+    if (type==='facture'){ ancien = f.fichier_path; maj.fichier_path = path; maj.fichier_nom = fic.name; }
+    else if (type==='ot'){ ancien = pieces.ot && pieces.ot.path; pieces.ot = { path, nom:fic.name }; maj.pieces = pieces; }
+    else { ancien = pieces.bl[bl] && pieces.bl[bl].path; pieces.bl[bl] = { path, nom:fic.name }; maj.pieces = pieces; }
+    const { error } = await supabaseClient.from('factures_clients').update(maj).eq('id', f.id); if (error) throw error;
+    if (ancien && ancien!==path) await supabaseClient.storage.from('documents-coop').remove([ancien]);
+    await chargerLots(); render(); showToast('Pièce ajoutée au dossier.', 'success');
+  }catch(e){ showToast('Échec : '+(e.message||e)); }
+}
+function fcliPieceRetirer(fid, type, bl){
+  const f = fcliFactureParId(fid); if (!f) return; const p = fcliPieces(f);
+  const pc = type==='ot' ? p.ot : p.bl[bl]; if (!pc) return;
+  askConfirm('Retirer '+(type==='ot'?'l\'OT':'le BL '+bl)+' du dossier ?', async()=>{
+    const pieces = JSON.parse(JSON.stringify(f.pieces||{})); pieces.bl = pieces.bl || {};
+    if (type==='ot') delete pieces.ot; else delete pieces.bl[bl];
+    await supabaseClient.storage.from('documents-coop').remove([pc.path]);
+    const { error } = await supabaseClient.from('factures_clients').update({ pieces, updated_at:new Date().toISOString() }).eq('id', f.id);
+    if (error){ showToast('Échec : '+error.message); return; }
+    await chargerLots(); render(); showToast('Pièce retirée.', 'success');
+  });
+}
+// Prepare le mail a la secretaire (ORIGEN ne l'envoie pas : il s'ouvre dans la messagerie de Nabi) et note la date de la demande.
+async function fcliDemanderPieces(fid){
+  const f = fcliFactureParId(fid); if (!f) return; const man = fcliManques(f);
+  if (!man.length){ showToast('Le dossier est complet : rien à demander.', 'success'); return; }
+  const c = f.contrat_client_id ? contratClientParId(f.contrat_client_id) : null;
+  const sujet = 'Pièces pour le dossier d\'audit — facture '+(f.numero||'')+(c?' — contrat '+(c.reference||''):'');
+  const corps = 'Bonjour Orlane,\n\nPour le dossier d\'audit du client '+(f.client||(c?c.client:''))+' (facture '+(f.numero||'')+(c?', contrat '+(c.reference||''):'')+(f.navire?', navire '+f.navire:'')+'), peux-tu m\'envoyer :\n'+man.map(m=>'- '+m.libelle).join('\n')+'\n\nMerci.\nNabi';
+  const a = document.createElement('a'); a.href = 'mailto:orlane.coffi@ecorigine.ci?subject='+encodeURIComponent(sujet)+'&body='+encodeURIComponent(corps); document.body.appendChild(a); a.click(); document.body.removeChild(a);
+  const pieces = JSON.parse(JSON.stringify(f.pieces||{})); pieces.demande_le = aujourdhuiIso();
+  const { error } = await supabaseClient.from('factures_clients').update({ pieces, updated_at:new Date().toISOString() }).eq('id', f.id);
+  if (!error){ await chargerLots(); render(); }
+}
+// Assemble en un seul PDF : contrat, OT, BL, facture (ce qui est deja dans ORIGEN). Images acceptees.
+async function fcliDossierPdf(fid){
+  const f = fcliFactureParId(fid); if (!f) return;
+  const c = f.contrat_client_id ? contratClientParId(f.contrat_client_id) : null, p = fcliPieces(f), liste = [];
+  if (c && c.fichier_path) liste.push({ nom:'Contrat '+(c.reference||''), path:c.fichier_path });
+  if (p.ot) liste.push({ nom:'OT '+(f.ot_numero||''), path:p.ot.path });
+  fcliBls(f).forEach(b=>{ if (p.bl[b]) liste.push({ nom:'BL '+b, path:p.bl[b].path }); });
+  if (f.fichier_path) liste.push({ nom:'Facture '+(f.numero||''), path:f.fichier_path });
+  if (!liste.length){ showToast('Aucune pièce dans le dossier pour l\'instant.'); return; }
+  showToast('Assemblage du dossier…');
+  try{
+    const PL = await chargerPdfLib(), out = await PL.PDFDocument.create(), omises = [];
+    for (const pc of liste){
+      try{
+        const { data, error } = await supabaseClient.storage.from('documents-coop').download(pc.path); if (error) throw error;
+        const oct = new Uint8Array(await data.arrayBuffer()), tete = String.fromCharCode.apply(null, Array.from(oct.slice(0,5)));
+        if (tete.indexOf('%PDF')===0){ const src = await PL.PDFDocument.load(oct, { ignoreEncryption:true }); (await out.copyPages(src, src.getPageIndices())).forEach(pg=>out.addPage(pg)); }
+        else {
+          const png = oct[0]===0x89 && oct[1]===0x50, img = png ? await out.embedPng(oct) : await out.embedJpg(oct), W = 595, H = 842, k = Math.min((W-40)/img.width, (H-40)/img.height, 1), w = img.width*k, h = img.height*k;
+          const pg = out.addPage([W,H]); pg.drawImage(img, { x:(W-w)/2, y:(H-h)/2, width:w, height:h });
+        }
+      }catch(e){ omises.push(pc.nom); }
+    }
+    if (!out.getPageCount()){ showToast('Aucune pièce lisible : dossier non créé.'); return; }
+    const bytes = await out.save(), url = URL.createObjectURL(new Blob([bytes], { type:'application/pdf' })), a = document.createElement('a');
+    a.href = url; a.download = 'Dossier_audit_'+assainirNomFichier(String(f.numero||'facture').replace(/\//g,'-'))+'.pdf'; document.body.appendChild(a); a.click(); document.body.removeChild(a); setTimeout(()=>URL.revokeObjectURL(url), 3000);
+    const man = fcliManques(f);
+    showToast('Dossier assemblé ('+(liste.length-omises.length)+' pièce'+(liste.length-omises.length>1?'s':'')+')'+(omises.length?' · illisible, non incluse : '+omises.join(', '):'')+(man.length?' · il manque encore : '+man.map(m=>m.libelle).join(', '):''), omises.length||man.length?undefined:'success');
+  }catch(e){ showToast('Échec de l\'assemblage : '+(e.message||e)); }
+}
+function fcliDossierHtml(liste){
+  if (!liste.length) return '';
+  const btn = (txt, js, cls)=>'<button type="button" class="'+(cls||'btn-ghost')+' btn-compact" onclick="'+js+'">'+txt+'</button>';
+  const ajout = (fid, type, bl, txt)=>'<label class="btn-ghost btn-compact" style="cursor:pointer;display:inline-block">'+txt+'<input type="file" accept=".pdf,application/pdf,image/*" style="display:none" onchange="fcliPieceAjouter(\''+esc(fid)+'\',\''+type+'\',\''+esc(bl||'')+'\',this)"></label>';
+  const ligne = (lib, present, actions)=>'<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:3px 0"><span style="width:16px">'+(present?'<b style="color:var(--ok)">✔</b>':'<b style="color:var(--warn)">○</b>')+'</span><span style="flex:1;min-width:150px">'+lib+'</span>'+actions+'</div>';
+  return '<div style="font-weight:600;margin:14px 0 2px">Dossier d\'audit par facture</div><div class="hint" style="margin:0 0 6px">Contrat + OT + BL + facture, tout au même endroit. Le contrat vient d\'ORIGEN ; le reste se demande à Orlane (bouton prêt à envoyer) puis s\'ajoute ici.</div>'
+    + liste.map(f=>{
+      const c = f.contrat_client_id ? contratClientParId(f.contrat_client_id) : null, p = fcliPieces(f), n = fcliNbPieces(f), man = fcliManques(f), id = f.id;
+      const entete = '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b>'+esc(f.numero||'—')+'</b><span class="hint" style="margin:0">'+esc((f.client||'')+(c?' · contrat '+(c.reference||'sans n°'):''))+'</span>'
+        + '<span style="margin-left:auto;font-weight:600;color:'+(n.ok===n.total?'var(--ok)':'var(--warn)')+'">'+n.ok+' / '+n.total+' pièces</span></div>';
+      let rows = ligne('Contrat '+esc(c?c.reference||'':''), !!(c&&c.fichier_path), c&&c.fichier_path ? btn('Ouvrir', 'ccContratTelechargerFichier(\''+esc(c.id)+'\')') : '<span class="hint" style="margin:0">'+(c?'PDF à ajouter sur le contrat':'contrat non rattaché')+'</span>');
+      rows += ligne('OT '+esc(f.ot_numero||''), !!p.ot, p.ot ? btn('Ouvrir', 'fcliPieceOuvrir(\''+esc(id)+'\',\'ot\')')+btn('Retirer', 'fcliPieceRetirer(\''+esc(id)+'\',\'ot\')') : ajout(id,'ot','','Ajouter'));
+      fcliBls(f).forEach(b=>{ rows += ligne('BL '+esc(b), !!p.bl[b], p.bl[b] ? btn('Ouvrir', 'fcliPieceOuvrir(\''+esc(id)+'\',\'bl\',\''+esc(b)+'\')')+btn('Retirer', 'fcliPieceRetirer(\''+esc(id)+'\',\'bl\',\''+esc(b)+'\')') : ajout(id,'bl',b,'Ajouter')); });
+      rows += ligne('Facture '+esc(f.numero||''), !!f.fichier_path, f.fichier_path ? btn('Ouvrir', 'fcliPieceOuvrir(\''+esc(id)+'\',\'facture\')') : ajout(id,'facture','','Ajouter le PDF'));
+      const pied = '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px">'
+        + (man.length ? btn('Demander à Orlane ('+man.length+' pièce'+(man.length>1?'s':'')+')', 'fcliDemanderPieces(\''+esc(id)+'\')', 'btn btn-primary') : '<b style="color:var(--ok)">Dossier complet</b>')
+        + (p.demande_le && man.length ? '<span class="hint" style="margin:0">demandé le '+esc(dateFr(p.demande_le))+'</span>' : '')
+        + (n.ok>0 ? btn('Dossier en un seul PDF', 'fcliDossierPdf(\''+esc(id)+'\')', 'btn') : '') + '</div>';
+      return '<div style="border:1px solid var(--border);border-radius:8px;padding:8px 12px;margin-bottom:8px">'+entete+rows+pied+'</div>';
+    }).join('');
 }
 function fcliModalHtml(pl){
   const c = pl.contrat_id ? contratClientParId(pl.contrat_id) : null; if (pl.contrat_id && !c) return '';
@@ -17700,20 +17787,20 @@ function fcliModalHtml(pl){
       + (e.vol>0 ? ' · '+(e.apure ? '<b style="color:var(--ok)">Apuré le '+esc(dateFr(c.apure_le))+'</b>'+(e.reste>0.5?' (reste '+esc(ccTonnesTxt(e.reste))+' non facturé)':'') : (e.reste>0.5 ? 'Reste à facturer : <b>'+esc(ccTonnesTxt(e.reste))+'</b>' : (e.reste<-0.5 ? '<span style="color:var(--warn)">Facturé au-dessus du contrat de '+esc(ccTonnesTxt(-e.reste))+'</span>' : '<b>Tout est facturé</b>'))) : '')
       + '</span><button class="btn-ghost btn-compact" onclick="fcliApurerBascule(\'contrat\',\''+esc(c.id)+'\')">'+(e.apure?'Rouvrir le contrat':'Marquer le contrat apuré')+'</button></div>';
   }
-  const depot = '<div style="margin:0 0 10px;padding:10px 12px;border:1px dashed var(--border);border-radius:8px"><b>Ajouter une facture</b> <span class="hint" style="margin:0">— le robot de ta boîte mail ajoute lui-même les factures définitives ; ici, dépose un PDF reçu autrement : ORIGEN le lit (même une image), trouve le contrat et les CV, et l\'ajoute si tout est cohérent.</span>'
+  const depot = '<div style="margin:0 0 10px;padding:10px 12px;border:1px dashed var(--border);border-radius:8px"><b>Ajouter une facture</b> <span class="hint" style="margin:0">— le robot de ta boîte mail ajoute lui-même les factures définitives ; ici, dépose un PDF reçu autrement : ORIGEN le lit (même une image), trouve le contrat et les BL, et l\'ajoute si tout est cohérent. Les CV ne comptent pas.</span>'
     + '<div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap"><label class="btn btn-primary btn-compact" style="cursor:pointer">Choisir le PDF de la facture<input type="file" accept=".pdf,application/pdf" style="display:none" onchange="fcliFichierChoisi(this)"></label><button class="btn btn-compact" onclick="fcliNouvelleOuvrir()">Saisir à la main</button><span id="fcliLecture" class="hint" style="margin:0">'+esc(pl.lecture||'')+'</span></div></div>';
   const table = liste.length
-    ? '<table class="tbl-fiches tbl-dense" style="width:100%"><thead><tr><th>Facture</th><th class="num">Volume</th><th class="num">Montant</th><th>CV · BL</th><th></th></tr></thead><tbody>'
+    ? '<table class="tbl-fiches tbl-dense" style="width:100%"><thead><tr><th>Facture</th><th class="num">Volume</th><th class="num">Montant</th><th>BL · pièces</th><th></th></tr></thead><tbody>'
       + liste.map(f=>{ const cc = f.contrat_client_id ? contratClientParId(f.contrat_client_id) : null, ls = fcliLignes(f);
         const origine = f.source==='robot' ? ' <span class="hint" style="margin:0" title="Ajoutée automatiquement depuis ta boîte mail">robot</span>' : '';
         return '<tr><td><b>'+esc(f.numero||'—')+'</b>'+origine+'<div class="hint" style="margin:0">'+esc(f.date_facture?dateFr(f.date_facture):'')+(!c?' · '+esc(cc?(cc.client+' '+(cc.reference||'')):(f.client||'sans contrat')):'')+'</div></td>'
           + '<td class="num">'+esc(ccTonnesTxt(fcliKgFacture(f)))+'</td><td class="num">'+(f.montant!=null?esc(Number(f.montant).toLocaleString('fr-FR',{maximumFractionDigits:2})+' '+(f.devise||'')):'—')+'</td>'
-          + '<td style="word-break:break-word">'+ls.map(l=>esc(l.cv||'?')+(l.bl?' · '+esc(l.bl):'')).join('<br>')+'</td>'
+          + '<td style="word-break:break-word">'+ls.map(l=>esc(l.bl||'sans BL')).join('<br>')+'<div class="hint" style="margin:0">'+fcliNbPieces(f).ok+' / '+fcliNbPieces(f).total+' pièces'+(fcliManques(f).length?' · <b style="color:var(--warn)">à demander</b>':'')+'</div></td>'
           + '<td style="white-space:nowrap">'+(f.fichier_path?'<button class="btn-ghost btn-compact" onclick="fcliTelecharger(\''+esc(f.id)+'\')" title="'+esc(f.fichier_nom||'')+'">PDF</button> ':'')+(/^https:\/\//.test(f.lien_mail||'')?'<a class="btn-ghost btn-compact" href="'+esc(f.lien_mail)+'" target="_blank" rel="noopener">Mail</a> ':'')+'<button class="btn-ghost btn-compact" onclick="fcliEditer(\''+esc(f.id)+'\')">Modifier</button> <button class="btn-danger-text btn-compact" onclick="fcliSupprimer(\''+esc(f.id)+'\')">Supprimer</button></td></tr>'; }).join('')
       + '</tbody></table>'
     : '<div class="hint" style="margin:0 0 10px">Aucune facture pour l\'instant'+(c?' sur ce contrat':'')+'. Elle apparaît ici dès qu\'elle est ajoutée (par le robot ou par toi).</div>';
   return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal" style="max-width:820px"><h3>Factures'+(c?' — '+esc(c.reference||'sans référence')+' · '+esc(c.client):' clients')+'</h3><div id="modal-fields">'
-    + resume + depot + table + (c?fcliCvLignesHtml(c):'') + (pl.ed?fcliFormHtml(pl):'')
+    + resume + depot + table + fcliDossierHtml(liste) + (pl.ed?fcliFormHtml(pl):'')
     + '</div><div class="actions"><button class="btn" onclick="closeModal()">Fermer</button></div></div></div>';
 }
 // ===== Parts d'un contrat client (02/01/2027) =====
