@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Elijah — contrôle des déclarations RACP (ORIGEN)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.5.9
+// @version      0.5.10
 // @description  Fait des tours réguliers sur MultiTrace (RACP), envoie ses verdicts à ORIGEN (onglet Déclaration) et confirme sur RACP uniquement les lignes que Nabi a demandées. Lit les transactions affichées dans MultiTrace (RACP), ouvre leur détail et les compare avec ORIGEN selon le guide de déclaration (poids net payé, prime, code RA, camion/remorque, dates, pièces jointes, doublons) et dit quelles lignes valider. Lecture seule : ne clique jamais sur Confirmer/Rejeter.
 // @author       ECORIGINE — ORIGEN
 // @match        https://portal.ra.org/*
@@ -19,7 +19,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.5.9';
+  const VERSION = '0.5.10';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/multitrace-controle';
   const API2 = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/racp-declarations';   // tours, ordres de validation
   const PHRASE_PRIME = 'Prime utilisée pour la déclaration : 121,06 USD/t (= 70 FCFA/kg), au taux du 1er octobre 2026 : 1 USD = 578,248 FCFA.';  // doit figurer dans le commentaire de la déclaration (demande de Nabi, 30/11)
@@ -202,9 +202,15 @@
     if (cites.length) {
       const att = cites.map((r) => primeSept(d.volume, r));
       const bon = d.premium !== null && att.some((x) => Math.abs(d.premium - x) <= Math.max(0.02, x * 0.01));
-      ctrl(bon, 'Prime ' + d.premium + ' USD = taux du 1er septembre 2026 (' + cites.map((r) => r + ' FCFA/kg ≈ ' + usdTSept(r).toFixed(2) + ' USD/t').join(' ou ') + ') × ' + fmt(d.volume) + ' kg', 'Prime ' + d.premium + ' USD ≠ attendu ' + att.map((x) => x.toFixed(2)).join(' ou ') + ' USD (' + cites.map((r) => r + ' FCFA/kg ≈ ' + usdTSept(r).toFixed(2) + ' USD/t').join(' ou ') + ' au taux du 1er septembre 2026 × ' + fmt(d.volume) + ' kg déclarés)');
+      const montantOct = d.premium !== null && Math.abs(d.premium - attendu) <= 0.011;   // le montant est celui d'octobre alors que la phrase cite septembre
+      ctrl(bon, 'Prime ' + d.premium + ' USD = taux du 1er septembre 2026 (' + cites.map((r) => r + ' FCFA/kg ≈ ' + usdTSept(r).toFixed(2) + ' USD/t').join(' ou ') + ') × ' + fmt(d.volume) + ' kg', montantOct ? 'Prime ' + d.premium + ' USD calculée au taux du 1er octobre 2026 (' + PRIME_USD_TONNE + ' USD/t × ' + fmt(d.volume) + ' kg) mais le commentaire cite le taux du 1er septembre 2026 : attendu ' + att.map((x) => x.toFixed(2)).join(' ou ') + ' USD' : 'Prime ' + d.premium + ' USD ≠ attendu ' + att.map((x) => x.toFixed(2)).join(' ou ') + ' USD (' + cites.map((r) => r + ' FCFA/kg ≈ ' + usdTSept(r).toFixed(2) + ' USD/t').join(' ou ') + ' au taux du 1er septembre 2026 × ' + fmt(d.volume) + ' kg déclarés)');
       if (bon) primeSeptOk = d.premium;
-    } else ctrl(d.premium !== null && Math.abs(d.premium - attendu) <= 0.011, 'Prime ' + d.premium + ' USD = ' + PRIME_USD_TONNE + ' USD/t × ' + fmt(d.volume) + ' kg', 'Prime ' + d.premium + ' USD ≠ attendu ' + attendu.toFixed(2) + ' USD (' + PRIME_USD_TONNE + ' USD/t × ' + fmt(d.volume) + ' kg déclarés)');
+    } else {
+      const okOct = d.premium !== null && Math.abs(d.premium - attendu) <= 0.011;
+      const tauxMontant = okOct || d.premium === null ? [] : [70, 72].filter((r) => { const x = primeSept(d.volume, r); return Math.abs(d.premium - x) <= 0.05; });   // le montant correspond (à 5 centimes près : un montant simplement faux n'est pas pris pour un taux de septembre) au taux de septembre (70 ou 72 FCFA/kg)
+      if (tauxMontant.length) ctrl(false, '', 'Prime ' + d.premium + ' USD calculée au taux du 1er septembre 2026 (' + tauxMontant[0] + ' FCFA/kg ≈ ' + usdTSept(tauxMontant[0]).toFixed(2) + ' USD/t × ' + fmt(d.volume) + ' kg) mais la phrase du commentaire ne cite pas ce taux (' + (d.commentaire ? 'commentaire : « ' + d.commentaire + ' »' : 'commentaire vide') + ')');
+      else ctrl(okOct, 'Prime ' + d.premium + ' USD = ' + PRIME_USD_TONNE + ' USD/t × ' + fmt(d.volume) + ' kg', 'Prime ' + d.premium + ' USD ≠ attendu ' + attendu.toFixed(2) + ' USD (' + PRIME_USD_TONNE + ' USD/t × ' + fmt(d.volume) + ' kg déclarés)');
+    }
     ctrl(d.totalID === 0, 'Total ID (USD) = 0', 'Total ID (USD) = ' + d.totalID + ' au lieu de 0');
     // Commentaire de la déclaration : la phrase sur la prime utilisée doit y figurer (espaces, accents et ponctuation ne comptent pas)
     ctrl(cites.length > 0 || NS(d.commentaire).indexOf(NS(PHRASE_PRIME)) >= 0, cites.length ? 'Commentaire : phrase sur la prime au taux du 1er septembre 2026 (' + cites.join(' / ') + ' FCFA/kg) : acceptée' : 'Commentaire : phrase sur la prime utilisée présente', d.commentaire ? 'Commentaire « ' + d.commentaire + ' » : la phrase sur la prime utilisée est absente' : 'Commentaire vide : la phrase sur la prime utilisée est absente (« ' + PHRASE_PRIME + ' »)');
