@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Elijah — contrôle des déclarations RACP (ORIGEN)
 // @namespace    https://nabiouague-cpu.github.io/eco-traca/
-// @version      0.5.8
+// @version      0.5.9
 // @description  Fait des tours réguliers sur MultiTrace (RACP), envoie ses verdicts à ORIGEN (onglet Déclaration) et confirme sur RACP uniquement les lignes que Nabi a demandées. Lit les transactions affichées dans MultiTrace (RACP), ouvre leur détail et les compare avec ORIGEN selon le guide de déclaration (poids net payé, prime, code RA, camion/remorque, dates, pièces jointes, doublons) et dit quelles lignes valider. Lecture seule : ne clique jamais sur Confirmer/Rejeter.
 // @author       ECORIGINE — ORIGEN
 // @match        https://portal.ra.org/*
@@ -19,16 +19,18 @@
 
 (function () {
   'use strict';
-  const VERSION = '0.5.8';
+  const VERSION = '0.5.9';
   const API = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/multitrace-controle';
   const API2 = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co/functions/v1/racp-declarations';   // tours, ordres de validation
   const PHRASE_PRIME = 'Prime utilisée pour la déclaration : 121,06 USD/t (= 70 FCFA/kg), au taux du 1er octobre 2026 : 1 USD = 578,248 FCFA.';  // doit figurer dans le commentaire de la déclaration (demande de Nabi, 30/11)
   const PRIME_USD_TONNE = 121.06, PRIME_FCFA_KG = 70;  // prime = 121,06 USD/tonne (= 70 F/kg au cours du 01/10/2026) — vérifié sur RACP : 42 073 kg → 5 093,36 USD
-  // Campagne démarrée le 1er septembre 2026 (demande de Nabi, 02/01/2027 : coopératives Sucden) : ces coopératives convertissent la prime au taux du 1er septembre 2026.
-  // Référence (BCE, vérifiée) : 1 EUR = 1,1590 USD le 01/09/2026, parité fixe 1 EUR = 655,957 FCFA → 1 USD ≈ 565,96 FCFA ; 70 FCFA/kg ≈ 123,69 USD/t.
-  // Règle : si la phrase du commentaire cite « 70 FCFA/kg » ET septembre 2026, elle passe, et les montants en USD qui diffèrent de 121,06 USD/t ne bloquent pas.
-  const TAUX_USD_SEPT = 565.96;
-  const estPhraseSept = (txt) => { const t = NS(txt); return t.indexOf('70FCFAKG') >= 0 && /SEPTEMBRE2026|092026/.test(t); };
+  // Campagne démarrée le 1er septembre 2026 — décision convenue par téléphone avec Nabi et confirmée par Sucden (mails du 29/12/2026) :
+  // taux EUR/USD du 01/09/2026 = 1,1602 ; parité fixe 1 EUR = 655,957 FCFA ; primes à déclarer : 123,81 USD/t (= 70 FCFA/kg, exact 123,8099) et 127,35 USD/t (= 72 FCFA/kg, exact 127,3474).
+  // Règle : si la phrase du commentaire cite 70 et/ou 72 FCFA/kg ET septembre 2026, elle passe ; la prime déclarée doit alors correspondre (à ±1 %, pour les arrondis) à l'un des taux cités.
+  const EURUSD_SEPT = 1.1602, PARITE_XOF = 655.957;
+  const usdTSept = (fcfaKg) => fcfaKg * 1000 * EURUSD_SEPT / PARITE_XOF;               // 70 → 123,8099 ; 72 → 127,3474
+  const primeSept = (kg, fcfaKg) => Math.round(kg / 1000 * usdTSept(fcfaKg) * 100) / 100;
+  const tauxSeptCites = (txt) => { const t = NS(txt); if (!/SEPTEMBRE2026|092026/.test(t)) return []; return [70, 72].filter((r) => t.indexOf(r + 'FCFAKG') >= 0); };
   const TOLERANCE_KG = 1;                              // écart d'arrondi accepté (le poids net payé est exact, RACP arrondit parfois d'1 kg)
 
   const N = (s) => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toUpperCase().replace(/[^A-Z0-9]+/g, ' ').trim();
@@ -196,12 +198,16 @@
     ctrl(/identity preserved|segregated|identit/i.test(d.niveau), 'Niveau de traçabilité : ' + d.niveau, 'Niveau de traçabilité « ' + d.niveau + ' » : attendu Segregated ou Identité Préservée');
     // Empreinte : prime = 121,06 USD/tonne sur le poids net payé
     const attendu = usd(d.volume);
-    const sept = estPhraseSept(d.commentaire);
-    if (sept && d.premium !== null) OK.push('Prime ' + d.premium + ' USD : déclarée au taux du 1er septembre 2026 (70 FCFA/kg ; référence ≈ ' + (Math.round(d.volume * PRIME_FCFA_KG / TAUX_USD_SEPT * 100) / 100).toFixed(2) + ' USD) : montant différent de 121,06 USD/t toléré');
-    else ctrl(d.premium !== null && Math.abs(d.premium - attendu) <= 0.011, 'Prime ' + d.premium + ' USD = ' + PRIME_USD_TONNE + ' USD/t × ' + fmt(d.volume) + ' kg', 'Prime ' + d.premium + ' USD ≠ attendu ' + attendu.toFixed(2) + ' USD (' + PRIME_USD_TONNE + ' USD/t × ' + fmt(d.volume) + ' kg déclarés)');
+    const cites = tauxSeptCites(d.commentaire); let primeSeptOk = null;
+    if (cites.length) {
+      const att = cites.map((r) => primeSept(d.volume, r));
+      const bon = d.premium !== null && att.some((x) => Math.abs(d.premium - x) <= Math.max(0.02, x * 0.01));
+      ctrl(bon, 'Prime ' + d.premium + ' USD = taux du 1er septembre 2026 (' + cites.map((r) => r + ' FCFA/kg ≈ ' + usdTSept(r).toFixed(2) + ' USD/t').join(' ou ') + ') × ' + fmt(d.volume) + ' kg', 'Prime ' + d.premium + ' USD ≠ attendu ' + att.map((x) => x.toFixed(2)).join(' ou ') + ' USD (' + cites.map((r) => r + ' FCFA/kg ≈ ' + usdTSept(r).toFixed(2) + ' USD/t').join(' ou ') + ' au taux du 1er septembre 2026 × ' + fmt(d.volume) + ' kg déclarés)');
+      if (bon) primeSeptOk = d.premium;
+    } else ctrl(d.premium !== null && Math.abs(d.premium - attendu) <= 0.011, 'Prime ' + d.premium + ' USD = ' + PRIME_USD_TONNE + ' USD/t × ' + fmt(d.volume) + ' kg', 'Prime ' + d.premium + ' USD ≠ attendu ' + attendu.toFixed(2) + ' USD (' + PRIME_USD_TONNE + ' USD/t × ' + fmt(d.volume) + ' kg déclarés)');
     ctrl(d.totalID === 0, 'Total ID (USD) = 0', 'Total ID (USD) = ' + d.totalID + ' au lieu de 0');
     // Commentaire de la déclaration : la phrase sur la prime utilisée doit y figurer (espaces, accents et ponctuation ne comptent pas)
-    ctrl(sept || NS(d.commentaire).indexOf(NS(PHRASE_PRIME)) >= 0, sept ? 'Commentaire : phrase sur la prime au taux du 1er septembre 2026 (70 FCFA/kg) : acceptée' : 'Commentaire : phrase sur la prime utilisée présente', d.commentaire ? 'Commentaire « ' + d.commentaire + ' » : la phrase sur la prime utilisée est absente' : 'Commentaire vide : la phrase sur la prime utilisée est absente (« ' + PHRASE_PRIME + ' »)');
+    ctrl(cites.length > 0 || NS(d.commentaire).indexOf(NS(PHRASE_PRIME)) >= 0, cites.length ? 'Commentaire : phrase sur la prime au taux du 1er septembre 2026 (' + cites.join(' / ') + ' FCFA/kg) : acceptée' : 'Commentaire : phrase sur la prime utilisée présente', d.commentaire ? 'Commentaire « ' + d.commentaire + ' » : la phrase sur la prime utilisée est absente' : 'Commentaire vide : la phrase sur la prime utilisée est absente (« ' + PHRASE_PRIME + ' »)');
     // Pièces jointes : liasse = connaissement + ticket de pesée
     const pj = d.pieces || [];
     // Décision de Nabi (13/12) : ce qui compte, c'est qu'un document soit déposé. Le nom du fichier peut être différent de celui d'ORIGEN (« B16.pdf », « C1.pdf »…) : il n'est plus exigé.
@@ -211,7 +217,7 @@
       OK.push(pj.length + ' pièce' + (pj.length > 1 ? 's' : '') + ' jointe' + (pj.length > 1 ? 's' : '') + ' : ' + pj.join(' + ') + (aPes ? (aCon ? ' (ticket + connaissement reconnus)' : ' (ticket de pesée reconnu)') : ' (noms libres, acceptés : l\u2019important est que le document soit déposé)'));
     }
     if (d.redevance !== null) OK.push('Redevance de participation : ' + d.redevance + ' USD (calculée par RACP)');
-    return { E, X, OK, primeSept: (sept && d.premium !== null) ? d.premium : null };
+    return { E, X, OK, primeSept: primeSeptOk };
   }
 
   // Page « Confirmer la transaction » : on ne clique que si elle correspond exactement à la ligne ordonnée (connaissement, volume, prime, acheteur).
