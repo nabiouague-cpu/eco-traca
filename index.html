@@ -5421,7 +5421,7 @@ function presAchatsDonnees(){
   const groupes = periodes.map(p=>({ code:p, lignes:[] }));
   Array.from(parClient.values()).sort((x,y)=>x.nom.localeCompare(y.nom,'fr')).forEach(g=>{
     let reste = g.net, resteAtt = g.att, nAtt = g.nAtt;
-    const parP = periodes.map(p=>({ p, a: g.contrats.filter(c=>code(c)===p).reduce((s,c)=>s+(Number(c.volume_contractuel_kg)||0),0) }));
+    const parP = periodes.map(p=>({ p, a: g.contrats.filter(c=>code(c)===p).reduce((s,c)=>s+ccVolumeEffectifKg(c),0) }));
     const avecContrat = parP.filter(x=>x.a>0);
     (avecContrat.length ? avecContrat : [{ p:'OD', a:0 }]).forEach((x,i,arr)=>{
       const dernier = i===arr.length-1;
@@ -5447,8 +5447,8 @@ function presAchatsDonnees(){
     else { s.att += livKg(a); s.nAtt++; jours.get(d).att += livKg(a); }
   });
   const sites = Array.from(sitesM.values()).sort((x,y)=>(y.ra+y.ord)-(x.ra+x.ord) || x.nom.localeCompare(y.nom,'fr'));
-  const objCert = contrats.filter(c=>certifie(c.type_cacao)).reduce((s,c)=>s+(Number(c.volume_contractuel_kg)||0),0);
-  const objOrd = contrats.filter(c=>!certifie(c.type_cacao)).reduce((s,c)=>s+(Number(c.volume_contractuel_kg)||0),0);
+  const objCert = contrats.filter(c=>certifie(c.type_cacao)).reduce((s,c)=>s+ccVolumeEffectifKg(c),0);
+  const objOrd = contrats.filter(c=>!certifie(c.type_cacao)).reduce((s,c)=>s+ccVolumeEffectifKg(c),0);
   // --- fenêtre 3 : camions
   const camions = tous.slice().sort((x,y)=>String(x.date||'').localeCompare(String(y.date||'')) || String(x.connaissement||'').localeCompare(String(y.connaissement||''),'fr',{numeric:true}));
   return { camp, achats, refoules, ecartes, groupes, total, sites, jours:Array.from(jours.values()).sort((x,y)=>x.d.localeCompare(y.d)), objCert, objOrd, camions, pese, netKg, livKg, certifie };
@@ -6540,7 +6540,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2027-01-02-2230';
+const APP_VERSION = '2027-01-02-2300';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -7698,6 +7698,60 @@ function ccIncotermVersCode(texte){
   if (/S\.?\s?PEDRO|SAN[\s-]?PEDRO/.test(t)) ports.push('San-Pedro');
   return { code, port: ports.join(',') };
 }
+// ---- Lecteur PDF recent (pdf.js 4.x) pour les CONTRATS ----------------------------------------------------
+// Certains PDF de contrat (ex : TOUTON, signes en ligne) ont un texte que pdf.js 3.x lit decale (lettres chinoises a la place des lettres) ;
+// la version 4 le lit correctement. Repli sur l'ancien lecteur si la nouvelle version ne se charge pas.
+const PDFJS4_BASES = ['https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/', 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.10.38/'];
+let _pdfJs4 = null;
+function chargerPdfJs4(){
+  if (_pdfJs4) return _pdfJs4;
+  _pdfJs4 = (async()=>{
+    let derniere = null;
+    for (const base of PDFJS4_BASES){
+      try{
+        const lib = await Promise.race([ import(base+'pdf.min.mjs'), new Promise((_,rej)=>setTimeout(()=>rej(new Error('delai depasse')),20000)) ]);
+        try{
+          const rep = await fetch(base+'pdf.worker.min.mjs'); if (!rep.ok) throw new Error('worker');
+          lib.GlobalWorkerOptions.workerSrc = URL.createObjectURL(new Blob([await rep.text()], { type:'text/javascript' }));
+        }catch(_){ lib.GlobalWorkerOptions.workerSrc = base+'pdf.worker.min.mjs'; }
+        return lib;
+      }catch(e){ derniere = e; }
+    }
+    throw derniere || new Error('lecteur PDF indisponible');
+  })().catch(e=>{ _pdfJs4 = null; throw e; });
+  return _pdfJs4;
+}
+// Texte « chinois » = texte mal decode par l'ancien lecteur : plus de 20 % de caracteres CJK.
+function ccPdfTexteIllisible(lignes){
+  const t = (lignes||[]).join(''); if (!t) return false;
+  return ((t.match(/[\u1100-\u9FFF]/g)||[]).length / t.length) > 0.2;
+}
+async function ccPdfLignesContrat(blob, maxPages){
+  try{
+    const lib = await chargerPdfJs4();
+    const doc = await lib.getDocument({ data: new Uint8Array(await blob.arrayBuffer()) }).promise;
+    let lignes = [];
+    for (let n=1; n<=Math.min(doc.numPages, maxPages||3); n++){
+      const page = await doc.getPage(n), contenu = await page.getTextContent();
+      const parLigne = new Map();
+      contenu.items.forEach(it=>{
+        if (typeof it.str!=='string') return;
+        const y = Math.round(it.transform[5]), x = it.transform[4];
+        let cle = null; for (const k of parLigne.keys()){ if (Math.abs(k-y)<=2){ cle = k; break; } }
+        if (cle===null) cle = y;
+        if (!parLigne.has(cle)) parLigne.set(cle, []);
+        parLigne.get(cle).push({ str:it.str, x });
+      });
+      lignes = lignes.concat(Array.from(parLigne.entries()).sort((a,b)=>b[0]-a[0])
+        .map(([y, its])=>its.sort((a,b)=>a.x-b.x).map(i=>i.str).join(' ').replace(/\s+/g,' ').trim()).filter(l=>l.length>0));
+    }
+    return lignes;
+  }catch(e){
+    const lignes = await ocPdfExtraireLignesToutesPages(blob, maxPages);
+    if (ccPdfTexteIllisible(lignes)) throw new Error('le texte de ce PDF n\'est pas lisible avec le lecteur disponible (connexion bloquée ?) — remplis les champs à la main');
+    return lignes;
+  }
+}
 // Liste des CV couverts par un contrat, telle que mentionnee dans ses "Conditions Speciales" (ex : "cv
 // 009-2129-2130." ou, avec le bruit frequent de l'OCR sur les contrats scannes, "cv 009-2 1 23 -21 24-21
 // 25-21 26.") -- on retire tous les espaces de la portion reconnue avant de la decouper par tiret : le
@@ -7714,7 +7768,7 @@ function ccContratsCvCouverts(texte){
 function ccContratExtraireTouton(lignes){
   const texte = lignes.join('\n');
   const out = {};
-  let m = texte.match(/CONTRAT\s+D['"’]?ACHAT\s+N[°'"’o]?\s*:?\s*(\d{3,7})/i) || texte.match(/\bN[°'"’]\s*:?\s*(\d{4,7})\b/);
+  let m = texte.match(/CONTRAT\s+D[^A-Za-z0-9]{0,4}ACHAT\s+N[°'"’o]?\s*:?\s*(\d{3,7})/i) || texte.match(/\bN[°'"’]\s*:?\s*(\d{4,7})\b/);
   out.reference = m ? m[1] : '';
   const iTonnes = lignes.findIndex(l=>/\bT[oO0]NNES\b/i.test(l));
   const mq = iTonnes>=0 ? ccFenetreAutour(lignes, iTonnes, 1).match(/(\d{2,6})(?!\d)/) : null;
@@ -7750,7 +7804,7 @@ function ccContratModele(texte){
   const t = String(texte||'');
   if (/DEAL\s+CONFIRMATION/i.test(t) && /ACHETEUR/i.test(t) && /SUCDEN|SUCRES\s+ET\s+DENR/i.test(t)) return 'sucden';
   if (/CARGILL/i.test(t) && /Num.ro\s+de\s+contrat/i.test(t)) return 'cargill';
-  if (/CONTRAT\s+D['"’]?\s?ACHAT/i.test(t)) return 'touton';
+  if (/CONTRAT\s+D[^A-Za-z0-9]{0,4}ACHAT/i.test(t)) return 'touton';
   return null;
 }
 function ccNombreDecimal(txt){
@@ -7802,11 +7856,38 @@ function ccContratExtraireCargill(lignes){
   const mp = texte.match(/Cond\.?\s+de\s+paiement\s*:?\s*([^\n]+)/i); out.conditionsPaiement = mp ? mp[1].trim() : '';
   return out;
 }
+// Specificites d'un contrat, lues dans le texte du PDF (quel que soit l'acheteur) : certification citee, cacao segrege,
+// « annule et remplace X t sur Y t du contrat Z » (ou le contrat Z en entier), prime incluse dans le prix.
+// Sert au controle : ORIGEN compare ce qu'il lit avec ce qui est saisi (lien entre contrats, parts, type, volume, prix).
+function ccContratLireSpecificites(texte){
+  const t = String(texte||''), out = {};
+  const certifs = [];
+  if (/RAINFOREST|\bRA\b/.test(t)) certifs.push('RA');
+  if (/FAIR\s?-?TRADE/i.test(t)) certifs.push('Fairtrade');
+  if (/COCOA\s+HORIZONS?|\bCOH\b/i.test(t)) certifs.push('Cocoa Horizon');
+  out.certifs = certifs;
+  out.segrege = /S.GR.G/i.test(t);
+  let m = t.match(/Annule\s+et\s+remplace\s+(\d[\d.,]*)\s*(?:mt|t|tonnes?)?\s*\/\s*(\d[\d.,]*)\s*(?:mt|t|tonnes?)?\s+du\s+contrat\s+(?:n[°o.]*\s*)?(\d{3,10})/i);
+  if (m){
+    out.remplaceKg = (ccNombreDecimal(m[1])||0)*1000 || null;
+    out.remplaceSurKg = (ccNombreDecimal(m[2])||0)*1000 || null;
+    out.remplaceRef = m[3];
+  } else {
+    m = t.match(/Annule\s+et\s+remplace\s+(?:le\s+)?contrat\s+(?:n[°o.]*\s*)?(\d{3,10})/i);
+    if (m){ out.remplaceRef = m[1]; out.remplaceTotal = true; }
+  }
+  m = t.match(/prime\s+de\s+(\d[\d.,\s]*)\s*(euros?|eur|€|usd|dollars?|fcfa)\s*\/\s*(mt|t|tonnes?|kg)\s+incluse/i);
+  if (m){
+    const dev = /eur|€/i.test(m[2]) ? 'EUR' : (/usd|dollar/i.test(m[2]) ? 'USD' : 'FCFA');
+    out.primeIncluse = { valeur: ccNombreDecimal(m[1]), unite: dev+'/'+(/kg/i.test(m[3]) ? 'kg' : 't') };
+  }
+  return out;
+}
 function ccContratExtraireDuTexte(lignes){
   const mod = ccContratModele(lignes.join('\n'));
-  if (mod==='sucden') return ccContratExtraireSucden(lignes);
-  if (mod==='cargill') return ccContratExtraireCargill(lignes);
-  return ccContratExtraireTouton(lignes);
+  const d = mod==='sucden' ? ccContratExtraireSucden(lignes) : (mod==='cargill' ? ccContratExtraireCargill(lignes) : ccContratExtraireTouton(lignes));
+  if (d.client) d.client = String(d.client).replace(/\bSA\s+S\b/g, 'SAS').trim();   // « SA » + « S » sont deux morceaux de texte separes dans certains PDF
+  return Object.assign(d, ccContratLireSpecificites(lignes.join('\n')));
 }
 // Declenchee par l'input file de la modale "Contrat client" : lit le PDF, extrait les champs reconnus et
 // pre-remplit le formulaire ; le fichier original est garde (pl._fichier) pour etre televerse au moment
@@ -7814,12 +7895,12 @@ function ccContratExtraireDuTexte(lignes){
 async function ccImporterContrat(inputEl){
   const file = inputEl.files && inputEl.files[0]; if (!file) return;
   const pl = state.modal && state.modal.type==='contratClient' ? state.modal.payload : null; if (!pl) return;
-  pl._fichier = file; pl._fichierSupprime = false;
+  pl._fichier = file; pl._fichierSupprime = false; pl._lecture = null;
   const nomEl = document.getElementById('ccFichierNom'); if (nomEl) nomEl.textContent = file.name;
   const statutEl = document.getElementById('ccImportStatut');
   if (statutEl) statutEl.textContent = 'Lecture du PDF...';
   try{
-    const lignes = await ocPdfExtraireLignesToutesPages(file, 3);
+    const lignes = await ccPdfLignesContrat(file, 3);
     if (lignes.length===0) throw new Error("Aucun texte lisible dans ce PDF (probablement un scan) -- remplis les champs manuellement ; le fichier sera tout de même joint au contrat.");
     const d = ccContratExtraireDuTexte(lignes);
     const set = (name, val) => { const el = document.querySelector('#modal-fields [name="'+name+'"]'); if (el && val) el.value = val; };
@@ -7833,6 +7914,9 @@ async function ccImporterContrat(inputEl){
     set('cc_periode_embarquement', ccPeriodeEmbarquementVersCode(d.periodeEmbarquement));
     set('cc_conditions_paiement', d.conditionsPaiement);
     if (d.cvCouverts && d.cvCouverts.length) set('cc_cv_couverts', d.cvCouverts.join(', '));
+    pl._lecture = d;
+    if (d.certifs && d.certifs.length===1) set('cc_type', d.certifs[0]);
+    ccRemplacePreremplir(d);
     const manquants = [];
     if (!d.client) manquants.push('client');
     if (!d.reference) manquants.push('référence');
@@ -7841,6 +7925,7 @@ async function ccImporterContrat(inputEl){
     if (statutEl) statutEl.textContent = manquants.length
       ? 'Champ(s) non trouvé(s) dans le PDF, à compléter à la main : '+manquants.join(', ')+'.'
       : 'Champs importés depuis le PDF — vérifie avant d\'enregistrer.';
+    ccControleFormulaire();
   }catch(e){
     if (statutEl) statutEl.textContent = e.message.includes('scan') ? e.message : 'Lecture automatique impossible ('+e.message+') — remplis les champs à la main ; le fichier sera tout de même joint au contrat.';
     if (!e.message.includes('scan')) showToast('Échec de la lecture du PDF : '+e.message);
@@ -16182,9 +16267,9 @@ function fcFicheHtml(){
           : '<div class="hint" style="margin:6px 0">Aucun CV enregistré pour ce contrat : ses frais apparaîtront dès qu\'un CV y sera rattaché (champ « CV couverts » du contrat).</div>';
         return '<tr><td><b>'+esc(c.reference||'—')+'</b>'+(refsCv.length?'<div class="hint" style="margin:0">CV '+esc(refsCv.join(', '))+'</div>':'<div class="hint" style="margin:0;color:var(--warn)">Aucun CV indiqué</div>')+'</td>'
           + '<td>'+esc(lotsCampagneNom(c.campagne_id)||'—')+'<div class="hint" style="margin:0">'+esc(c.periode_embarquement||'—')+'</div></td>'
-          + '<td>'+(Number(c.volume_contractuel_kg)>0?fmtKg(c.volume_contractuel_kg):'—')+ccPartsResumeHtml(c)+'</td><td>'+(Number(c.prix_valeur)>0?'<b>'+esc(contratClientPrixTexte(c))+'</b>':'')+'<div class="hint" style="margin:0">'+contratClientPrixFcfaKgHtml(c)+(c.incoterm?' · '+esc(c.incoterm):'')+'</div>'+'</td>'
+          + '<td>'+(Number(c.volume_contractuel_kg)>0?fmtKg(c.volume_contractuel_kg):'—')+ccLienResumeHtml(c)+ccPartsResumeHtml(c)+'</td><td>'+(Number(c.prix_valeur)>0?'<b>'+esc(contratClientPrixTexte(c))+'</b>':'')+'<div class="hint" style="margin:0">'+contratClientPrixFcfaKgHtml(c)+(c.incoterm?' · '+esc(c.incoterm):'')+'</div>'+'</td>'
           + '<td>'+lotsBadge(CONTRATS_CLIENTS_STATUTS, c.statut)+'</td>'
-          + '<td style="white-space:nowrap">'+(c.fichier_path?'<button class="btn-ghost btn-compact" onclick="ccContratTelechargerFichier(\''+esc(c.id)+'\')">Contrat</button> ':'')+'<button class="btn-ghost btn-compact" onclick="contratPartsOuvrir(\''+esc(c.id)+'\')" title="Parts du contrat : volumes par type de cacao, programme et prime">Parts'+(ccParts(c.id).length?' ('+ccParts(c.id).length+')':'')+'</button> <button class="btn-ghost btn-compact" onclick="contratClientOuvrir(\''+esc(c.id)+'\')">Modifier</button></td></tr>'
+          + '<td style="white-space:nowrap">'+(c.fichier_path?'<button class="btn-ghost btn-compact" onclick="ccContratTelechargerFichier(\''+esc(c.id)+'\')">Contrat</button> ':'')+(c.fichier_path?'<button class="btn-ghost btn-compact" onclick="ccContratControlerSauve(\''+esc(c.id)+'\')" title="Lire le PDF et le comparer avec ce qui est saisi">Contrôler</button> ':'')+'<button class="btn-ghost btn-compact" onclick="contratPartsOuvrir(\''+esc(c.id)+'\')" title="Parts du contrat : volumes par type de cacao, programme et prime">Parts'+(ccParts(c.id).length?' ('+ccParts(c.id).length+')':'')+'</button> <button class="btn-ghost btn-compact" onclick="contratClientOuvrir(\''+esc(c.id)+'\')">Modifier</button></td></tr>'
           + '<tr><td colspan="6" style="padding-top:0"><details><summary style="cursor:pointer;font-size:12px;color:var(--muted,#6b7280)">Frais et prix FOB des CV <span style="opacity:.7">(facultatif)</span></summary>'+lignesCv+'</details></td></tr>';
       }).join('') + '</tbody></table>';
   } else tc = '<div class="hint">Aucun contrat enregistré pour ce client.</div>';
@@ -16269,7 +16354,7 @@ function renderContratsClients(){
     const cvsClient = g.cvs.slice().sort((a,b)=>String(b.created_at||'').localeCompare(String(a.created_at||'')));
     const cvsSansContrat = cvsClient.filter(c=>!c.contrat_client_id);
     const nbActifs = liste.filter(c=>c.statut==='actif').length;
-    const volumeTotal = liste.reduce((s,c)=>s+(Number(c.volume_contractuel_kg)||0), 0);
+    const volumeTotal = liste.reduce((s,c)=>s+ccVolumeEffectifKg(c), 0);
     const volumeCvSansContrat = cvsSansContrat.reduce((s,c)=>s+(Number(c.volume_kg)||0), 0);
     let resume;
     if (liste.length){
@@ -16294,8 +16379,8 @@ function renderContratsClients(){
       html += '<div class="cc-client-contrats">';
       if (liste.length){
         html += '<table class="tbl-fiches"><thead><tr><th>Réf.</th><th>Campagne</th><th>Type</th><th>Niveau</th><th>Volume</th><th>Prix</th><th>Embarquement</th><th>Statut</th><th></th></tr></thead><tbody>'
-          + liste.map(c=>'<tr><td><b>'+esc(c.reference||'—')+'</b></td><td>'+esc(lotsCampagneNom(c.campagne_id)||'—')+'</td><td>'+esc(c.type_cacao||'—')+'</td><td>'+esc(c.niveau_tracabilite||'—')+'</td><td>'+(Number(c.volume_contractuel_kg)>0?fmtKg(c.volume_contractuel_kg):'—')+ccPartsResumeHtml(c)+'</td><td>'+contratClientPrixFcfaKgHtml(c)+'</td><td>'+esc(c.periode_embarquement||'—')+'</td><td>'+lotsBadge(CONTRATS_CLIENTS_STATUTS, c.statut)+'</td>'
-            + '<td style="white-space:nowrap">'+(c.fichier_path?'<button class="btn-ghost btn-compact" onclick="ccContratTelechargerFichier(\''+esc(c.id)+'\')" title="'+esc(c.fichier_nom||'')+'">Contrat</button> ':'')+'<button class="btn-ghost btn-compact" onclick="contratPartsOuvrir(\''+esc(c.id)+'\')" title="Parts du contrat : volumes par type de cacao, programme et prime">Parts'+(ccParts(c.id).length?' ('+ccParts(c.id).length+')':'')+'</button> <button class="btn-ghost btn-compact" onclick="contratClientOuvrir(\''+esc(c.id)+'\')">Modifier</button> <button class="btn-danger-text btn-compact" onclick="contratClientSupprimer(\''+esc(c.id)+'\')">Supprimer</button></td></tr>').join('')
+          + liste.map(c=>'<tr><td><b>'+esc(c.reference||'—')+'</b></td><td>'+esc(lotsCampagneNom(c.campagne_id)||'—')+'</td><td>'+esc(c.type_cacao||'—')+'</td><td>'+esc(c.niveau_tracabilite||'—')+'</td><td>'+(Number(c.volume_contractuel_kg)>0?fmtKg(c.volume_contractuel_kg):'—')+ccLienResumeHtml(c)+ccPartsResumeHtml(c)+'</td><td>'+contratClientPrixFcfaKgHtml(c)+'</td><td>'+esc(c.periode_embarquement||'—')+'</td><td>'+lotsBadge(CONTRATS_CLIENTS_STATUTS, c.statut)+'</td>'
+            + '<td style="white-space:nowrap">'+(c.fichier_path?'<button class="btn-ghost btn-compact" onclick="ccContratTelechargerFichier(\''+esc(c.id)+'\')" title="'+esc(c.fichier_nom||'')+'">Contrat</button> ':'')+(c.fichier_path?'<button class="btn-ghost btn-compact" onclick="ccContratControlerSauve(\''+esc(c.id)+'\')" title="Lire le PDF et le comparer avec ce qui est saisi">Contrôler</button> ':'')+'<button class="btn-ghost btn-compact" onclick="contratPartsOuvrir(\''+esc(c.id)+'\')" title="Parts du contrat : volumes par type de cacao, programme et prime">Parts'+(ccParts(c.id).length?' ('+ccParts(c.id).length+')':'')+'</button> <button class="btn-ghost btn-compact" onclick="contratClientOuvrir(\''+esc(c.id)+'\')">Modifier</button> <button class="btn-danger-text btn-compact" onclick="contratClientSupprimer(\''+esc(c.id)+'\')">Supprimer</button></td></tr>').join('')
           + '</tbody></table>';
       } else {
         html += '<div class="hint" style="padding:10px 14px 0">Aucun contrat reçu pour ce client pour le moment — les CV ci-dessous attendent d\'y être rattachés dès réception.</div>';
@@ -16551,7 +16636,7 @@ function renderLivraisonsClients(campagneId){
   if (!groupes.length) return html + '<div class="hint" style="margin-bottom:16px">Aucun client connu pour cette campagne.</div>';
   html += '<div class="sa-grille" style="margin-bottom:18px">';
   groupes.forEach(g=>{
-    const contracte = g.contrats.filter(c=>c.statut!=='annule' && c.statut!=='annulé').reduce((s,c)=>s+(Number(c.volume_contractuel_kg)||0),0);
+    const contracte = g.contrats.filter(c=>c.statut!=='annule' && c.statut!=='annulé').reduce((s,c)=>s+ccVolumeEffectifKg(c),0);
     const livre = kgLivre(g.achats), reste = Math.max(contracte - livre, 0), pct = contracte>0 ? Math.round(livre/contracte*100) : null;
     const lotsKg = g.lots.reduce((s,l)=>s+(lotsUsinagePoidsRetenu(l)),0);
     const ouvert = !!(state.livrClientsOuverts && state.livrClientsOuverts[g.cle]);
@@ -16992,7 +17077,7 @@ function pipeClientsDonnees(campagneId){
   const kgConn = arr=>arr.reduce((s,a)=>s+(Number(a.poids_net)||Number(a.quantite_kg)||0),0);
   const lotsKg = arr=>arr.reduce((s,l)=>s+(lotsUsinagePoidsRetenu(l)),0);
   const lignes = Array.from(groupes.values()).map(g=>{
-    const contrat = g.contrats.reduce((s,c)=>s+(Number(c.volume_contractuel_kg)||0),0);
+    const contrat = g.contrats.reduce((s,c)=>s+ccVolumeEffectifKg(c),0);
     const achete = kgNet(g.achats), attenteKg = kgConn(g.attente), usine = lotsKg(g.lots), agree = lotsKg(g.lots.filter(l=>l.agree_le));
     const embarque = g.ots.filter(o=>o.embarque).reduce((s,o)=>s+o.kg,0), prepare = g.ots.filter(o=>!o.embarque).reduce((s,o)=>s+o.kg,0);
     const periodes = Array.from(new Set(g.contrats.map(c=>String(c.periode_embarquement||'').trim()).filter(Boolean)));
@@ -17024,7 +17109,7 @@ function pipeDetailHtml(L){
   let h = '<div style="padding:2px 2px 10px;text-align:left"><button class="btn" onclick="lotsRapportClient(\''+escJs(g.client)+'\')">⭳ Rapport d\'usinage du client (Excel)</button> <span class="hint" style="margin:0 0 0 6px">livraisons, lots, OT / BL et composition de chaque lot</span></div>'
     + '<div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 22px;padding:4px 2px 6px;text-align:left;">';
   h += col('Contrats ('+g.contrats.length+')') + tbl(['Référence','Période','Volume','Statut'],
-    g.contrats.map(c=>'<tr><td>'+esc(c.reference||'—')+'</td><td>'+esc(c.periode_embarquement||'—')+'</td><td class="num">'+pipeTonnes(Number(c.volume_contractuel_kg)||0)+'</td><td>'+esc(c.statut||'')+'</td></tr>'), 'Aucun contrat pour ce client.')+'</div>';
+    g.contrats.map(c=>'<tr><td>'+esc(c.reference||'—')+'</td><td>'+esc(c.periode_embarquement||'—')+'</td><td class="num">'+pipeTonnes(ccVolumeEffectifKg(c))+'</td><td>'+esc(c.statut||'')+'</td></tr>'), 'Aucun contrat pour ce client.')+'</div>';
   const conn = g.achats.slice().sort((x,y)=>String(y.date).localeCompare(String(x.date)));
   const att = g.attente.slice().sort((x,y)=>String(y.date).localeCompare(String(x.date)));
   h += col('Connaissements pesés ('+conn.length+')'+(att.length?' · en attente de pesée ('+att.length+')':'')) + tbl(['Date','N°','Coopérative','Net usine','Projet'],
@@ -17125,6 +17210,10 @@ async function contratClientEnregistrer(){
     cv_couverts: fv('cc_cv_couverts').trim()||null,
     statut: fv('cc_statut')||'actif', notes: fv('cc_notes').trim()||null, updated_at: new Date().toISOString() };
   const id = pl.id || genId('cc');
+  { const remplaceId = fv('cc_remplace')||null, remplaceT = Number(String(fv('cc_remplace_t')).replace(',','.'))||0;
+    if (remplaceId && pl.id && remplaceId===pl.id){ showToast('Un contrat ne peut pas remplacer une partie de lui-même.'); return; }
+    if (remplaceId && !(remplaceT>0)){ showToast('Indique le volume repris à l\'ancien contrat, en tonnes.'); return; }
+    ligne.remplace_contrat_id = remplaceId; ligne.volume_remplace_kg = remplaceId ? Math.round(remplaceT*1000) : null; }
   try{
     // fichier du contrat : upload si un nouveau a ete choisi, suppression du precedent si demandee
     if (pl._fichierSupprime && pl.fichier_path && !pl._fichier){
@@ -17145,6 +17234,174 @@ async function contratClientEnregistrer(){
     await chargerLots(); closeModal(); showToast('Contrat client enregistré.', 'success');
   }catch(e){ showToast('Échec : '+e.message); }
 }
+// ===== Lien entre contrats : « annule et remplace X t sur Y t du contrat Z » (02/01/2027) =====
+// Touton : un nouveau contrat (ex : 18809, 250 t RA) reprend une partie d'un ancien (17899, 1 000 t). L'ancien ne disparait pas :
+// il reste tel que signe (volume, PDF), et perd seulement le volume repris. Volume effectif = volume signe - volume repris (calcule, jamais saisi).
+function ccReprisKg(contratId){ return (state.contratsClients||[]).filter(x=>x.remplace_contrat_id===contratId && x.statut!=='annule').reduce((t,x)=>t+(Number(x.volume_remplace_kg)||0),0); }
+function ccVolumeEffectifKg(c){ return Math.max(0, (Number(c.volume_contractuel_kg)||0) - ccReprisKg(c.id)); }
+function ccLienResumeHtml(c){
+  const l = [], rep = ccReprisKg(c.id);
+  if (rep>0){
+    const par = (state.contratsClients||[]).filter(x=>x.remplace_contrat_id===c.id && Number(x.volume_remplace_kg)>0).map(x=>ccTonnesTxt(x.volume_remplace_kg)+' repris par le '+(x.reference||'contrat sans référence'));
+    l.push(esc(par.join(' · '))+' → reste <b>'+esc(ccTonnesTxt(ccVolumeEffectifKg(c)))+'</b>');
+  }
+  if (c.remplace_contrat_id && Number(c.volume_remplace_kg)>0){
+    const o = contratClientParId(c.remplace_contrat_id);
+    l.push('remplace '+esc(ccTonnesTxt(c.volume_remplace_kg))+' du contrat '+esc(o ? (o.reference||'sans référence') : 'supprimé'));
+  }
+  return l.length ? '<div class="hint" style="margin:0;font-size:11px">'+l.join(' · ')+'</div>' : '';
+}
+function ccRemplaceOptions(pl){
+  const clef = pl.client ? ccClefClient(pl.client) : '';
+  const autres = (state.contratsClients||[]).filter(x=>x.id!==pl.id);
+  autres.sort((a,b)=>{ const sa = clef && ccClefClient(a.client)===clef ? 0 : 1, sb = clef && ccClefClient(b.client)===clef ? 0 : 1; return sa-sb || String(a.client||'').localeCompare(String(b.client||''),'fr') || String(a.reference||'').localeCompare(String(b.reference||''),'fr',{numeric:true}); });
+  return '<option value="">— aucun —</option>' + autres.map(x=>'<option value="'+esc(x.id)+'"'+(x.id===pl.remplace_contrat_id?' selected':'')+'>'+esc((x.client||'')+' — '+(x.reference||'sans référence')+' ('+ccTonnesTxt(x.volume_contractuel_kg)+')')+'</option>').join('');
+}
+// Apres la lecture d'un PDF « annule et remplace… » : choisit le contrat cite s'il existe dans ORIGEN et propose le volume repris.
+function ccRemplacePreremplir(d){
+  if (!d || !d.remplaceRef) return;
+  const sel = document.querySelector('#modal-fields [name="cc_remplace"]'), vol = document.querySelector('#modal-fields [name="cc_remplace_t"]');
+  if (!sel) return;
+  const pl = state.modal && state.modal.payload;
+  const clef = ccClefClient(fv('cc_client')||(pl&&pl.client)||d.client||'');
+  const norm = x=>String(x||'').replace(/\s+/g,'').toUpperCase();
+  const cands = (state.contratsClients||[]).filter(x=>norm(x.reference)===norm(d.remplaceRef) && (!pl || x.id!==pl.id));
+  const c = cands.find(x=>ccClefClient(x.client)===clef) || cands[0];
+  if (c){ sel.value = c.id; if (vol && d.remplaceKg) vol.value = String(d.remplaceKg/1000); }
+}
+// Saisie (ce que contient ORIGEN) mise dans la forme attendue par le controle -- depuis le formulaire ouvert ou depuis un contrat enregistre.
+function ccContratSaisieBrute(o){
+  const ancien = o.remplaceId ? contratClientParId(o.remplaceId) : null;
+  return Object.assign({
+    ancien: ancien ? { reference: ancien.reference||'', volumeKg: Number(ancien.volume_contractuel_kg)||0 } : null,
+    repris: o.id ? ccReprisKg(o.id) : 0,
+    parts: (o.id ? ccParts(o.id) : []).map(p=>({ type_cacao:p.type_cacao, volume_kg:Number(p.volume_kg)||0, programme:p.programme||'' }))
+  }, o);
+}
+function ccContratSaisieFormulaire(pl){
+  const num = name => Number(String(fv(name)).replace(',','.'))||0;
+  return ccContratSaisieBrute({ id: pl.id||null, reference: fv('cc_reference').trim(), client: fv('cc_client').trim(), volumeKg: num('cc_volume'), typeCacao: fv('cc_type'),
+    prixValeur: num('cc_prix_valeur'), prixDevise: fv('cc_prix_devise'), periode: fv('cc_periode_embarquement').trim(),
+    cvs: fv('cc_cv_couverts').split(/[,;\s]+/).map(x=>x.trim()).filter(Boolean), remplaceId: fv('cc_remplace')||null, remplaceKg: Math.round(num('cc_remplace_t')*1000) });
+}
+function ccContratSaisieLigne(c){
+  return ccContratSaisieBrute({ id:c.id, reference:c.reference||'', client:c.client||'', volumeKg:Number(c.volume_contractuel_kg)||0, typeCacao:c.type_cacao||'', prixValeur:Number(c.prix_valeur)||0, prixDevise:c.prix_devise||'',
+    periode:c.periode_embarquement||'', cvs:String(c.cv_couverts||'').split(/[,;\s]+/).map(x=>x.trim()).filter(Boolean), remplaceId:c.remplace_contrat_id||null, remplaceKg:Number(c.volume_remplace_kg)||0 });
+}
+// Compare ce que dit le PDF (d = ccContratExtraireDuTexte) a ce qui est saisi (sa = ccContratSaisie*). Retourne [{ niveau:'erreur'|'attention'|'info', texte }] ; liste vide = tout concorde.
+function ccContratControle(d, sa){
+  const R = [], add = (niveau, texte)=>R.push({ niveau, texte });
+  const t = kg=>ccTonnesTxt(kg), norm = x=>String(x||'').replace(/\s+/g,'').toUpperCase();
+  const typeLib = x=>lotsLibelleTypeCacao(x)||x;
+  // identite
+  if (d.reference && sa.reference && norm(d.reference)!==norm(sa.reference)) add('erreur', 'Le PDF porte le n° '+d.reference+' ; le contrat saisi est le n° '+sa.reference+'.');
+  else if (d.reference && !sa.reference) add('attention', 'Le PDF porte le n° '+d.reference+' ; aucune référence n\'est saisie.');
+  if (d.client && sa.client && ccClefClient(d.client)!==ccClefClient(sa.client)) add('erreur', 'Le PDF est au nom de « '+d.client+' » ; le contrat saisi est au nom de « '+sa.client+' ».');
+  // volume, prix
+  if (d.volumeKg && sa.volumeKg && Math.abs(d.volumeKg-sa.volumeKg)>1) add('erreur', 'Le PDF indique '+t(d.volumeKg)+' ; le contrat saisi a '+t(sa.volumeKg)+'.');
+  if (d.prixValeur && sa.prixValeur && Math.abs(d.prixValeur-sa.prixValeur)>0.005) add('erreur', 'Le PDF indique un prix de '+d.prixValeur.toLocaleString('fr-FR',{maximumFractionDigits:4})+' '+(d.prixDevise||'')+' ; le contrat saisi a '+sa.prixValeur.toLocaleString('fr-FR',{maximumFractionDigits:4})+' '+(sa.prixDevise||'')+'.');
+  else if (d.prixDevise && sa.prixDevise && sa.prixValeur && ccDeviseTexteVersCode(d.prixDevise)!==sa.prixDevise) add('erreur', 'Le PDF donne le prix en '+d.prixDevise+' ; le contrat saisi est en '+sa.prixDevise+'.');
+  // type de cacao / certification
+  const lu = d.certifs||[];
+  if (lu.length===1){
+    add('info', 'Le PDF indique : '+typeLib(lu[0])+(d.segrege?' ségrégé':'')+'.');
+    if (sa.typeCacao && sa.typeCacao!==lu[0]) add('erreur', 'Le PDF indique du '+typeLib(lu[0])+' ; le contrat est saisi en '+typeLib(sa.typeCacao)+'.');
+  } else if (lu.length>1){
+    add('attention', 'Le PDF cite plusieurs certifications ('+lu.map(typeLib).join(', ')+') : vérifie le type du contrat et ses parts.');
+  } else if (sa.typeCacao && sa.typeCacao!=='Ordinaire'){
+    add('attention', 'Le PDF ne cite aucune certification ; le contrat est saisi en '+typeLib(sa.typeCacao)+'. Si le contrat de base n\'est pas certifié, mets « Ordinaire » et pose la partie certifiée en part.');
+  }
+  // periode, CV
+  const pc = d.periodeEmbarquement ? ccPeriodeEmbarquementVersCode(d.periodeEmbarquement) : '';
+  if (pc && sa.periode && norm(pc)!==norm(sa.periode)) add('attention', 'Le PDF indique un embarquement « '+d.periodeEmbarquement+' » ; le contrat saisi est en « '+sa.periode+' ».');
+  if (d.cvCouverts && d.cvCouverts.length){
+    const lus = new Set(d.cvCouverts.map(norm)), saisis = new Set((sa.cvs||[]).map(norm));
+    const manque = d.cvCouverts.filter(x=>!saisis.has(norm(x))), enPlus = (sa.cvs||[]).filter(x=>!lus.has(norm(x)));
+    if (manque.length || enPlus.length) add('attention', 'CV : le PDF cite '+d.cvCouverts.join(', ')+' ; la fiche a '+((sa.cvs||[]).length?sa.cvs.join(', '):'aucun CV')+'.');
+  }
+  // lien entre contrats (annule et remplace)
+  const lienPdf = !!d.remplaceRef && norm(d.remplaceRef)!==norm(sa.reference);
+  if (lienPdf){
+    const enOrigen = (state.contratsClients||[]).some(x=>norm(x.reference)===norm(d.remplaceRef) && x.id!==sa.id);
+    const phrase = d.remplaceKg ? '« annule et remplace '+t(d.remplaceKg)+(d.remplaceSurKg?' sur '+t(d.remplaceSurKg):'')+' du contrat '+d.remplaceRef+' »' : '« annule et remplace le contrat '+d.remplaceRef+' »';
+    if (!sa.remplaceId){
+      add('erreur', 'Le PDF dit '+phrase+', mais ce contrat n\'est lié à aucun autre. '+(enOrigen ? 'Choisis le contrat '+d.remplaceRef+' dans « Remplace une partie du contrat »'+(d.remplaceKg?' et indique '+t(d.remplaceKg):'')+'.' : 'Le contrat '+d.remplaceRef+' n\'est pas dans ORIGEN : ajoute-le d\'abord avec son volume d\'origine, puis fais le lien.'));
+    } else {
+      if (sa.ancien && norm(sa.ancien.reference)!==norm(d.remplaceRef)) add('erreur', 'Le PDF reprend une partie du contrat '+d.remplaceRef+' ; le lien saisi pointe vers le contrat '+(sa.ancien.reference||'sans référence')+'.');
+      if (d.remplaceKg && Math.abs((sa.remplaceKg||0)-d.remplaceKg)>1) add('erreur', 'Le PDF reprend '+t(d.remplaceKg)+' ; le volume repris saisi est '+t(sa.remplaceKg||0)+'.');
+      if (d.remplaceSurKg && sa.ancien && sa.ancien.volumeKg && Math.abs(sa.ancien.volumeKg-d.remplaceSurKg)>1) add('attention', 'Le PDF dit que le contrat '+d.remplaceRef+' fait '+t(d.remplaceSurKg)+' ; dans ORIGEN il fait '+t(sa.ancien.volumeKg)+'.');
+    }
+  } else if (!d.remplaceRef && sa.remplaceId){
+    add('attention', 'Un lien « remplace une partie du contrat » est saisi, mais le PDF ne parle pas de remplacement.');
+  }
+  if (sa.repris>0 && sa.volumeKg && sa.repris>sa.volumeKg+1) add('erreur', 'Les contrats qui reprennent une partie de celui-ci ('+t(sa.repris)+') dépassent son volume ('+t(sa.volumeKg)+').');
+  // prime incluse
+  if (d.primeIncluse && d.primeIncluse.valeur) add('info', 'Le PDF indique une prime de '+d.primeIncluse.valeur.toLocaleString('fr-FR',{maximumFractionDigits:4})+' '+d.primeIncluse.unite.replace('/',' / ')+' incluse dans le prix (elle n\'est pas en plus du prix).');
+  // parts
+  if (sa.parts && sa.parts.length){
+    const somme = sa.parts.reduce((x,p)=>x+p.volume_kg,0), eff = Math.max(0, (sa.volumeKg||0)-(sa.repris||0));
+    if (eff>0 && somme>eff+1) add('erreur', 'Les parts posées ('+t(somme)+') dépassent le volume du contrat ('+t(eff)+').');
+    if (lu.length===1){
+      const autres = sa.parts.filter(p=>p.type_cacao!==lu[0]);
+      if (autres.length) add('attention', 'Le PDF ne prévoit que du '+typeLib(lu[0])+' ; '+autres.length+' part(s) sont dans un autre type ('+autres.map(p=>t(p.volume_kg)+' '+typeLib(p.type_cacao)).join(', ')+').');
+    } else if (!lu.length){
+      const cert = sa.parts.filter(p=>p.type_cacao!=='Ordinaire');
+      if (cert.length) add('attention', 'Le PDF ne cite aucune certification ; les parts certifiées ('+cert.map(p=>t(p.volume_kg)+' '+typeLib(p.type_cacao)+(p.programme?' '+p.programme:'')).join(', ')+') viennent donc d\'un détail reçu du client : vérifie ce document.');
+    }
+  }
+  return R;
+}
+function ccControleHtml(R){
+  const ord = { erreur:0, attention:1, info:2 };
+  const nbE = R.filter(x=>x.niveau==='erreur').length, nbA = R.filter(x=>x.niveau==='attention').length;
+  const ico = { erreur:'<span style="color:var(--danger);font-weight:700">✖</span>', attention:'<span style="color:var(--warn);font-weight:700">⚠</span>', info:'<span style="color:var(--ink-soft)">ℹ</span>' };
+  const titre = nbE ? '<span style="color:var(--danger)"><b>'+nbE+' erreur'+(nbE>1?'s':'')+' à corriger</b></span>'+(nbA?' · <span style="color:var(--warn)">'+nbA+' point'+(nbA>1?'s':'')+' à vérifier</span>':'')
+    : (nbA ? '<span style="color:var(--warn)"><b>'+nbA+' point'+(nbA>1?'s':'')+' à vérifier</b></span>' : '<span style="color:var(--ok)"><b>✔ Le contrat saisi correspond au PDF</b></span>');
+  return '<div style="border:1px solid var(--border);border-radius:8px;padding:8px 12px;margin:6px 0 10px;background:'+(nbE?'var(--danger-bg)':(nbA?'var(--warn-bg)':'var(--ok-bg)'))+'"><div>'+titre+'</div>'
+    + R.slice().sort((a,b)=>ord[a.niveau]-ord[b.niveau]).map(x=>'<div style="margin-top:4px;font-size:13px">'+ico[x.niveau]+' '+esc(x.texte)+'</div>').join('')+'</div>';
+}
+// Dans le formulaire : lit le PDF joint (ou celui deja enregistre) et compare avec les champs saisis.
+async function ccControleFormulaire(){
+  const pl = state.modal && state.modal.type==='contratClient' ? state.modal.payload : null; if (!pl) return;
+  const el = document.getElementById('ccControle'); if (!el) return;
+  try{
+    if (!pl._lecture){
+      let blob = pl._fichier || null;
+      if (!blob && pl.fichier_path && !pl._fichierSupprime){
+        el.innerHTML = '<div class="hint">Lecture du PDF du contrat…</div>';
+        const { data, error } = await supabaseClient.storage.from('documents-coop').download(pl.fichier_path); if (error) throw error; blob = data;
+      }
+      if (!blob){ el.innerHTML = '<div class="hint">Joins le PDF du contrat pour le contrôler.</div>'; return; }
+      el.innerHTML = '<div class="hint">Lecture du PDF du contrat…</div>';
+      const lignes = await ccPdfLignesContrat(blob, 3);
+      if (!lignes.length) throw new Error('aucun texte lisible (PDF scanné)');
+      pl._lecture = ccContratExtraireDuTexte(lignes);
+    }
+    el.innerHTML = ccControleHtml(ccContratControle(pl._lecture, ccContratSaisieFormulaire(pl)));
+  }catch(e){ el.innerHTML = '<div class="hint" style="color:var(--warn)">Contrôle impossible : '+esc(e.message)+'</div>'; }
+}
+// Sur un contrat enregistre : bouton « Contrôler » des listes -> fenetre avec le resultat.
+async function ccContratControlerSauve(id){
+  const c = contratClientParId(id); if (!c || !c.fichier_path) return;
+  state.modal = { type:'contratControle', payload:{ contrat_id:id, etat:'lecture', resultats:[] } }; render();
+  try{
+    const { data, error } = await supabaseClient.storage.from('documents-coop').download(c.fichier_path); if (error) throw error;
+    const lignes = await ccPdfLignesContrat(data, 3);
+    if (!lignes.length) throw new Error('aucun texte lisible dans ce PDF (probablement un scan)');
+    const d = ccContratExtraireDuTexte(lignes);
+    if (!state.modal || state.modal.type!=='contratControle') return;
+    state.modal.payload.resultats = ccContratControle(d, ccContratSaisieLigne(c)); state.modal.payload.etat = 'ok';
+  }catch(e){ if (!state.modal || state.modal.type!=='contratControle') return; state.modal.payload.etat = 'erreur'; state.modal.payload.message = e.message; }
+  render();
+}
+function ccControleModalHtml(pl){
+  const c = contratClientParId(pl.contrat_id); if (!c) return '';
+  const corps = pl.etat==='lecture' ? '<div class="hint">Lecture du PDF du contrat…</div>'
+    : (pl.etat==='erreur' ? '<div class="hint" style="color:var(--warn)">Contrôle impossible : '+esc(pl.message||'')+'</div>' : ccControleHtml(pl.resultats));
+  return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal" style="max-width:680px"><h3>Contrôle du contrat — '+esc(c.reference||'sans référence')+' · '+esc(c.client)+'</h3><div id="modal-fields">'
+    + '<div class="hint" style="margin:0 0 6px">ORIGEN lit le PDF enregistré et le compare avec ce qui est saisi : n° de contrat, client, volume, prix, certification, CV, lien « annule et remplace » et parts.</div>'
+    + corps + '</div><div class="actions"><button class="btn" onclick="closeModal()">Fermer</button></div></div></div>';
+}
 // ===== Parts d'un contrat client (02/01/2027) =====
 // Un contrat = une boite avec un volume total. Les « parts » se posent dedans quand elles arrivent (avenant, detail envoye par le client) :
 // type de cacao + programme (MCP, Ferrero, Mars...) + volume + prime (si elle sort de l'ordinaire) + date / n° d'avenant / PDF.
@@ -17161,19 +17418,19 @@ function ccPartPrimeTexte(p){
 }
 function ccPartsResumeHtml(c){
   const ps = ccParts(c.id); if (!ps.length) return '';
-  const tot = Number(c.volume_contractuel_kg)||0, reste = tot - ccPartsSommeKg(c.id);
+  const tot = ccVolumeEffectifKg(c), reste = tot - ccPartsSommeKg(c.id);
   const l = ps.map(p=>esc(ccTonnesTxt(p.volume_kg)+' '+lotsLibelleTypeCacao(p.type_cacao)+(p.programme?' · '+p.programme:'')));
   if (tot>0) l.push(reste>=0 ? esc(ccTonnesTxt(reste))+' non précisé' : '<span style="color:var(--warn)">parts au-dessus du contrat de '+esc(ccTonnesTxt(-reste))+'</span>');
   return '<div class="hint" style="margin:0;font-size:11px">'+l.join(' · ')+'</div>';
 }
-function ccPartNouvelle(){ const d = CC_PRIME_DEFAUT['RA']; return { type_cacao:'RA', programme:'', volume_t:'', prime_valeur:d.valeur, prime_unite:d.unite, date_part:new Date().toISOString().slice(0,10), numero_avenant:'', note:'', fichier_path:null, fichier_nom:null, _typePrec:'RA' }; }
+function ccPartNouvelle(){ const d = CC_PRIME_DEFAUT['RA']; return { type_cacao:'RA', programme:'', volume_t:'', prime_valeur:d.valeur, prime_unite:d.unite, date_part:new Date().toISOString().slice(0,10), numero_avenant:null, note:'', fichier_path:null, fichier_nom:null, _typePrec:'RA' }; }
 function contratPartsOuvrir(contratId){
   if (!contratClientParId(contratId)) return;
   state.modal = { type:'contratParts', payload:{ contrat_id:contratId, ed:ccPartNouvelle() } }; render();
 }
 function ccPartEditer(id){
   const p = ccPartParId(id); if (!p) return;
-  state.modal.payload.ed = { id:p.id, type_cacao:p.type_cacao, programme:p.programme||'', volume_t:(Number(p.volume_kg)||0)/1000, prime_valeur:p.prime_valeur, prime_unite:p.prime_unite||'FCFA/kg', date_part:p.date_part||'', numero_avenant:p.numero_avenant||'', note:p.note||'', fichier_path:p.fichier_path||null, fichier_nom:p.fichier_nom||null, _typePrec:p.type_cacao };
+  state.modal.payload.ed = { id:p.id, type_cacao:p.type_cacao, programme:p.programme||'', volume_t:(Number(p.volume_kg)||0)/1000, prime_valeur:p.prime_valeur, prime_unite:p.prime_unite||'FCFA/kg', date_part:p.date_part||'', numero_avenant:p.numero_avenant||null, note:p.note||'', fichier_path:p.fichier_path||null, fichier_nom:p.fichier_nom||null, _typePrec:p.type_cacao };
   render();
 }
 function ccPartAnnulerEdition(){ state.modal.payload.ed = ccPartNouvelle(); render(); }
@@ -17208,7 +17465,7 @@ async function ccPartEnregistrer(){
   if (prime!==null && !(prime>=0)){ showToast('La prime doit être un nombre.'); return; }
   const id = ed.id || genId('ccp');
   const ligne = { contrat_id:pl.contrat_id, type_cacao:fv('ccp_type'), programme:fv('ccp_programme').trim()||null, volume_kg:Math.round(vol*1000),
-    prime_valeur:prime, prime_unite: prime!==null ? fv('ccp_unite') : null, date_part:fv('ccp_date')||null, numero_avenant:fv('ccp_avenant').trim()||null, note:fv('ccp_note').trim()||null, updated_at:new Date().toISOString() };
+    prime_valeur:prime, prime_unite: prime!==null ? fv('ccp_unite') : null, date_part:fv('ccp_date')||null, numero_avenant:ed.numero_avenant||null, note:fv('ccp_note').trim()||null, updated_at:new Date().toISOString() };
   try{
     if (ed._fichierSupprime && ed.fichier_path && !ed._fichier){ await supabaseClient.storage.from('documents-coop').remove([ed.fichier_path]); ligne.fichier_path = null; ligne.fichier_nom = null; }
     else { ligne.fichier_path = ed.fichier_path||null; ligne.fichier_nom = ed.fichier_nom||null; }
@@ -17222,8 +17479,8 @@ async function ccPartEnregistrer(){
     else { ligne.id = id; const { error } = await supabaseClient.from('contrats_clients_parts').insert(ligne); if (error) throw error; }
     await chargerLots();
     pl.ed = ccPartNouvelle(); render();
-    const reste = (Number(c.volume_contractuel_kg)||0) - ccPartsSommeKg(pl.contrat_id);
-    showToast(Number(c.volume_contractuel_kg)>0 && reste<0 ? 'Part enregistrée — attention : les parts dépassent le volume du contrat.' : 'Part enregistrée.', 'success');
+    const reste = ccVolumeEffectifKg(c) - ccPartsSommeKg(pl.contrat_id);
+    showToast(ccVolumeEffectifKg(c)>0 && reste<0 ? 'Part enregistrée — attention : les parts dépassent le volume du contrat.' : 'Part enregistrée.', 'success');
   }catch(e){ showToast('Échec : '+e.message); }
 }
 function ccPartSupprimer(id){
@@ -17238,17 +17495,17 @@ function ccPartSupprimer(id){
 function ccPartsModalHtml(pl){
   const c = contratClientParId(pl.contrat_id); if (!c) return '';
   const ed = pl.ed || ccPartNouvelle(), ps = ccParts(pl.contrat_id);
-  const tot = Number(c.volume_contractuel_kg)||0, somme = ccPartsSommeKg(pl.contrat_id), reste = tot - somme;
+  const tot = ccVolumeEffectifKg(c), somme = ccPartsSommeKg(pl.contrat_id), reste = tot - somme;
   const clef = ccClefClient(c.client);
   const progs = Array.from(new Set([].concat((state.lotsSeries||[]).filter(x=>x.client && ccClefClient(x.client)===clef).map(x=>x.programme), (state.contratsParts||[]).map(x=>{ const cc = contratClientParId(x.contrat_id); return cc && ccClefClient(cc.client)===clef ? x.programme : null; })).filter(Boolean)));
-  const resume = '<div class="hint" style="margin:0 0 10px">Volume du contrat : <b>'+(tot>0?esc(ccTonnesTxt(tot)):'non renseigné')+'</b> · Parts posées : <b>'+esc(ccTonnesTxt(somme))+'</b>'
+  const resume = '<div class="hint" style="margin:0 0 10px">Volume du contrat : <b>'+(tot>0?esc(ccTonnesTxt(tot)):'non renseigné')+'</b>'+(ccReprisKg(c.id)>0?' (après '+esc(ccTonnesTxt(ccReprisKg(c.id)))+' repris par un autre contrat)':'')+' · Parts posées : <b>'+esc(ccTonnesTxt(somme))+'</b>'
     + (tot>0 ? ' · '+(reste>=0 ? 'Non précisé : <b>'+esc(ccTonnesTxt(reste))+'</b>' : '<span style="color:var(--warn)"><b>Les parts dépassent le contrat de '+esc(ccTonnesTxt(-reste))+'</b></span>') : '')+'</div>';
   const table = ps.length
-    ? '<div style="overflow-x:auto"><table class="tbl-fiches" style="width:100%"><thead><tr><th>Date</th><th>Avenant</th><th>Type</th><th>Programme</th><th>Volume</th><th>Prime</th><th></th></tr></thead><tbody>'
-      + ps.map(p=>'<tr><td>'+esc(p.date_part?dateFr(p.date_part):'—')+'</td><td>'+esc(p.numero_avenant||'—')+(p.note?'<div class="hint" style="margin:0">'+esc(p.note)+'</div>':'')+'</td><td>'+esc(lotsLibelleTypeCacao(p.type_cacao))+'</td><td>'+esc(p.programme||'—')+'</td><td class="num">'+esc(ccTonnesTxt(p.volume_kg))+'</td><td>'+esc(ccPartPrimeTexte(p))+'</td>'
+    ? '<div style="overflow-x:auto"><table class="tbl-fiches" style="width:100%"><thead><tr><th>Date</th><th>Note</th><th>Type</th><th>Programme</th><th>Volume</th><th>Prime</th><th></th></tr></thead><tbody>'
+      + ps.map(p=>'<tr><td>'+esc(p.date_part?dateFr(p.date_part):'—')+'</td><td>'+esc(p.note||'—')+'</td><td>'+esc(lotsLibelleTypeCacao(p.type_cacao))+'</td><td>'+esc(p.programme||'—')+'</td><td class="num">'+esc(ccTonnesTxt(p.volume_kg))+'</td><td>'+esc(ccPartPrimeTexte(p))+'</td>'
         + '<td style="white-space:nowrap">'+(p.fichier_path?'<button class="btn-ghost btn-compact" onclick="ccPartTelechargerFichier(\''+esc(p.id)+'\')" title="'+esc(p.fichier_nom||'')+'">PDF</button> ':'')+'<button class="btn-ghost btn-compact" onclick="ccPartEditer(\''+esc(p.id)+'\')">Modifier</button> <button class="btn-danger-text btn-compact" onclick="ccPartSupprimer(\''+esc(p.id)+'\')">Supprimer</button></td></tr>').join('')
       + '</tbody></table></div>'
-    : '<div class="hint" style="margin:0 0 10px">Aucune part pour l\'instant : tout le contrat est « non précisé ». Ajoute une part quand le client amende le contrat ou envoie le détail.</div>';
+    : '<div class="hint" style="margin:0 0 10px">Aucune part pour l\'instant : tout le contrat est « non précisé ». Ajoute une part quand le client envoie le détail (type de cacao, programme, prime).</div>';
   const fichierActuel = ed._fichierSupprime ? null : (ed._fichier ? ed._fichier.name : (ed.fichier_nom||null));
   const form = '<div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border)"><b>'+(ed.id?'Modifier la part':'Ajouter une part')+'</b>'
     + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:0 12px;margin-top:8px">'
@@ -17258,11 +17515,10 @@ function ccPartsModalHtml(pl){
     + '<label class="field">Date<input type="date" name="ccp_date" value="'+esc(ed.date_part||'')+'"></label>'
     + '<label class="field">Prime<input type="number" step="any" min="0" name="ccp_prime" value="'+esc(ed.prime_valeur==null?'':ed.prime_valeur)+'" placeholder="vide = pas de prime"></label>'
     + '<label class="field">Unité de la prime<select name="ccp_unite">'+CC_PRIME_UNITES.map(u=>'<option value="'+u+'"'+(u===(ed.prime_unite||'FCFA/kg')?' selected':'')+'>'+u+'</option>').join('')+'</select></label>'
-    + '<label class="field">N° d\'avenant (facultatif)<input type="text" name="ccp_avenant" value="'+esc(ed.numero_avenant||'')+'" placeholder="ex : Avenant 1"></label>'
-    + '<label class="field">Avenant signé (PDF, facultatif)<input type="file" accept=".pdf" onchange="ccPartFichierChoisi(this)"></label></div>'
+    + '<label class="field">Document reçu (PDF, facultatif)<input type="file" accept=".pdf" onchange="ccPartFichierChoisi(this)"></label></div>'
     + '<div class="hint" id="ccpFichierLigne" style="margin:0 0 8px'+(fichierActuel?'':';display:none')+'">Fichier joint : <b id="ccpFichierNom">'+esc(fichierActuel||'')+'</b> <a href="javascript:void(0)" onclick="ccPartFichierRetirer()">Retirer</a></div>'
     + '<div class="hint" style="margin:0 0 8px">La prime se remplit toute seule selon le type (RA : 70 FCFA/kg). Change-la seulement si elle est différente pour cette part.</div>'
-    + '<label class="field">Note (facultatif)<input type="text" name="ccp_note" value="'+esc(ed.note||'')+'" placeholder="ex : cédé à Touton par avenant"></label></div>';
+    + '<label class="field">Note (facultatif)<input type="text" name="ccp_note" value="'+esc(ed.note||'')+'" placeholder="ex : détail envoyé par le client"></label></div>';
   return '<div class="modal-overlay" onclick="if(event.target===this)closeModal()"><div class="modal" style="max-width:760px"><h3>Parts du contrat — '+esc(c.reference||'sans référence')+' · '+esc(c.client)+'</h3><div id="modal-fields">'
     + resume + table + form
     + '</div><div class="actions"><button class="btn" onclick="closeModal()">Fermer</button>'+(ed.id?'<button class="btn" onclick="ccPartAnnulerEdition()">Annuler la modification</button>':'')+'<button class="btn btn-primary" onclick="ccPartEnregistrer()">'+(ed.id?'Enregistrer la modification':'Ajouter la part')+'</button></div></div></div>';
@@ -20075,11 +20331,14 @@ function lotsModalsHtml(){
       + '<label class="field">Contrat signé (PDF, optionnel)<input type="file" accept=".pdf" onchange="ccImporterContrat(this)"></label>'
       + '<div class="hint" id="ccImportStatut" style="margin:6px 0 10px">Dépose le contrat scanné/signé : les champs reconnus (référence, client, volume, prix…) sont pré-remplis automatiquement — à vérifier avant d\'enregistrer.</div>'
       + (fichierActuel ? '<div class="hint" style="margin:6px 0 10px">Fichier joint : <b id="ccFichierNom">'+esc(fichierActuel)+'</b> <a href="javascript:void(0)" onclick="ccContratFichierRetirer()">Retirer</a></div>' : '')
+      + '<div id="ccControle"></div><div style="margin:0 0 10px"><button type="button" class="btn-ghost btn-compact" onclick="ccControleFormulaire()" title="Compare le PDF avec les champs saisis : volume, prix, certification, lien avec un autre contrat, parts">Contrôler avec le PDF</button></div>'
       + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:0 12px"><label class="field">Client<select name="cc_client_choix" onchange="ccClientChoixChange(this.value)">'+ccClientsConnusOptions(pl.client)+'</select></label><label class="field">Réf. contrat<input type="text" name="cc_reference" value="'+esc(pl.reference||'')+'"></label></div>'
       + '<label class="field" id="cc_client_nouveau_champ" style="margin-top:-6px'+(clientDejaConnu?';display:none':'')+'">Nom du nouveau client<input type="text" name="cc_client" value="'+esc(pl.client||'')+'" placeholder="ex : TOUTON"></label>'
       + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:0 12px"><label class="field">Campagne<select name="cc_campagne" onchange="contratClientCampagneChange()">'+lotsCampagneOptions(pl.campagne_id)+'</select></label><label class="field">Type de cacao<select name="cc_type">'+LOTS_TYPES_CACAO.map(t=>'<option value="'+t+'"'+(t===(pl.type_cacao||'RA')?' selected':'')+'>'+lotsLibelleTypeCacao(t)+'</option>').join('')+'</select></label></div>'
       + '<label class="field">Niveau de traçabilité exigé<select name="cc_niveau"><option value="">—</option>'+OC_NIVEAUX_TRACABILITE.map(n=>'<option value="'+esc(n)+'"'+(n===(pl.niveau_tracabilite||'')?' selected':'')+'>'+esc(n)+'</option>').join('')+'</select></label>'
       + '<label class="field">Volume contractuel (kg)<input type="number" name="cc_volume" value="'+esc(pl.volume_contractuel_kg||'')+'"></label>'
+      + '<div style="display:grid;grid-template-columns:2fr 1fr;gap:0 12px"><label class="field">Remplace une partie du contrat n°<select name="cc_remplace">'+ccRemplaceOptions(pl)+'</select></label><label class="field">Volume repris (tonnes)<input type="number" step="any" min="0" name="cc_remplace_t" value="'+esc(pl.volume_remplace_kg ? Number(pl.volume_remplace_kg)/1000 : '')+'" placeholder="ex : 250"></label></div>'
+      + '<div class="hint" style="margin:0 0 10px">Pour un contrat du type « annule et remplace 250 t sur 1 000 t du contrat 17899 » : l\'ancien contrat reste tel que signé, il perd seulement ce volume.</div>'
       + '<div style="display:grid;grid-template-columns:2fr 1fr;gap:0 12px"><label class="field">Prix<input type="number" step="0.01" name="cc_prix_valeur" value="'+esc(pl.prix_valeur||'')+'" placeholder="ex : 2782.84" oninput="state.modal.payload.prix_valeur=this.value"></label><label class="field">Devise / unité<select name="cc_prix_devise" onchange="ccPrixDeviseChange()"><option value="EUR/T"'+((pl.prix_devise||'EUR/T')==='EUR/T'?' selected':'')+'>EUR / tonne</option><option value="USD/T"'+(pl.prix_devise==='USD/T'?' selected':'')+'>USD / tonne</option><option value="FCFA/kg"'+(pl.prix_devise==='FCFA/kg'?' selected':'')+'>FCFA / kg</option></select></label></div>'
       + '<div class="hint" style="margin:6px 0 10px">Conversion automatique en changeant de devise : parité fixe EUR ↔ FCFA (1 EUR = '+XOF_PAR_EUR+' FCFA) ; pour l\'USD, taux du jour du contrat recherché en ligne (pas de parité fixe).</div>'
       + '<div class="hint" id="ccTauxUsdStatut" style="margin:6px 0 10px"></div>'
@@ -20093,6 +20352,7 @@ function lotsModalsHtml(){
       + '</div><div class="actions"><button class="btn" onclick="closeModal()">Annuler</button><button class="btn btn-primary" onclick="contratClientEnregistrer()">Enregistrer</button></div></div></div>';
   }
   if (m.type==='contratParts') return ccPartsModalHtml(m.payload);
+  if (m.type==='contratControle') return ccControleModalHtml(m.payload);
   if (m.type==='cv'){
     const pl = m.payload;
     const contrat = pl.contrat_client_id ? contratClientParId(pl.contrat_client_id) : null;
