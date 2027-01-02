@@ -6546,7 +6546,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2027-01-03-0300';
+const APP_VERSION = '2027-01-03-0330';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -28552,6 +28552,34 @@ function ttUsineRetirer(code){
   if (u.base && u.rattache) F.retirees.push(code);
   render();
 }
+// Paramètres de paiement du traitant, modifiables directement dans sa fiche (Partenaires > Traitants). Même table « traitants » que la fenêtre Contrat.
+const TT_PAY_NUM = ['tranche_lots_t'].concat(CTR_PRIX_CHAMPS.map(c=>c[0]));
+function ttPayInit(F, fch){
+  const P = {}; TT_PAY_NUM.forEach(k=>{ P[k] = (fch[k]!==null && fch[k]!==undefined && Number(fch[k])>0) ? String(fch[k]).replace('.', ',') : ''; });
+  P.prestataire_usinage = fch.prestataire_usinage || ''; P.conditions_paiement = fch.conditions_paiement || '';
+  P.prix_entree_usine_via_traitant = fch.prix_entree_usine_via_traitant !== false;
+  F.pay = P; F.payModifie = false;
+}
+function ttPayVersFiche(P){
+  const f = {}; TT_PAY_NUM.forEach(k=>{ const v = Number(String(P[k]||'').replace(/\s/g,'').replace(',', '.')); f[k] = v>0 ? v : null; });
+  f.prestataire_usinage = String(P.prestataire_usinage||'').trim() || null; f.conditions_paiement = String(P.conditions_paiement||'').trim() || null;
+  f.prix_entree_usine_via_traitant = !!P.prix_entree_usine_via_traitant;
+  return f;
+}
+function ttPaySet(k, v){ const F = state.ttFiche; if (!F || !F.pay) return; F.pay[k] = v; F.payModifie = true; if (k==='prix_entree_usine_via_traitant') render(); }
+async function ttPaySauver(nom){
+  const F = state.ttFiche; if (!F || !F.pay) return true;
+  const ligne = Object.assign({}, ctrFiche(nom), ttPayVersFiche(F.pay), { nom, updated_at:new Date().toISOString() });
+  const { error } = await supabaseClient.from('traitants').upsert(ligne);
+  if (error){ showToast('Échec de l\'enregistrement des paramètres de paiement : '+error.message); return false; }
+  state.traitantsFiches = state.traitantsFiches || [];
+  const i = state.traitantsFiches.findIndex(t=>t.nom===nom); if (i>=0) state.traitantsFiches[i] = ligne; else state.traitantsFiches.push(ligne);
+  F.payModifie = false; return true;
+}
+async function ttPayEnregistrer(){
+  const F = state.ttFiche; if (!F || F.nouveau) return;
+  if (await ttPaySauver(F.traitant)){ showToast('Paramètres de paiement de '+F.traitant+' enregistrés.', 'success'); render(); }
+}
 async function ttEnregistrer(){
   const F = state.ttFiche; if (!F || F.enCours) return;
   const nom = F.nouveau ? String(F.nom||'').replace(/\s+/g,' ').trim() : F.traitant;
@@ -28563,6 +28591,7 @@ async function ttEnregistrer(){
   }
   F.enCours = true; const aFaire = [];
   try{
+    if (!F.nouveau && F.payModifie){ if (!(await ttPaySauver(nom))){ F.enCours = false; render(); return; } }
     const base = await ttBasePrete();
     // 1) Usines
     for (const u of F.usines){
@@ -28791,12 +28820,27 @@ function ttFicheHtml(){
     + '<div class="hint" style="margin:10px 0 0">'+(clients.length ? 'Client'+(clients.length>1?'s':'')+' rattaché'+(clients.length>1?'s':'')+' : <b>'+esc(clients.join(', '))+'</b> — toutes les coopératives de ce traitant sont rattachées à '+(clients.length>1?'ces clients':'ce client')+'. Ça se change dans la fiche du client.' : 'Aucun client rattaché. Pour en rattacher un : fiche du client, bloc « Traitants rattachés ».')+'</div>');
   if (!F.nouveau && nom){
     if (!state.finPaCharge && !state._ttFinCharge){ state._ttFinCharge = true; finChargerPaiementsAnnexes().then(()=>render()); }
-    const fch = ctrFiche(nom), cond = String(fch.conditions_paiement||'').trim();
-    html += bloc('Production des lots, paiement et contrat', 'Tout le paramétrage de ce traitant se fait ici. L\'état de paiement, les vagues de lots et les coûts se consultent dans l\'onglet Financement.',
-      '<div style="font-size:13px;line-height:1.5"><b>Tranche de production :</b> '+fmtNum(ctrTrancheT(fch))+' t'+(Number(fch.tranche_lots_t)>0 ? '' : ' <span class="hint" style="margin:0">(valeur par défaut)</span>')+'</div>'
-      + '<div style="font-size:13px;line-height:1.5;margin-top:4px"><b>Paiement :</b> '+esc(state.finPaCharge ? ctrResumePaiement(fch).replace(/^Tranche de [^.]*\. /,'') : 'chargement…')+'</div>'
-      + (cond ? '<div style="font-size:13px;line-height:1.5;margin-top:4px"><b>Accord de paiement :</b> '+esc(cond)+'</div>' : '')
-      + '<div style="margin-top:10px"><button class="btn btn-compact" onclick="ttParametrer(\''+esc(encodeURIComponent(nom))+'\')">Paramétrer : tranche, prix, accord de paiement, contrat</button></div>');
+    const fch = ctrFiche(nom);
+    if (state.finPaCharge && !F.pay) ttPayInit(F, fch);
+    let corps;
+    if (!F.pay) corps = '<div class="hint" style="margin:0">Chargement des paramètres…</div>';
+    else {
+      const P = F.pay, inp = (k, lib, ph)=>'<label class="field">'+lib+'<input type="text" inputmode="decimal" value="'+esc(P[k]||'')+'" placeholder="'+ph+'" oninput="ttPaySet(\''+k+'\',this.value)"></label>';
+      const apercu = ctrResumePaiement(Object.assign({}, fch, ttPayVersFiche(P)));
+      corps = '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:0 12px">'
+        + inp('tranche_lots_t','Tranche de production (tonnes)','500')
+        + '<div class="hint" style="grid-column:span 2;align-self:end;padding-bottom:10px;margin:0">Au bout de combien de tonnes usinées le traitant nous présente ses lots (500 t pour les gros traitants, 250 t pour d\'autres). Vide = 500 t.</div></div>'
+        + '<div style="font-weight:600;margin:12px 0 6px;font-size:13px">Paramètres de paiement (FCFA/kg), convenus avec le traitant</div>'
+        + '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:0 12px">'
+        + CTR_PRIX_CHAMPS.map(([k,lib])=>inp(k,lib,'0,000')).join('')
+        + '<label class="field">Prestataire d\'usinage (payé à part)<input type="text" value="'+esc(P.prestataire_usinage||'')+'" placeholder="ex. IPSC" oninput="ttPaySet(\'prestataire_usinage\',this.value)"></label></div>'
+        + '<label style="display:flex;align-items:flex-start;gap:8px;margin:6px 0;font-size:13px"><input type="checkbox" '+(P.prix_entree_usine_via_traitant?'checked ':'')+'onchange="ttPaySet(\'prix_entree_usine_via_traitant\',this.checked)"> Le prix entrée usine est payé au traitant (il règle lui-même les coopératives). À décocher si nous payons les coopératives directement et que le traitant n\'est payé que pour l\'usinage et les frais divers.</label>'
+        + '<label class="field" style="display:block">Accord de paiement (notes libres)<textarea rows="2" style="width:100%;box-sizing:border-box" placeholder="Conditions convenues avec le traitant" oninput="ttPaySet(\'conditions_paiement\',this.value)">'+esc(P.conditions_paiement||'')+'</textarea></label>'
+        + '<div class="hint" style="margin:6px 0 10px"><b>En résumé :</b> '+esc(apercu)+'</div>'
+        + '<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn btn-primary btn-compact" onclick="ttPayEnregistrer()">Enregistrer ces paramètres</button>'
+        + '<button class="btn btn-compact" onclick="ttParametrer(\''+esc(encodeURIComponent(nom))+'\')">Contrat du traitant (Word)</button></div>';
+    }
+    html += bloc('Production des lots et paiement', 'Tout le paramétrage de ce traitant se fait ici. L\'état de paiement, les vagues de lots et les coûts se consultent dans l\'onglet Financement.', corps);
   }
   if (F.mode==='partenaire') return html + bloc('Traçabilité externe', '', '<div class="hint">Ce traitant assure lui-même sa traçabilité : ORIGEN n\'a pas besoin de ses coopératives avant les déchargements. Cliquez sur « Enregistrer la fiche » pour garder ce choix.</div>') + '</div>';
   const R = F.importResultat;
@@ -28964,7 +29008,7 @@ function ocPartenairesHtml(){
   html += '<div style="margin:18px 0 4px;display:flex;align-items:center;gap:10px;flex-wrap:wrap"><span style="font-weight:700;font-size:13px;color:#555">⚪ Coopératives sans camion chez un partenaire ('+sans.length+')</span>'
     + '<button class="btn-ghost btn-compact" onclick="ocPartenaireOuvrir(\'__sans\')">'+(ouvS ? 'Masquer' : 'Afficher')+'</button></div>';
   if (ouvS) html += '<div class="hint" style="margin:0 0 12px;line-height:1.9">'+(sans.length ? sans.map(c=>'<span style="display:inline-block;margin-right:12px">'+esc(c.nom)+'</span>').join('') : 'Aucune : toutes les coopératives sont rattachées à un partenaire.')+'</div>';
-  html += '<div class="qt-suite"><div><b>Étape suivante : tracer</b><div class="hint" style="margin-top:2px">'+(nATr>0 ? nATr+' connaissement'+(nATr>1?'s restent':' reste')+' à tracer chez les partenaires que nous traçons.' : 'Rien à tracer pour le moment.')+'</div></div><button class="btn btn-primary" onclick="ocEtapeAller(2)">Passer à l\'étape 2 →</button></div>';
+  if (state.tab!=='reseau') html += '<div class="qt-suite"><div><b>Étape suivante : tracer</b><div class="hint" style="margin-top:2px">'+(nATr>0 ? nATr+' connaissement'+(nATr>1?'s restent':' reste')+' à tracer chez les partenaires que nous traçons.' : 'Rien à tracer pour le moment.')+'</div></div><button class="btn btn-primary" onclick="ocEtapeAller(2)">Passer à l\'étape 2 →</button></div>';
   return html;
 }
 function ocAwahusSite(a){ const s = sachSiteDe(a.usine_dechargement); return !!s && (/awahus/i.test(s.traitant||'') || String(s.code||'').toUpperCase()==='US34'); }
