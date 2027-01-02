@@ -6534,7 +6534,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2027-01-02-1900';
+const APP_VERSION = '2027-01-02-1930';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -27542,9 +27542,32 @@ function ttEngLignesSiVide(F){
   if (!F) return;
   ttPeriodes(F.campagne_id).forEach(p=>{ if (!F.engagements.some(e=>e.campagne_id===F.campagne_id && e.periode===p)) F.engagements.push({ campagne_id:F.campagne_id, periode:p, type:'RA', volume_t:'' }); });
 }
+// Une ligne = une coopérative affiliée : son statut de validation + ce que le traitant a fourni (certification, contact). Une coopérative inconnue d'ORIGEN (nouvelle:true) est créée à « Enregistrer ».
+const TT_CERTIFS = [['RA','Rainforest Alliance'],['Fairtrade','Fairtrade'],['Cocoa Horizon','Cocoa Horizons'],['Ordinaire','Ordinaire (non certifiée)']];
+function ttCertDepuisCoop(c){
+  if (!c) return '';
+  const t = qcNormaliserTexte((c.certifications||'')+' '+(c.statut||''));
+  if (/rainforest|^ra\b/.test(t) && /certifi/.test(t) && !/non certifi/.test(t)) return 'RA';
+  if (/fairtrade/.test(t) && !/non certifi/.test(t)) return 'Fairtrade';
+  if (/cocoa horizon/.test(t) && !/non certifi/.test(t)) return 'Cocoa Horizon';
+  if (/non certifi/.test(t)) return 'Ordinaire';
+  return '';
+}
+function ttCertVersChamps(code){
+  if (code==='RA') return { statut:'Certifiée', certifications:'Rainforest Alliance' };
+  if (code==='Fairtrade') return { statut:'Certifiée', certifications:'Fairtrade' };
+  if (code==='Cocoa Horizon') return { statut:'Certifiée', certifications:'Cocoa Horizon' };
+  if (code==='Ordinaire') return { statut:'Non certifiée', certifications:'' };
+  return {};
+}
+function ttCertDepuisTexte(txt){ const t = qcNormaliserTexte(txt); if (!t) return ''; if (/^ordinaire|non certifi|^aucune?$|^non$/.test(t)) return 'Ordinaire'; const c = typeCacaoDepuisTexte(txt); return c || null; }
+function ttLigneCoop(c, statut, statutBase){
+  const cert = ttCertDepuisCoop(c), tel = c.contact_contact||'', email = c.email1||c.contact_email||'', nom = c.contact_nom||'';
+  return { coop_id:c.id, nom:c.nom, nouvelle:false, statut, statutBase, valide_le:'', certification:cert, contact_nom:nom, contact_tel:tel, email, init:{ certification:cert, contact_nom:nom, contact_tel:tel, email } };
+}
 function ttOuvrir(cle){
   const nom = cle||'';
-  const lignes = (state.traitantCoops||[]).filter(r=>r.traitant===nom).map(r=>{ const st = r.statut==='a_valider' ? 'a_valider' : 'validee'; return { coop_id:r.cooperative_id, statut:st, statutBase:st, valide_le:r.valide_le||'' }; });
+  const lignes = (state.traitantCoops||[]).filter(r=>r.traitant===nom).map(r=>{ const st = r.statut==='a_valider' ? 'a_valider' : 'validee'; const c = coopById(r.cooperative_id); const l = c ? ttLigneCoop(c, st, st) : { coop_id:r.cooperative_id, nom:String(r.cooperative_id), nouvelle:false, statut:st, statutBase:st, certification:'', contact_nom:'', contact_tel:'', email:'', init:{ certification:'', contact_nom:'', contact_tel:'', email:'' } }; l.valide_le = r.valide_le||''; return l; });
   const engagements = (state.traitantEngagements||[]).filter(e=>e.traitant===nom).map(e=>({ id:e.id, campagne_id:e.campagne_id||'', periode:e.periode||'', type:e.type_cacao||'', volume_t: Number(e.volume_kg)>0 ? Number(e.volume_kg)/1000 : '' }));
   const usines = (state.sitesUsinage||[]).filter(s=>s.actif!==false && nom && ocPartenaireCle(s)===nom).map(s=>({ code:s.code, nom:s.nom, ville:s.ville||'', base:true, rattache: !!s.traitant }));
   const g = nom ? ocPartenairesGroupes().find(x=>x.cle===nom) : null;
@@ -27559,6 +27582,59 @@ function ttEngSet(i, k, v){ const F = state.ttFiche; if (!F || !F.engagements[i]
 function ttEngAjouter(){ const F = state.ttFiche; if (!F) return; F.engagements.push({ campagne_id:F.campagne_id, periode:(ttPeriodes(F.campagne_id)[0]||''), type:'RA', volume_t:'' }); render(); }
 function ttEngRetirer(i){ const F = state.ttFiche; if (!F || !F.engagements[i]) return; const e = F.engagements[i]; if (e.id) F.engRetirees.push(e.id); F.engagements.splice(i,1); render(); }
 function ttCoopRetirer(i){ const F = state.ttFiche; if (!F) return; F.lignes.splice(i,1); render(); }
+// ---- Formulaire d'enregistrement d'une coopérative validée : lien personnel (fiche.html) + pièces qui reviennent dans ORIGEN ----
+// Pièces demandées : certificat (si certifiée), registre de commerce, attestation d'agrément, BIC, procuration des mandataires (servent au paiement par tranche).
+const TT_FORM_DOCS = ['Certificat','Registre de commerce',"Attestation d'agrément",'BIC (si disponible)','Procuration pour les personnes mandataires (procuration de justice)'];
+function ttFormDocsDe(coopId){ const c = coopById(coopId); return TT_FORM_DOCS.filter(d=>d!=='Certificat' || (c && (c.statut==='Certifiée' || ttCertDepuisCoop(c)==='RA' || ttCertDepuisCoop(c)==='Fairtrade' || ttCertDepuisCoop(c)==='Cocoa Horizon'))); }
+function ttFormEtat(coopId){
+  const docs = ttFormDocsDe(coopId), recus = (state.docCheck||[]).filter(d=>d.cooperative_id===coopId && d.disponible && d.fichier_path && docs.includes(d.doc));
+  return { total:docs.length, recus:new Set(recus.map(d=>d.doc)).size };
+}
+function ttFormMessage(c, url, docs){
+  return "Bonjour,\n\nVotre coopérative "+c.nom+" est retenue pour livrer du cacao. Avant les premiers déchargements, merci de remplir sa fiche d'enregistrement et d'y joindre les pièces demandées ("+docs.map(intituleDoc).join(', ')+") via ce lien (aucun compte à créer ; vous pouvez corriger les informations déjà remplies) :\n"+url+"\n\nCordialement,\nECORIGINE";
+}
+async function ttFormulaire(i){
+  const F = state.ttFiche; if (!F || !F.lignes[i]) return; const l = F.lignes[i], c = coopById(l.coop_id);
+  if (!c){ showToast('Enregistrez d\'abord la fiche.'); return; }
+  const { data: ex, error: e1 } = await supabaseClient.from('fiche_liens').select('token, cooperative_id, expire_le, actif').eq('cooperative_id', c.id).eq('actif', true);
+  if (e1){ showToast('Lecture du lien impossible : '+e1.message, 'error'); return; }
+  let token = ((ex||[]).find(r=>new Date(r.expire_le).getTime() > Date.now()+7*86400000)||{}).token;
+  if (!token){
+    const a = new Uint8Array(24); crypto.getRandomValues(a); token = Array.from(a).map(x=>x.toString(16).padStart(2,'0')).join('');
+    const { error } = await supabaseClient.from('fiche_liens').insert({ token, client:'', libelle:'Fiche '+c.nom, cooperative_id:c.id });
+    if (error){ showToast('Lien non créé : '+error.message, 'error'); return; }
+  }
+  F.liens = F.liens || {}; F.liens[c.id] = token; render();
+  showToast('Lien prêt pour '+c.nom+'.', 'success');
+}
+function ttFormLienHtml(i){
+  const F = state.ttFiche, l = F.lignes[i], token = F.liens[l.coop_id], url = ctrLienUrl(token), c = coopById(l.coop_id);
+  const mail = (l.email||c&&c.email1||'').trim(), msg = ttFormMessage(c, url, ttFormDocsDe(c.id));
+  return '<div style="margin-top:6px;padding:8px;border:1px solid var(--line,#ddd);border-radius:6px;font-size:12px"><div style="word-break:break-all;margin-bottom:6px">'+esc(url)+'</div>'
+    + '<div style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn btn-compact" onclick="ttFormCopier('+i+',\'lien\')">Copier le lien</button><button class="btn btn-compact" onclick="ttFormCopier('+i+',\'message\')">Copier le message</button>'
+    + (mail ? '<a class="btn btn-compact" href="mailto:'+esc(mail)+'?subject='+encodeURIComponent('Fiche d\'enregistrement — '+c.nom)+'&body='+encodeURIComponent(msg)+'">Ouvrir un e-mail</a>' : '')+'</div>'
+    + '<div class="hint" style="margin:6px 0 0">Rien n\'est envoyé par ORIGEN : vous envoyez le message vous-même.</div></div>';
+}
+function ttFormCopier(i, quoi){
+  const F = state.ttFiche, l = F && F.lignes[i]; if (!l || !F.liens || !F.liens[l.coop_id]) return;
+  const c = coopById(l.coop_id), url = ctrLienUrl(F.liens[l.coop_id]);
+  const texte = quoi==='lien' ? url : ttFormMessage(c, url, ttFormDocsDe(c.id));
+  navigator.clipboard.writeText(texte).then(()=>showToast((quoi==='lien'?'Lien copié':'Message copié')+' — '+c.nom+'.','success')).catch(()=>showToast('Copie impossible : sélectionnez le texte et copiez-le (Ctrl+C).'));
+}
+function ttPiecesVoir(i){ const F = state.ttFiche; if (!F) return; F.piecesOuvert = F.piecesOuvert===i ? null : i; render(); }
+function ttPiecesHtml(coopId){
+  const docs = ttFormDocsDe(coopId), L = (state.docCheck||[]).filter(d=>d.cooperative_id===coopId && d.disponible && d.fichier_path);
+  return '<div style="margin-top:6px;font-size:12px"><table class="tbl-fiches" style="width:100%"><thead><tr><th>Pièce</th><th>Reçue le</th><th></th></tr></thead><tbody>'
+    + docs.map(d=>{ const r = L.find(x=>x.doc===d); return '<tr><td>'+esc(intituleDoc(d))+'</td><td>'+(r ? esc(String(r.soumis_le||'').slice(0,10)||'reçue') : '<span class="badge warn">manquante</span>')+'</td><td style="text-align:right">'+(r ? '<button class="btn-ghost btn-compact" onclick="ttPieceOuvrir(\''+escJs(r.id)+'\')">Ouvrir</button>' : '')+'</td></tr>'; }).join('')+'</tbody></table>'
+    + '<div class="hint" style="margin:6px 0 0">Ouvrez chaque pièce pour vérifier sa date de validité, puis validez la coopérative.</div></div>';
+}
+async function ttPieceOuvrir(id){
+  const r = (state.docCheck||[]).find(d=>d.id===id); if (!r || !r.fichier_path){ showToast('Fichier introuvable.'); return; }
+  const { data, error } = await supabaseClient.storage.from('documents-coop').createSignedUrl(r.fichier_path, 600);
+  if (error || !data){ showToast('Fichier introuvable.'); return; }
+  window.open(data.signedUrl, '_blank', 'noopener');
+}
+function ttLigneSet(i, k, v){ const F = state.ttFiche; if (F && F.lignes[i]) F.lignes[i][k] = v; }
 function ttCoopValider(i, oui){ const F = state.ttFiche; if (!F || !F.lignes[i]) return; F.lignes[i].statut = oui ? 'validee' : 'a_valider'; F.lignes[i].valide_le = oui ? ttAujourdhui() : ''; render(); }
 function ttCoopToutValider(){ const F = state.ttFiche; if (!F) return; F.lignes.forEach(l=>{ if (l.statut!=='validee'){ l.statut = 'validee'; l.valide_le = ttAujourdhui(); } }); render(); }
 function ttCoopRecherche(q){
@@ -27566,11 +27642,21 @@ function ttCoopRecherche(q){
   const n = qcNormaliserTexte(q); if (n.length<2){ el.innerHTML = ''; return; }
   const dedans = new Set(F.lignes.map(l=>String(l.coop_id)));
   const res = (state.cooperatives||[]).filter(c=>!dedans.has(String(c.id)) && qcNormaliserTexte(c.nom+' '+(c.ccc_num||'')).includes(n)).slice(0,12);
-  el.innerHTML = res.length ? res.map(c=>'<button type="button" class="btn btn-compact" onclick="ttCoopAjouter(\''+escJs(c.id)+'\')">+ '+esc(c.nom)+'</button>').join('') : '<span class="hint" style="margin:0">Aucune coopérative trouvée.</span>';
+  el.innerHTML = res.length ? res.map(c=>'<button type="button" class="btn btn-compact" onclick="ttCoopAjouter(\''+escJs(c.id)+'\')">+ '+esc(c.nom)+'</button>').join('') : '<span class="hint" style="margin:0">Aucune coopérative trouvée : utilisez « Nouvelle coopérative ».</span>';
+}
+// Coopérative qui n'existe pas encore dans ORIGEN : ajoutée à la fiche, créée dans la base à « Enregistrer ».
+function ttCoopNouvelle(){
+  const F = state.ttFiche, q = document.getElementById('tt-coop-q'); if (!F) return;
+  const nom = String(q ? q.value : '').replace(/\s+/g,' ').trim();
+  if (nom.length<3){ showToast('Tapez d\'abord le nom de la coopérative dans la zone de recherche.'); return; }
+  const ex = carteCoopParNom(nom); if (ex){ ttCoopAjouter(ex.id); return; }
+  if (F.lignes.some(l=>qcNormaliserTexte(l.nom)===qcNormaliserTexte(nom))){ showToast('Cette coopérative est déjà dans la liste.'); return; }
+  F.lignes.push({ coop_id:'nouv_'+Date.now().toString(36), nom, nouvelle:true, statut:'a_valider', statutBase:null, valide_le:'', certification:'', contact_nom:'', contact_tel:'', email:'', init:{ certification:'', contact_nom:'', contact_tel:'', email:'' } }); render();
 }
 function ttCoopAjouter(id){
   const F = state.ttFiche; if (!F || F.lignes.some(l=>String(l.coop_id)===String(id))) return;
-  F.lignes.push({ coop_id:id, statut:'a_valider', statutBase:null, valide_le:'' }); render();
+  const c = coopById(id); if (!c) return;
+  F.lignes.push(ttLigneCoop(c, 'a_valider', null)); render();
 }
 function ttUsineAjouter(sel){
   const F = state.ttFiche; const code = sel.value; sel.value = ''; if (!F || !code) return;
@@ -27625,7 +27711,34 @@ async function ttEnregistrer(){
     const sites = (state.sitesUsinage||[]).filter(s=>s.actif!==false && ocPartenaireCle(s)===nom && s.trace_par!==F.mode);
     if (sites.length){ const { error } = await supabaseClient.from('sites_usinage').update({ trace_par:F.mode }).in('code', sites.map(s=>s.code)); if (error) throw error; sites.forEach(s=>{ s.trace_par = F.mode; }); }
     if (F.mode==='nous'){
-      // 2) Coopératives affiliées (et leur validation)
+      // 2) Coopératives : nouvelles (créées), contacts et certification fournis par le traitant (jamais d'effacement : seul ce qui est renseigné et modifié est écrit)
+      for (const l of F.lignes){
+        const champsContact = { contact_nom:(l.contact_nom||'').trim(), contact_contact:(l.contact_tel||'').trim(), contact_email:(l.email||'').trim().toLowerCase(), email1:(l.email||'').trim().toLowerCase() };
+        const cert = ttCertVersChamps(l.certification);
+        if (l.nouvelle){
+          const ex = carteCoopParNom(l.nom);
+          if (ex){ l.coop_id = ex.id; l.nouvelle = false; }
+          else {
+            const ligne = Object.assign({ id:genId('coop'), nom:l.nom, nom_complet:l.nom, ccc_num:null, type:'cooperative', statut:'Non certifiée', certifications:'', fiche_a_completer:true, trace_par_ecorigine:true, geree_sans_compte:true, diligence_externe:false, verifiee:false, a_classer:false }, cert);
+            Object.keys(champsContact).forEach(k=>{ if (champsContact[k]) ligne[k] = champsContact[k]; });
+            const ins = await supabaseClient.from('cooperatives').insert(ligne).select().single(); if (ins.error) throw ins.error;
+            state.cooperatives = (state.cooperatives||[]).concat([ins.data || ligne]);
+            l.coop_id = ligne.id; l.nouvelle = false; l.init = { certification:l.certification, contact_nom:l.contact_nom, contact_tel:l.contact_tel, email:l.email };
+            continue;
+          }
+        }
+        const patch = {}, ini = l.init || {};
+        if (l.certification && l.certification!==ini.certification) Object.assign(patch, cert);
+        if ((l.contact_nom||'').trim() && l.contact_nom!==ini.contact_nom) patch.contact_nom = champsContact.contact_nom;
+        if ((l.contact_tel||'').trim() && l.contact_tel!==ini.contact_tel) patch.contact_contact = champsContact.contact_contact;
+        if ((l.email||'').trim() && l.email!==ini.email){ patch.contact_email = champsContact.contact_email; patch.email1 = champsContact.email1; }
+        if (Object.keys(patch).length){
+          const { error } = await supabaseClient.from('cooperatives').update(patch).eq('id', l.coop_id); if (error) throw error;
+          const c = coopById(l.coop_id); if (c) Object.assign(c, patch);
+          l.init = { certification:l.certification, contact_nom:l.contact_nom, contact_tel:l.contact_tel, email:l.email };
+        }
+      }
+      // 2 bis) Coopératives affiliées (et leur validation)
       const avant = (state.traitantCoops||[]).filter(r=>r.traitant===nom), avantIds = new Set(avant.map(r=>r.cooperative_id));
       const voulus = new Set(F.lignes.map(l=>String(l.coop_id)));
       const aRetirer = avant.filter(r=>!voulus.has(String(r.cooperative_id))).map(r=>r.cooperative_id);
@@ -27673,7 +27786,7 @@ async function ttModeleTelecharger(){
   const coops = (state.cooperatives||[]).map(c=>c.nom).filter(Boolean).sort((a,b)=>a.localeCompare(b,'fr'));
   const camp = (state.campagnes||[]).find(c=>c.id===(F&&F.campagne_id));
   const S1 = wb.addWorksheet('Traitant', { properties:{ defaultRowHeight:22 } });
-  qcBandeauTitre(S1, 3, 'FICHE TRAITANT — modèle à remplir', 'Remplissez les cellules blanches des feuilles Traitant, Engagements, Usines et Coopératives. Supprimez les lignes d\'exemple en gris. Ce que vous ne connaissez pas peut rester vide.');
+  qcBandeauTitre(S1, 3, 'FICHE TRAITANT — modèle à remplir', 'Remplissez les cellules blanches des feuilles Traitant, Engagements, Usines et Coopératives (le nom du traitant est déjà écrit dans la feuille Coopératives). Supprimez les lignes d\'exemple en gris. Ce que vous ne connaissez pas peut rester vide.');
   entete(S1, 4, ['Information','À remplir','Aide']);
   [['Nom du traitant *', F && !F.nouveau ? F.traitant : (F&&F.nom)||'', 'Obligatoire.'], ['Campagne', camp ? camp.nom : '', 'Campagne des volumes engagés.']].forEach(([a,b,c],i)=>{
     const r = 5+i; const x = S1.getCell(r,1); x.value = a; qcStyleCellule(x, { fill:QC_XL.accentSoft, gras:true }); const y = S1.getCell(r,2); if (b) y.value = b; saisie(y);
@@ -27694,11 +27807,14 @@ async function ttModeleTelecharger(){
   entete(S2, 4, ['Nom de l\'usine *','Code de l\'usine *','Port (Abidjan ou San-Pédro)']); S2.columns = [{ width:36 }, { width:18 }, { width:28 }];
   for (let k=0; k<20; k++){ for (let i=0; i<3; i++){ const c = S2.getCell(5+k,i+1); if (k===0){ c.value = ['EXEMPLE — à effacer','US00','San-Pédro'][i]; qcStyleCellule(c, { fill:QC_XL.gris, italique:true, couleur:QC_XL.grisTxt }); } else saisie(c); } liste(S2.getCell(5+k,3), '"'+UX_PORTS.join(',')+'"'); }
   const S3 = wb.addWorksheet('Coopératives', { views:[{ state:'frozen', ySplit:4 }] });
-  qcBandeauTitre(S3, 1, 'COOPÉRATIVES AFFILIÉES', 'Une ligne par coopérative (nom à choisir dans la liste). Elles arrivent « à valider » dans ORIGEN : vous les validez ensuite une à une.');
-  entete(S3, 4, ['Coopérative *']); S3.columns = [{ width:56 }];
+  qcBandeauTitre(S3, 6, 'COOPÉRATIVES AFFILIÉES', 'Une ligne par coopérative : le traitant, la coopérative, son type de certification et sa personne contact. Le téléphone et l\'e-mail servent à lui envoyer son formulaire d\'enregistrement. Elles arrivent « à valider » dans ORIGEN.');
+  entete(S3, 4, ['Traitant *','Coopérative *','Type de certification','Personne contact','Téléphone du contact','E-mail de la coopérative']); S3.columns = [{ width:26 }, { width:44 }, { width:26 }, { width:30 }, { width:22 }, { width:34 }];
+  const nomTr = F && !F.nouveau ? F.traitant : ((F&&F.nom)||'');
   for (let k=0; k<300; k++){
-    const r = 5+k, c = S3.getCell(r,1); if (k===0){ c.value = 'EXEMPLE — à effacer'; qcStyleCellule(c, { fill:QC_XL.gris, italique:true, couleur:QC_XL.grisTxt }); } else saisie(c);
-    if (coops.length) liste(c, 'Listes!$C$2:$C$'+(coops.length+1), 'Ce nom n\'est pas dans la liste d\'ORIGEN : il ne pourra pas être repris.');
+    const r = 5+k;
+    for (let i=0; i<6; i++){ const c = S3.getCell(r,i+1); if (k===0){ c.value = ['EXEMPLE — à effacer','NOM DE LA COOPÉRATIVE','Rainforest Alliance','Prénom Nom','+000 00 00 00 00','contact@exemple.com'][i]; qcStyleCellule(c, { fill:QC_XL.gris, italique:true, couleur:QC_XL.grisTxt }); } else { if (i===0 && nomTr) c.value = nomTr; saisie(c); } }
+    if (coops.length) liste(S3.getCell(r,2), 'Listes!$C$2:$C$'+(coops.length+1), 'Ce nom n\'est pas dans ORIGEN : la coopérative sera créée à l\'enregistrement de la fiche.');
+    liste(S3.getCell(r,3), '"'+TT_CERTIFS.map(x=>x[1]).join(',')+'"');
   }
   const L = wb.addWorksheet('Listes', { state:'hidden' });
   L.getCell('A1').value = 'Campagnes'; L.getCell('B1').value = 'Périodes'; L.getCell('C1').value = 'Coopératives';
@@ -27724,6 +27840,7 @@ function ttModeleAppliquerAuFormulaire(wb, nomFichier){
   if (F.nouveau && nomF) F.nom = nomF;
   if (campF){ const c = (state.campagnes||[]).find(x=>qcNormaliserTexte(x.nom)===qcNormaliserTexte(campF)); if (c){ F.campagne_id = c.id; F.engagements = F.engagements.filter(e=>e.id || Number(e.volume_t)>0 || e.campagne_id!==c.id); } else avert.push('Campagne « '+campF+' » inconnue : celle de la fiche est gardée.'); }
   ttEngLignesSiVide(F);
+  if (F.nouveau && !F.nom && sc){ const li0 = sc.findIndex(r=>qcNormaliserTexte(r[0]).startsWith('traitant') && qcNormaliserTexte(r[1]).startsWith('cooperative')); const v = li0>=0 ? sc.slice(li0+1).map(r=>txt(r[0])).find(x=>x && !/^exemple/i.test(x)) : ''; if (v) F.nom = v; }
   const nom = F.nouveau ? F.nom : F.traitant, periodes = ttPeriodes(F.campagne_id);
   let nbU = 0, nbC = 0, nbE = 0;
   if (se){
@@ -27758,14 +27875,26 @@ function ttModeleAppliquerAuFormulaire(wb, nomFichier){
     }
   }
   if (sc){
-    const li = sc.findIndex(r=>/^cooperative\b/.test(qcNormaliserTexte(r[0])));
+    const li = sc.findIndex(r=>qcNormaliserTexte(r[0]).startsWith('traitant') && qcNormaliserTexte(r[1]).startsWith('cooperative'));
     for (let i=(li<0?0:li+1); i<sc.length; i++){
-      const r = sc[i]; const cn = txt(r[0]); if (!cn || /^exemple/i.test(cn)) continue;
+      const r = sc[i]; const cn = txt(r[1]); if (!cn || /^exemple/i.test(txt(r[0])) || /^exemple/i.test(cn)) continue;
+      const tr = txt(r[0]);
+      if (tr && nom && qcNormaliserTexte(tr)!==qcNormaliserTexte(nom)){ avert.push('Coopérative « '+cn+' » : le traitant indiqué est « '+tr+' » et non « '+nom+' » : ignorée.'); continue; }
       const n = qcNormaliserTexte(cn), tous = state.cooperatives||[];
-      let co = tous.find(c=>qcNormaliserTexte(c.nom)===n);
-      if (!co){ const p = tous.filter(c=>qcNormaliserTexte(c.nom).includes(n)||n.includes(qcNormaliserTexte(c.nom))); if (p.length===1) co = p[0]; }
-      if (!co){ avert.push('Coopérative « '+cn+' » : nom absent d\'ORIGEN, ignorée.'); continue; }
-      if (!F.lignes.some(x=>String(x.coop_id)===String(co.id))){ F.lignes.push({ coop_id:co.id, statut:'a_valider', statutBase:null, valide_le:'' }); nbC++; }
+      let co = tous.find(c=>qcNormaliserTexte(c.nom)===n || qcNormaliserTexte(c.nom_complet)===n);
+      if (!co){ const p = tous.filter(c=>qcNormaliserTexte(c.nom)===n.replace(/^(scoops|coop ca|coopca)\s+/,'')); if (p.length===1) co = p[0]; }
+      let cert = ''; if (txt(r[2])){ cert = ttCertDepuisTexte(r[2]); if (cert===null){ avert.push('Coopérative « '+cn+' » : certification « '+txt(r[2])+' » non reconnue (ignorée).'); cert = ''; } }
+      let l = co ? F.lignes.find(x=>String(x.coop_id)===String(co.id)) : F.lignes.find(x=>qcNormaliserTexte(x.nom)===n);
+      if (!l){
+        if (co) l = ttLigneCoop(co, 'a_valider', null);
+        else l = { coop_id:'nouv_'+Date.now().toString(36)+i, nom:cn, nouvelle:true, statut:'a_valider', statutBase:null, valide_le:'', certification:'', contact_nom:'', contact_tel:'', email:'', init:{ certification:'', contact_nom:'', contact_tel:'', email:'' } };
+        F.lignes.push(l); nbC++;
+        if (!co) avert.push('Coopérative « '+cn+' » : absente d\'ORIGEN, elle sera créée à l\'enregistrement.');
+      }
+      if (cert) l.certification = cert;
+      if (txt(r[3])) l.contact_nom = txt(r[3]);
+      if (txt(r[4])) l.contact_tel = txt(r[4]);
+      if (txt(r[5])){ const em = txt(r[5]).toLowerCase(); if (/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(em)) l.email = em; else avert.push('Coopérative « '+cn+' » : e-mail « '+txt(r[5])+' » invalide (ignoré).'); }
     }
   }
   F.avert = avert; F.importResultat = { fichier:nomFichier, usines:nbU, coops:nbC, engagements:nbE };
@@ -27816,14 +27945,28 @@ function ttFicheHtml(){
       : '<div class="hint">Aucune usine rattachée à ce traitant.</div>')
     + '<div style="margin-top:10px"><select onchange="ttUsineAjouter(this)"><option value="">+ Ajouter une usine…</option>'+sansTraitant.map(s=>'<option value="'+esc(s.code)+'">'+esc(s.nom)+' ('+esc(s.code)+')</option>').join('')+'<option value="__nouvelle">Nouvelle usine (nom, code, port)…</option></select></div>'+(F.usineNouv ? usineNouvFormHtml(F.usineNouv,'ttUsineNouv') : ''));
   const nbVal = F.lignes.filter(l=>l.statut==='validee').length, nbAVal = F.lignes.length - nbVal;
-  const lignes = F.lignes.map((l,i)=>{ const c = coopById(l.coop_id); const ok = l.statut==='validee'; return '<tr><td>'+esc(c?c.nom:String(l.coop_id))+'</td>'
-    + '<td>'+(ok ? '<span class="badge ok">validée</span>'+(l.valide_le?' <span class="hint" style="margin:0">le '+esc(String(l.valide_le).slice(0,10))+'</span>':'') : '<span class="badge warn">à valider</span>')+'</td>'
-    + '<td style="text-align:right">'+(ok ? '<button class="btn-ghost btn-compact" onclick="ttCoopValider('+i+',false)">Remettre à valider</button>' : '<button class="btn btn-compact btn-primary" onclick="ttCoopValider('+i+',true)">Valider</button>')
-    + ' <button class="btn-ghost btn-compact" onclick="ttCoopRetirer('+i+')" title="Retirer">✕</button></td></tr>'; }).join('');
-  html += bloc('Coopératives affiliées', 'Les coopératives que le traitant nous remet. Quand vous validez une coopérative, elle peut commencer à livrer.',
-    '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px"><input type="search" placeholder="Rechercher une coopérative à ajouter…" oninput="ttCoopRecherche(this.value)" style="flex:1;min-width:220px;max-width:420px"></div>'
+  const inp = (i,k,v,ph,w)=>'<input type="text" value="'+esc(v||'')+'" placeholder="'+ph+'" oninput="ttLigneSet('+i+',\''+k+'\',this.value)" style="width:'+w+';max-width:100%;box-sizing:border-box;margin:0 4px 4px 0">';
+  const lignes = F.lignes.map((l,i)=>{
+    const ok = l.statut==='validee', existe = !l.nouvelle && coopById(l.coop_id);
+    const etat = existe ? ttFormEtat(l.coop_id) : null;
+    const certSel = '<select onchange="ttLigneSet('+i+',\'certification\',this.value)" style="max-width:100%"><option value="">— à préciser —</option>'+TT_CERTIFS.map(x=>'<option value="'+esc(x[0])+'"'+(l.certification===x[0]?' selected':'')+'>'+esc(x[1])+'</option>').join('')+'</select>';
+    let act = ok ? '<button class="btn-ghost btn-compact" onclick="ttCoopValider('+i+',false)">Remettre à valider</button>' : '<button class="btn btn-compact btn-primary" onclick="ttCoopValider('+i+',true)">Valider</button>';
+    let form = '';
+    if (ok && existe){
+      form = '<div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;align-items:center"><button class="btn btn-compact" onclick="ttFormulaire('+i+')">Formulaire d\'enregistrement</button>'
+        + '<span class="badge '+(etat.recus>=etat.total?'ok':(etat.recus?'warn':'info'))+'">'+etat.recus+'/'+etat.total+' pièces reçues</span>'
+        + (etat.recus ? '<button class="btn-ghost btn-compact" onclick="ttPiecesVoir('+i+')">'+(F.piecesOuvert===i?'Masquer':'Voir')+' les pièces</button>' : '')+'</div>';
+    } else if (ok && l.nouvelle){ form = '<div class="hint" style="margin:6px 0 0">Enregistrez d\'abord la fiche pour envoyer le formulaire.</div>'; }
+    const liens = F.liens && F.liens[l.coop_id] ? ttFormLienHtml(i) : '';
+    const pieces = F.piecesOuvert===i ? ttPiecesHtml(l.coop_id) : '';
+    return '<tr style="vertical-align:top"><td style="min-width:150px"><b>'+esc(l.nom)+'</b>'+(l.nouvelle?' <span class="badge ok">nouvelle</span>':'')+'<div style="margin-top:4px">'+(ok ? '<span class="badge ok">validée</span>'+(l.valide_le?' <span class="hint" style="margin:0">le '+esc(String(l.valide_le).slice(0,10))+'</span>':'') : '<span class="badge warn">à valider</span>')+'</div></td>'
+      + '<td style="min-width:150px">'+certSel+'</td>'
+      + '<td style="min-width:240px">'+inp(i,'contact_nom',l.contact_nom,'Personne contact','48%')+inp(i,'contact_tel',l.contact_tel,'Téléphone','46%')+inp(i,'email',l.email,'E-mail de la coopérative','96%')+form+liens+pieces+'</td>'
+      + '<td style="text-align:right;white-space:nowrap">'+act+' <button class="btn-ghost btn-compact" onclick="ttCoopRetirer('+i+')" title="Retirer">✕</button></td></tr>'; }).join('');
+  html += bloc('Coopératives affiliées', 'Les coopératives que le traitant nous remet (nom, certification, contact). Quand vous validez une coopérative, vous lui envoyez son formulaire d\'enregistrement ; elle peut commencer à livrer.',
+    '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px"><input id="tt-coop-q" type="search" placeholder="Rechercher une coopérative à ajouter…" oninput="ttCoopRecherche(this.value)" style="flex:1;min-width:220px;max-width:420px"><button class="btn btn-compact" onclick="ttCoopNouvelle()" title="Tapez son nom dans la zone de recherche puis cliquez ici">Nouvelle coopérative</button></div>'
     + '<div id="tt-coop-res" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px"></div>'
-    + (F.lignes.length ? '<table class="tbl-fiches" style="width:100%"><thead><tr><th>Coopérative</th><th>Statut</th><th></th></tr></thead><tbody>'+lignes+'</tbody></table>'
+    + (F.lignes.length ? '<table class="tbl-fiches" style="width:100%"><thead><tr><th>Coopérative</th><th>Certification</th><th>Contact et formulaire</th><th></th></tr></thead><tbody>'+lignes+'</tbody></table>'
       + '<div style="margin-top:10px;font-size:13px;display:flex;gap:10px;align-items:center;flex-wrap:wrap"><b>'+F.lignes.length+' coopérative'+(F.lignes.length>1?'s':'')+' · '+nbVal+' validée'+(nbVal>1?'s':'')+'</b>'+(nbAVal?' <span class="badge warn">'+nbAVal+' à valider</span> <button class="btn btn-compact" onclick="ttCoopToutValider()">Tout valider</button>':'')+'</div>'
       : '<div class="hint">Aucune coopérative affiliée à ce traitant.</div>'));
   return html + '</div>';
