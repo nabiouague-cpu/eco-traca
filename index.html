@@ -6540,7 +6540,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2027-01-03-0040';
+const APP_VERSION = '2027-01-03-0100';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -17774,11 +17774,6 @@ async function ccDocumentationPdf(cid){
   let liste = c.fichier_path ? [{ nom:'Contrat '+(c.reference||''), path:c.fichier_path }] : [], man = [];
   facs.forEach(f=>{ liste = liste.concat(fcliListePiecesFacture(f)); man = man.concat(fcliManques(f)); });
   await fcliAssemblerPdf(liste, 'Documentation_contrat_'+assainirNomFichier(String(c.client||'')+'_'+String(c.reference||'sans-numero'))+'.pdf', man);
-}
-// Pieces d'un contrat : { ok, total } (le contrat compte une seule fois).
-function ccDocsNb(c){
-  const fs = fcliDuContrat(c.id), pc = c.fichier_path ? 1 : 0;
-  return fs.reduce((t,f)=>{ const n = fcliNbPieces(f); return { ok:t.ok+n.ok-pc, total:t.total+n.total-1 }; }, { ok:pc, total:1 });
 }
 function fcliDossierHtml(liste){
   if (!liste.length) return '';
@@ -30534,7 +30529,6 @@ const ORICERT_TABS = [
   { id:'partenaires', label:'Partenaires', icon:ICON_OC_PARTENAIRES },
   { id:'nc', label:'Non-<br>conformités', icon:ICON_OC_NC },
   { id:'documents', label:'Documents', icon:ICON_OC_DOCUMENTS },
-  { id:'doccontrats', label:'Documentation<br>contrats', icon:ICON_OC_DOCUMENTS },
   { id:'audits', label:'Audits', icon:ICON_OC_AUDITS },
   { id:'audit', label:'Préparation<br>d\'audit', icon:ICON_OC_AUDITS },
   { id:'formation', label:'Formation', icon:ICON_OC_FORMATION },
@@ -30555,7 +30549,7 @@ const ICON_OC_CALENDRIER = '<svg viewBox="0 0 24 24" fill="none" stroke="current
 const ORICERT_GROUPES = [
   { titre:'Pilotage',        items:[ ['portail','ICON_OC_PORTAIL','Tableau de bord'], ['calendrier','ICON_OC_CALENDRIER','Calendrier'] ] },
   { titre:'Conformité',      items:[ ['exigences','ICON_OC_EXIGENCES','Suivi des exigences'], ['nc','ICON_OC_NC','Non-conformités'], ['audits','ICON_OC_AUDITS','Audits'], ['audit','ICON_OC_AUDITS','Préparation d\'audit'] ] },
-  { titre:'Preuves',         items:[ ['certificat','ICON_OC_CERTIFICAT','Certificats'], ['documents','ICON_OC_DOCUMENTS','Documents'], ['doccontrats','ICON_OC_DOCUMENTS','Documentation contrats'], ['formation','ICON_OC_FORMATION','Formation'] ] },
+  { titre:'Preuves',         items:[ ['certificat','ICON_OC_CERTIFICAT','Certificats'], ['documents','ICON_OC_DOCUMENTS','Documents'], ['formation','ICON_OC_FORMATION','Formation'] ] },
   { titre:'Organisation',    items:[ ['donnees','ICON_OC_DONNEES','Données principales'], ['interlocuteurs','ICON_OC_INTERLOCUTEURS','Responsabilités'], ['partenaires','ICON_OC_PARTENAIRES','Partenaires'] ] },
   { titre:'Assistant',       items:[ ['assistant','ICON_OC_ASSISTANT','Assistant IA'] ] },
 ];
@@ -30724,7 +30718,6 @@ function renderOricert(){
   else if (tab==='partenaires') contenu = renderOcPartenaires();
   else if (tab==='nc') contenu = renderOcNonConformites();
   else if (tab==='documents') contenu = renderOcTableSimple('documents');
-  else if (tab==='doccontrats') contenu = renderOcDocsContrats();
   else if (tab==='audits') contenu = renderOcAudits();
   else if (tab==='audit') contenu = renderOcAudit();
   else if (tab==='formation') contenu = renderOcFormation();
@@ -33967,37 +33960,6 @@ document.addEventListener('keydown', function(e){
   if (e.key==='ArrowRight'){ ocAuditVoisin(1); } else if (e.key==='ArrowLeft'){ ocAuditVoisin(-1); }
 });
 function ocAuditChip(niv){ return '<span class="oa-chip '+niv+'">'+OC_AUDIT_LIBELLES[niv]+'</span>'; }
-// ---- Documentation contrats (ORICERT) : pour chaque contrat client, contrat + OT + BL + factures en un clic ----
-async function ocDocsContratsCharger(){
-  if (state.ocDocsContratsEtat) return; state.ocDocsContratsEtat = 'charge';
-  try{
-    const [cc, fc] = await Promise.all([ supabaseClient.from('contrats_clients').select('*').order('created_at', { ascending:false }), supabaseClient.from('factures_clients').select('*').order('date_facture', { ascending:false }) ]);
-    if (cc.error) throw cc.error; if (fc.error) throw fc.error;
-    state.contratsClients = cc.data||[]; state.facturesClients = fc.data||[]; state.ocDocsContratsEtat = 'ok';
-  }catch(e){ state.ocDocsContratsEtat = null; showToast('Échec du chargement des contrats : '+(e.message||e)); }
-  render();
-}
-function ocDocsContratsLignesHtml(){
-  const q = String(state.ocDocsContratsRecherche||'').toLowerCase().trim();
-  const liste = (state.contratsClients||[]).filter(c=>c.statut!=='annule').filter(c=>!q || (String(c.client||'')+' '+String(c.reference||'')).toLowerCase().indexOf(q)>=0)
-    .sort((a,b)=>(fcliDuContrat(b.id).length>0)-(fcliDuContrat(a.id).length>0) || String(a.client||'').localeCompare(String(b.client||'')) || String(a.reference||'').localeCompare(String(b.reference||'')));
-  if (!liste.length) return '<div class="hint">Aucun contrat'+(q?' ne correspond à la recherche':' enregistré')+'.</div>';
-  return '<table class="tbl-fiches tbl-dense" style="width:100%"><thead><tr><th>Client</th><th>Contrat</th><th class="num">Volume</th><th class="num">Facturé</th><th>Apurement</th><th>Pièces</th><th></th></tr></thead><tbody>'
-    + liste.map(c=>{
-      const e = fcliEtatContrat(c), n = ccDocsNb(c), nbf = fcliDuContrat(c.id).length;
-      const apu = e.apure ? '<b style="color:var(--ok)">Apuré</b> le '+esc(dateFr(c.apure_le)) : (!nbf ? '<span class="hint" style="margin:0">aucune facture</span>' : (e.reste>0.5 ? 'reste <b>'+esc(ccTonnesTxt(e.reste))+'</b>' : (e.reste<-0.5 ? '<span style="color:var(--warn)">dépasse de '+esc(ccTonnesTxt(-e.reste))+'</span>' : 'tout facturé')));
-      return '<tr><td><b>'+esc(c.client||'—')+'</b></td><td>'+esc(c.reference||'sans n°')+'</td><td class="num">'+(e.vol>0?esc(ccTonnesTxt(e.vol)):'—')+'</td><td class="num">'+(nbf?esc(ccTonnesTxt(e.fact)):'—')+'</td><td>'+apu+'</td>'
-        + '<td>'+n.ok+' / '+n.total+(nbf?' <span class="hint" style="margin:0">('+nbf+' facture'+(nbf>1?'s':'')+')</span>':'')+'</td>'
-        + '<td style="white-space:nowrap"><button class="btn btn-primary btn-compact" onclick="ccDocumentationPdf(\''+esc(c.id)+'\')"'+(n.ok>0?'':' disabled')+'>Télécharger (PDF)</button></td></tr>';
-    }).join('') + '</tbody></table>';
-}
-function ocDocsContratsRecherche(v){ state.ocDocsContratsRecherche = v; const z = document.getElementById('ocDocsContratsListe'); if (z) z.innerHTML = ocDocsContratsLignesHtml(); }
-function renderOcDocsContrats(){
-  if (!state.ocDocsContratsEtat) ocDocsContratsCharger();
-  return '<div class="panel-head"><h2>Documentation des contrats</h2><p>Pour chaque contrat client : le contrat, l\'OT, le BL et la facture, qui justifient l\'apurement du contrat. Un clic télécharge tout en un seul PDF. Les pièces s\'ajoutent dans ORIGEN (Partenaires &gt; Clients &gt; Factures).</p></div>'
-    + '<div style="margin:0 0 10px"><input type="search" placeholder="Rechercher un client ou un n° de contrat…" value="'+esc(state.ocDocsContratsRecherche||'')+'" oninput="ocDocsContratsRecherche(this.value)" style="width:100%;max-width:420px"></div>'
-    + '<div id="ocDocsContratsListe">'+(state.ocDocsContratsEtat==='ok' ? ocDocsContratsLignesHtml() : '<div class="hint">Chargement des contrats…</div>')+'</div>';
-}
 function renderOcAudit(){
   if (state.ocAuditCharge!==ocRef()) ocAuditCharger();
   if (state.ocAuditCode && ocAuditListe().some(r=>r.code===state.ocAuditCode)) return renderOcAuditDetail(state.ocAuditCode);
