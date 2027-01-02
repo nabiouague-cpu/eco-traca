@@ -6540,7 +6540,7 @@ function pickFieldContains(row, phrases){
 /* ============================================================
    Connexion Supabase (base de données partagée)
    ============================================================ */
-const APP_VERSION = '2027-01-03-0100';
+const APP_VERSION = '2027-01-03-0130';
 const SUPABASE_URL = 'https://sfjvtwzrnzjvyhfqxswm.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_P4v62H4iEYLyD5uE2PVQig_MY4AnL_Y';
 let supabaseClient = null;
@@ -12711,9 +12711,9 @@ function finEtatTraitantFeuilles(wb, d){
   ws.mergeCells('B'+r+':C'+r); ws.getCell('B'+r).value = viaTraitant ? 'Payable au traitant (hors prime RA, voir plus bas)' : 'Payable au traitant (hors prime RA et hors entrée usine — payée directement aux coopératives)'; ws.getCell('D'+r).value = { formula: viaTraitant ? ('D'+P.prix_entree_usine_fcfa_kg+'+D'+P.commission_traitant_fcfa_kg) : ('D'+P.commission_traitant_fcfa_kg) }; const rT = r; r++;
   ws.mergeCells('B'+r+':C'+r); ws.getCell('B'+r).value = 'Prix total (traitant + prestataire)'; ws.getCell('D'+r).value = { formula:'D'+rT+'+D'+P.frais_usinage_fcfa_kg+'+D'+P.frais_divers_fcfa_kg }; const rTot = r; r++;
   [rT, rTot].forEach(x=>['B','C','D'].forEach(l=>{ const q = ws.getCell(l+x); q.border = cadre; q.font = F({ bold:true }); q.fill = { type:'pattern', pattern:'solid', fgColor:{ argb:JAUNE } }; if (l==='D') q.numFmt = NB3; }));
-  // Vagues de paiement de 500 t (comme pour Bobby Vo) : une vague est close dès que le cumul des lots atteint 500 t (20 lots de ~25 t = un contrat de 500 t).
+  // Vagues de paiement : une vague est close dès que le cumul des lots atteint la tranche du traitant (fiche Contrat ; 500 t par défaut = 20 lots de ~25 t, comme pour Bobby Vo).
   // Chaque vague a son sous-total ; la synthèse (bloc C) donne, par vague, ce qui est dû au traitant (entrée usine + commission) et au prestataire d'usinage.
-  const TAILLE_VAGUE = 500000, vagueDe = new Map(); let nvg = 1, cumVg = 0;
+  const TAILLE_VAGUE = ctrTrancheKg(f), vagueDe = new Map(); let nvg = 1, cumVg = 0;
   lots.forEach(l=>{ vagueDe.set(l.id, nvg); cumVg += finLotPoidsSortie(l); if (cumVg>=TAILLE_VAGUE){ nvg++; cumVg = 0; } });
   const nomVague = n=>(n===1 ? '1re' : n+'e')+' vague';
   // Reconstitution camions → lots (ordre de pesée, comme le dossier RDUE) : sert à rattacher chaque camion à sa vague
@@ -13256,10 +13256,24 @@ async function usiPaiementSupprimer(id){
 // =====================================================================================================================
 const CTR_MODELE = 'modeles/contrat_loco-mag_traitant_26-27.docx';
 const CTR_MOIS = ['janvier','février','mars','avril','mai','juin','juillet','août','septembre','octobre','novembre','décembre'];
-const CTR_FICHE_CHAMPS = ['type_partie','denomination','forme_juridique','capital','rccm','compte_contribuable','siege_social','adresse_postale','telephone','email','representant_nom','representant_fonction','representant_cni','notes','prestataire_usinage'];
+const CTR_FICHE_CHAMPS = ['type_partie','denomination','forme_juridique','capital','rccm','compte_contribuable','siege_social','adresse_postale','telephone','email','representant_nom','representant_fonction','representant_cni','notes','prestataire_usinage','conditions_paiement'];
 // Éléments du prix du contrat de commercialisation (FCFA/kg) : prix entrée usine (coopératives, via le traitant), prime RA (payée sur le poids net payé après réfaction des coopératives, jamais sur les lots — voir finEtatTraitantFeuilles), commission traitant, frais d'usinage, frais divers et perte de poids (prestataire).
 const CTR_PRIX_CHAMPS = [['prix_entree_usine_fcfa_kg','Prix entrée usine'],['prime_ra_fcfa_kg','Prime Rainforest Alliance'],['commission_traitant_fcfa_kg','Commission traitant'],['frais_usinage_fcfa_kg','Frais d\'usinage'],['frais_divers_fcfa_kg','Frais divers et perte de poids']];
 function ctrFiche(nom){ return (state.traitantsFiches||[]).find(t=>t.nom===nom) || { nom, type_partie:'societe' }; }
+// Tranche de production des lots d'un traitant (tonnes) : le traitant présente ses lots au bout de N tonnes usinées (500 t pour les gros traitants). Réglée dans sa fiche Contrat ; 500 t si non renseignée.
+function ctrTrancheT(f){ const v = Number(f && f.tranche_lots_t); return v>0 ? v : 500; }
+function ctrTrancheKg(f){ return Math.round(ctrTrancheT(f)*1000); }
+// Résumé en mots simples de ce qui est payé à un traitant (lu dans sa fiche enregistrée).
+function ctrResumePaiement(f){
+  const n = k=>Number(f[k])||0, via = f.prix_entree_usine_via_traitant!==false, fmt = v=>ctrNb3(v)||'0', prest = f.prestataire_usinage ? ' à '+f.prestataire_usinage : '';
+  const trait = (via ? n('prix_entree_usine_fcfa_kg') : 0) + n('commission_traitant_fcfa_kg');
+  if (!(trait>0) && !(n('frais_usinage_fcfa_kg')>0) && !(n('frais_divers_fcfa_kg')>0)) return 'Aucun prix renseigné pour le moment.';
+  const parts = [];
+  if (trait>0) parts.push('au traitant : '+fmt(trait)+' F'+(via ? ' (prix entrée usine '+fmt(n('prix_entree_usine_fcfa_kg'))+(n('commission_traitant_fcfa_kg')>0 ? ' + commission '+fmt(n('commission_traitant_fcfa_kg')) : '')+')' : ' (commission seule : nous payons les coopératives directement)'));
+  if (n('frais_usinage_fcfa_kg')>0) parts.push('usinage'+prest+' : '+fmt(n('frais_usinage_fcfa_kg'))+' F');
+  if (n('frais_divers_fcfa_kg')>0) parts.push('frais divers et perte de poids'+prest+' : '+fmt(n('frais_divers_fcfa_kg'))+' F');
+  return 'Tranche de '+fmtNum(ctrTrancheT(f))+' t. Par kg de lot sorti usine — '+parts.join(' · ')+(n('prime_ra_fcfa_kg')>0 ? ' · prime RA '+fmt(n('prime_ra_fcfa_kg'))+' F/kg à part, sur le poids net payé des coopératives' : '')+'.';
+}
 function ctrSitesDe(nom){ return (state.sitesUsinage||[]).filter(s=>String(s.traitant||'').trim()===nom && s.actif!==false); }
 function ctrNb3(n){ const v = Number(n); if (!(v>0)) return ''; const [e, d] = v.toFixed(3).split('.'); return e.replace(/\B(?=(\d{3})+(?!\d))/g, '\u00a0')+','+d; }
 function ctrDateLongue(iso, zero){ const m = String(iso||'').match(/^(\d{4})-(\d{2})-(\d{2})/); if (!m) return ''; const j = zero ? m[3] : String(Number(m[3])); return j+' '+CTR_MOIS[Number(m[2])-1]+' '+m[1]; }
@@ -13332,6 +13346,7 @@ function ctrLire(nom){
   const f = { nom }; CTR_FICHE_CHAMPS.forEach(k=>{ f[k] = String(fv('ct_'+k)||'').trim() || null; });
   CTR_PRIX_CHAMPS.forEach(([k])=>{ const v = Number(String(fv('ct_'+k)||'').replace(/\s/g,'').replace(',', '.')); f[k] = v>0 ? v : null; });
   { const el = document.querySelector('#modal-fields [name="ct_vt"]'); f.prix_entree_usine_via_traitant = el ? !!el.checked : true; }
+  { const v = Number(String(fv('ct_tranche_lots_t')||'').replace(/\s/g,'').replace(',', '.')); f.tranche_lots_t = v>0 ? v : null; }
   f.type_partie = fvRadio('ct_type_partie') || 'societe';
   const sites = ctrSitesDe(nom).filter(s=>{ const el = document.querySelector('#modal-fields [name="ct_site_'+s.code+'"]'); return el && el.checked; });
   return { f, o:{ nom, sites, qte:fv('ct_qte'), loco:String(fv('ct_loco')).replace(',', '.'), sac:String(fv('ct_sac')).replace(',', '.'), dateLimite:fv('ct_limite'), dateSign:fv('ct_sign') } };
@@ -13409,13 +13424,18 @@ function renderCtrModal(m){
     + '<label class="field">Sacherie (F/kg)<input type="text" name="ct_sac" value="'+esc(avecPrix.cout_sacherie_fcfa_kg||'')+'"></label>'
     + '<div class="hint" style="align-self:end;padding-bottom:10px">Total = prix loco − sacherie</div>'
     + '</div>'
-    + '<div style="font-weight:600;margin:14px 0 6px">Éléments du prix du contrat (FCFA/kg) — base de l\'état de paiement du traitant</div>'
+    + '<div style="font-weight:600;margin:14px 0 6px">Production des lots</div>'
+    + '<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:0 12px"><label class="field">Tranche de production (tonnes)<input type="text" inputmode="decimal" name="ct_tranche_lots_t" value="'+esc(f.tranche_lots_t>0 ? String(f.tranche_lots_t).replace('.', ',') : '')+'" placeholder="500"></label>'
+    + '<div class="hint" style="grid-column:span 2;align-self:end;padding-bottom:10px">Au bout de combien de tonnes usinées le traitant nous présente ses lots (500 t pour les gros traitants, 250 t pour d\'autres). Vide = 500 t. L\'état de paiement et les « vagues de lots » du tableau de bord se découpent selon ce chiffre.</div></div>'
+    + '<div style="font-weight:600;margin:14px 0 6px">Paramètres de paiement (FCFA/kg) — convenus avec le traitant, base de l\'état de paiement</div>'
     + '<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:0 12px">'
     + CTR_PRIX_CHAMPS.map(([k,lib])=>'<label class="field">'+lib+'<input type="text" name="ct_'+k+'" value="'+esc(f[k]!==null && f[k]!==undefined ? String(f[k]).replace('.', ',') : '')+'" placeholder="0,000"></label>').join('')
     + '<label class="field">Prestataire d\'usinage (payé à part)<input type="text" name="ct_prestataire_usinage" value="'+esc(f.prestataire_usinage||'')+'" placeholder="ex. IPSC"></label>'
     + '</div>'
     + '<label style="display:flex;align-items:center;gap:8px;margin:8px 0"><input type="checkbox" name="ct_vt"'+(f.prix_entree_usine_via_traitant===false?'':' checked')+'> Le prix entrée usine est payé au traitant (il règle lui-même les coopératives) — décoche si ECORIGINE paye les coopératives directement et que le traitant/prestataire n\'est payé que pour l\'usinage et les frais divers (ex. SICOCOA)</label>'
     + '<div class="hint" style="margin:0 0 10px">Payable au traitant = (entrée usine si coché) + commission, sur le poids sorti usine de chaque lot · Total = + usinage + frais divers. La prime Rainforest Alliance est toujours à part : elle se paye sur le poids net payé (après réfaction) des coopératives, jamais sur le poids des lots produits — tout comme le prix du cacao payé aux coopératives (feuille « Paiement coopératives »), que le prix entrée usine passe ou non par le traitant.</div>'
+    + '<label class="field" style="display:block">Accord de paiement (notes libres, ex. « on paie le prix sorti usine : cacao + usinage + petite commission »)<textarea name="ct_conditions_paiement" rows="2" style="width:100%;box-sizing:border-box" placeholder="Conditions convenues avec le traitant">'+esc(f.conditions_paiement||'')+'</textarea></label>'
+    + '<div class="hint" style="margin:6px 0 10px"><b>En résumé (fiche enregistrée) :</b> '+esc(ctrResumePaiement(f))+'</div>'
     + '</div><div class="actions"><button class="btn" onclick="closeModal()">Fermer</button><button class="btn" onclick="ctrEnregistrerFiche(\''+esc(nom).replace(/'/g,"\\'")+'\')">Enregistrer la fiche</button><button class="btn btn-primary" onclick="ctrTelecharger(\''+esc(nom).replace(/'/g,"\\'")+'\', this)">Générer le contrat (Word)</button></div></div></div>';
 }
 
@@ -48727,14 +48747,15 @@ function dbpVaguesDonnees(code){
   lots.forEach(l=>{ const d = String((suivi.get(l.id)||{}).date_presentation||'').slice(0,10); if (d){ if (!parDate.has(d)) parDate.set(d, []); parDate.get(d).push(l); } else sansDate.push(l); });
   const vagues = [];
   parDate.forEach((ls,d)=>vagues.push({ date:d, lots:ls }));
+  const siteT = (state.sitesUsinage||[]).find(x=>x.code===code), trancheT = ctrTrancheT(siteT && siteT.traitant ? ctrFiche(siteT.traitant) : null);
   let cur = [], cum = 0;
-  sansDate.forEach(l=>{ cur.push(l); cum += kgLot(l); if (cum>=DBP_TAILLE_VAGUE){ vagues.push({ date:'', lots:cur }); cur = []; cum = 0; } });
+  sansDate.forEach(l=>{ cur.push(l); cum += kgLot(l); if (cum>=trancheT*1000){ vagues.push({ date:'', lots:cur }); cur = []; cum = 0; } });
   if (cur.length) vagues.push({ date:'', lots:cur, enCours:true });
   vagues.forEach(v=>{ v.lots.sort(num); v.kg = v.lots.reduce((t,l)=>t+kgLot(l),0); v.theo = v.lots.reduce((t,l)=>t+(Number(l.poids_theorique_kg)||0),0); });
   vagues.sort((a,b)=>num(a.lots[0], b.lots[0]));
   const site = (state.sitesUsinage||[]).find(x=>x.code===code);
   const decharge = achatsFiltered().filter(a=>{ if (a.producteur_id) return false; const kg = Number(a.poids_net_produit)||0; if (!(kg>0)) return false; let su = null; try{ su = sachSiteDe(a.usine_dechargement); }catch(e){} return su && su.code===code; }).reduce((t,a)=>t+(Number(a.poids_net_produit)||0),0);
-  return { code, site, lots, vagues, kgLots:lots.reduce((t,l)=>t+kgLot(l),0), decharge };
+  return { code, site, trancheT, lots, vagues, kgLots:lots.reduce((t,l)=>t+kgLot(l),0), decharge };
 }
 function renderDbpVaguesModal(m){
   const code = m.payload && m.payload.code; let D = null, corps = '';
@@ -48747,12 +48768,12 @@ function renderDbpVaguesModal(m){
       + dtKpi('','Vagues de lots', fmtNum(D.vagues.length), D.vagues.filter(v=>v.date).length+' avec date de présentation')
       + dtKpi(D.decharge-D.kgLots>0?'warn':'', 'Déchargé − lots', fmtKg(Math.abs(D.decharge-D.kgLots)), D.decharge-D.kgLots>0 ? 'déchargé, pas encore en lots' : 'lots au-dessus du net payé (freinte, queue de lot)')
       + '</div>'
-      + '<p class="dt-note">Une vague = les lots présentés au client le même jour. Quand la date de présentation n\'est pas encore saisie (bouton « Suivi » du lot, onglet Shipping), les lots sont rangés par numéro en vagues de 500 t. Poids d\'un lot = pesée à l\'entrée du magasin.</p>';
+      + '<p class="dt-note">Une vague = les lots présentés au client le même jour. Quand la date de présentation n\'est pas encore saisie (bouton « Suivi » du lot, onglet Shipping), les lots sont rangés par numéro en vagues de '+fmtNum(D.trancheT)+' t (tranche réglée dans la fiche Contrat du traitant). Poids d\'un lot = pesée à l\'entrée du magasin.</p>';
     if (aucune) corps += '<div class="dt-vide">Aucun lot produit dans cette usine pour cette campagne.</div>';
     else {
       corps += '<section class="dt-grp"><div class="dt-scroll"><table class="dt-tb"><thead><tr><th>Vague</th><th>Présentation</th><th>Lots</th><th class="n">Nb lots</th><th class="n">Poids magasin (kg)</th><th class="n">Poids théorique (kg)</th></tr></thead><tbody>'
         + D.vagues.map((v,i)=>{ const a = v.lots[0].numero, b = v.lots[v.lots.length-1].numero;
-          return '<tr><td><b>'+(i===0?'1re':(i+1)+'e')+' vague</b></td><td>'+(v.date ? 'présentée le '+esc(dateFr(v.date)) : '<span class="dt-sub">date non saisie · vague de 500 t'+(v.enCours?' en cours':'')+'</span>')+'</td>'
+          return '<tr><td><b>'+(i===0?'1re':(i+1)+'e')+' vague</b></td><td>'+(v.date ? 'présentée le '+esc(dateFr(v.date)) : '<span class="dt-sub">date non saisie · vague de '+fmtNum(D.trancheT)+' t'+(v.enCours?' en cours':'')+'</span>')+'</td>'
             + '<td>'+esc(a)+(a!==b?' à '+esc(b):'')+'<details><summary class="dt-sub" style="cursor:pointer">voir les lots</summary><div class="dt-sub" style="line-height:1.7">'+v.lots.map(l=>esc(l.numero)+' : '+fmtNum(lotsUsinagePoidsRetenu(l))+' kg').join(' · ')+'</div></details></td>'
             + '<td class="n">'+fmtNum(v.lots.length)+'</td><td class="n"><b>'+fmtNum(v.kg)+'</b></td><td class="n">'+(v.theo>0?fmtNum(v.theo):'—')+'</td></tr>'; }).join('')
         + '<tr class="tot"><td colspan="3">Total · '+fmtNum(D.vagues.length)+' vague'+(D.vagues.length>1?'s':'')+'</td><td class="n">'+fmtNum(D.lots.length)+'</td><td class="n">'+fmtNum(D.kgLots)+'</td><td class="n">'+fmtNum(D.vagues.reduce((t,v)=>t+v.theo,0))+'</td></tr>'
